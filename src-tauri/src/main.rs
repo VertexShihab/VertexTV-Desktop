@@ -21,6 +21,7 @@ mod hls;
 mod iptv;
 mod net;
 mod resolve;
+mod soccer;
 mod update;
 
 use feeds::ApiClient;
@@ -44,6 +45,10 @@ pub struct AppState {
     /// (channels/movies/series, fetched unix). Memory only — channel
     /// lists contain stream URLs and are never written to disk.
     pub iptv_catalogs: std::sync::Mutex<HashMap<String, (IptvCatalog, u64)>>,
+    /// Soccer Streams list cache: (fetched unix, result). Memory
+    /// only with a short TTL — embed references are never written
+    /// to disk (see soccer.rs).
+    pub soccer_cache: std::sync::Mutex<Option<(u64, soccer::SoccerResult)>>,
 }
 
 /// Current app identifier (tauri.conf.json `identifier`).
@@ -199,6 +204,7 @@ fn main() {
             resolver: Mutex::new(resolver_state),
             cache_dir,
             iptv_catalogs: std::sync::Mutex::new(HashMap::new()),
+            soccer_cache: std::sync::Mutex::new(None),
         })
         .manage(update::UpdateDownloadState::default())
         .setup(move |_app| {
@@ -257,6 +263,7 @@ fn main() {
             iptv::iptv_resolve_catchup,
             iptv::iptv_ping,
             iptv::search_iptv,
+            soccer::get_soccer_streams,
             send_notification,
             open_external,
         ])

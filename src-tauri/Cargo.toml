@@ -1,6 +1,6 @@
 [package]
 name = "vertextv"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2021"
 description = "VertexTV for Windows/Linux — live events, channels, highlights and scores, plus your own IPTV playlists (M3U + Xtream Codes), with HLS playback through a loopback proxy. Tauri v2."
 license = "MIT"

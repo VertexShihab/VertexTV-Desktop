@@ -1,0 +1,311 @@
+// VertexTV — Soccer Streams tests.
+// Run: node --test tests/soccer.test.js   (no deps)
+//
+// Loads the REAL src/app.js in a vm with a stub DOM (same harness
+// as tests/nav.test.js); mock invoke answers get_soccer_streams
+// with the demo list. Covers: live-first ordering, All/Live/
+// Upcoming filter + search, clock-driven status flips, the embed
+// watch view (sandbox without allow-popups, back clears it),
+// embed-host pinning, reminder reuse, and the 5-minute
+// auto-refresh constant. Parser coverage lives in soccer.rs.
+
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+class El {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.classList = {
+      _s: new Set(),
+      add: (...c) => c.forEach((x) => this.classList._s.add(x)),
+      remove: (...c) => c.forEach((x) => this.classList._s.delete(x)),
+      toggle: (c, f) => {
+        if (f === undefined) f = !this.classList._s.has(c);
+        if (f) this.classList._s.add(c); else this.classList._s.delete(c);
+        return f;
+      },
+      contains: (c) => this.classList._s.has(c),
+    };
+    this._listeners = {};
+    this._qs = {};
+    this.textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.scrollTop = 0;
+    this.offsetWidth = 0;
+    this.files = [];
+    this.options = [];
+    this.firstChild = null;
+    this._innerHTML = '';
+  }
+  set innerHTML(v) { this._innerHTML = v; if (!v) this.children = []; }
+  get innerHTML() { return this._innerHTML; }
+  set className(v) {
+    this.classList._s = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() { return [...this.classList._s].join(' '); }
+  appendChild(child) {
+    if (child && child._isFragment) {
+      child.children.forEach((c) => this.children.push(c));
+      child.children = [];
+    } else if (child) {
+      this.children.push(child);
+    }
+    this.firstChild = this.children[0] || null;
+    return child;
+  }
+  insertBefore(child, _ref) { return this.appendChild(child); }
+  addEventListener(type, fn) {
+    (this._listeners[type] = this._listeners[type] || []).push(fn);
+  }
+  removeEventListener() {}
+  dispatch(type, ev) {
+    (this._listeners[type] || []).forEach((fn) => fn(ev || {}));
+  }
+  setAttribute(k, v) { this['_attr_' + k] = v; }
+  getAttribute(k) { return this['_attr_' + k] || null; }
+  removeAttribute() {}
+  querySelector(sel) {
+    if (!this._qs[sel]) this._qs[sel] = new El('span');
+    return this._qs[sel];
+  }
+  querySelectorAll() { return []; }
+  closest() { return null; }
+  focus() {}
+  blur() {}
+  select() {}
+  getBoundingClientRect() { return { top: 0, bottom: 100, width: 100, height: 100 }; }
+  scrollIntoView() {}
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function loadApp() {
+  const byId = {};
+  const mainScroll = new El('div');
+  const windowListeners = {};
+  const unrefTimeout = (fn, ms, ...a) => { const t = setTimeout(fn, ms, ...a); t.unref(); return t; };
+  const unrefInterval = (fn, ms, ...a) => { const t = setInterval(fn, ms, ...a); t.unref(); return t; };
+  const player = {
+    ctx: null, mini: false, menuOpen: false, openCount: 0, _open: false,
+    open(ctx) { this.ctx = { ...ctx }; this._open = true; this.mini = false; this.openCount++; },
+    close() {
+      if (!this._open) return;
+      this._open = false; this.mini = false;
+      if (this.onClose) this.onClose();
+    },
+    isPlayerOpen() { return this._open && !this.mini; },
+    _enterMini() { this.mini = true; },
+    _exitMini() { this.mini = false; },
+    closeMenu() { this.menuOpen = false; },
+    setQualityPref() {},
+    resortStreams() {},
+  };
+  const storage = new Map();
+  const sandbox = {
+    console,
+    setTimeout: unrefTimeout, clearTimeout,
+    setInterval: unrefInterval, clearInterval,
+    requestAnimationFrame: (fn) => unrefTimeout(fn, 0),
+    performance: { now: () => Date.now() },
+    URLSearchParams,
+    URL,
+    location: { search: '' },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    navigator: {},
+    innerHeight: 800,
+    VertexPlayer: player,
+    MultiView: { add: () => false, isOpen: () => false, close() {} },
+    Updater: { check: () => Promise.resolve(null), init() {} },
+    addEventListener(type, fn) {
+      (windowListeners[type] = windowListeners[type] || []).push(fn);
+    },
+    removeEventListener() {},
+    document: {
+      documentElement: { dataset: { theme: 'dark' } },
+      body: new El('body'),
+      hidden: false,
+      fullscreenElement: null,
+      getElementById(id) {
+        if (!byId[id]) byId[id] = new El('div');
+        return byId[id];
+      },
+      createElement: (tag) => new El(tag),
+      createDocumentFragment() {
+        const f = new El('fragment');
+        f._isFragment = true;
+        return f;
+      },
+      querySelector(sel) {
+        if (sel === '.app-main') return mainScroll;
+        return new El('div');
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(
+    fs.readFileSync(path.join(__dirname, '..', 'src', 'app.js'), 'utf8'),
+    sandbox, { filename: 'app.js' });
+  const nav = sandbox.VertexNav;
+  assert.ok(nav, 'app.js must expose window.VertexNav');
+  // index.html ships the search dropdown hidden.
+  if (byId.globalSearchResults) byId.globalSearchResults.classList.add('hidden');
+  return { sandbox, nav, player, byId, mainScroll, windowListeners };
+}
+
+// Spread into a test-realm array (vm arrays fail deepStrictEqual).
+
+const soccer = (sandbox) => sandbox.VertexSoccer;
+
+test('soccer tab loads demo list, live first', async () => {
+  const { sandbox, nav } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  assert.ok(S, 'app.js must expose window.VertexSoccer');
+  assert.equal(S.state.loaded.soccer, true);
+  const visible = S.soccerVisible();
+  assert.equal(visible.length, 6);
+  assert.equal(visible[0].status, 'live');
+  assert.equal(visible[1].status, 'live');
+  assert.equal(visible[2].status, 'upcoming');
+  // Upcoming ascending by kickoff.
+  const kicks = [...visible.slice(2)].map((v) => v.m.kickoff_utc);
+  assert.deepEqual(kicks, [...kicks].sort((a, b) => a - b));
+});
+
+test('filter + search narrow the list', async () => {
+  const { sandbox, nav } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  S.state.soccer.filter = 'live';
+  assert.equal(S.soccerVisible().length, 2);
+  S.state.soccer.filter = 'upcoming';
+  assert.equal(S.soccerVisible().length, 4);
+  S.state.soccer.filter = 'all';
+  S.state.soccer.query = 'arsenal';
+  const hits = S.soccerVisible();
+  assert.equal(hits.length, 1);
+  assert.match(hits[0].m.name, /Arsenal/);
+  S.state.soccer.query = 'no such team';
+  assert.equal(S.soccerVisible().length, 0);
+});
+
+test('status flips with the clock, ended drops out', async () => {
+  const { sandbox } = loadApp();
+  await sleep(10);
+  const S = soccer(sandbox);
+  const now = Math.floor(Date.now() / 1000);
+  const m = {
+    id: 'x', name: 'A vs B', status: 'upcoming',
+    kickoff_utc: now + 3600, live_until_utc: now + 3600 + 9000,
+    embed_url: 'https://beststreameast.xyz/match/a-vs-b/1/',
+  };
+  assert.equal(S.soccerStatusOf(m, now * 1000), 'upcoming');
+  assert.equal(S.soccerStatusOf(m, (now + 3600) * 1000), 'live');
+  assert.equal(S.soccerStatusOf(m, (now + 3600 + 9000) * 1000), 'ended');
+  // Source badge live before listed kickoff still reads live.
+  assert.equal(S.soccerStatusOf({ ...m, status: 'live' }, now * 1000), 'live');
+});
+
+test('watch view mounts sandboxed iframe, back clears it', async () => {
+  const { sandbox, nav, byId } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  S.openSoccerWatch(first);
+  assert.equal(S.state.soccer.watching.id, first.id);
+  const wrap = byId.soccerFrameWrap;
+  const frame = wrap.children[wrap.children.length - 1];
+  assert.equal(frame.tagName, 'IFRAME');
+  assert.equal(frame.src, first.embed_url);
+  const sandboxAttr = frame.getAttribute('sandbox');
+  assert.match(sandboxAttr, /allow-scripts/);
+  assert.doesNotMatch(sandboxAttr, /allow-popups/);
+  assert.doesNotMatch(sandboxAttr, /allow-top-navigation/);
+  assert.doesNotMatch(sandboxAttr, /allow-modals/);
+  assert.match(frame.getAttribute('allow'), /fullscreen/);
+  // Titlebar Back closes the embed first (transient layer).
+  vm.runInContext('navBackAction()', sandbox);
+  assert.equal(S.state.soccer.watching, null);
+  assert.equal(frame.src, 'about:blank');
+  assert.equal(nav.state.tab, 'soccer');
+});
+
+test('leaving the tab stops the embed', async () => {
+  const { sandbox, nav } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  S.openSoccerWatch(S.soccerVisible()[0].m);
+  assert.ok(S.state.soccer.watching);
+  nav.goTab('home');
+  assert.equal(S.state.soccer.watching, null);
+});
+
+test('embed host is pinned in the frontend too', async () => {
+  const { sandbox } = loadApp();
+  await sleep(10);
+  const S = soccer(sandbox);
+  assert.equal(S.soccerEmbedAllowed('https://beststreameast.xyz/match/a/1/'), true);
+  assert.equal(S.soccerEmbedAllowed('https://www.beststreameast.xyz/match/a/1/'), true);
+  assert.equal(S.soccerEmbedAllowed('http://beststreameast.xyz/match/a/1/'), false);
+  assert.equal(S.soccerEmbedAllowed('https://beststreameast.xyz.evil.com/match/a/1/'), false);
+  assert.equal(S.soccerEmbedAllowed('https://example.com/match/a/1/'), false);
+  assert.equal(S.soccerEmbedAllowed('javascript:alert(1)'), false);
+  // A refused embed never opens the watch view.
+  S.openSoccerWatch({
+    id: 'bad', name: 'Bad vs Host', status: 'live',
+    kickoff_utc: 0, live_until_utc: 0,
+    embed_url: 'https://example.com/match/bad/1/',
+  });
+  assert.equal(S.state.soccer.watching, null);
+});
+
+test('reminder bell reuses the match reminder store', async () => {
+  const { sandbox, nav } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const upcoming = S.soccerVisible().find((v) => v.status === 'upcoming').m;
+  vm.runInContext(
+    `toggleReminder(soccerReminderEvent(state.soccer.matches.find((m) => m.id === ${JSON.stringify(upcoming.id)})))`,
+    sandbox);
+  const reminders = sandbox.VertexFeatures.reminders();
+  const rec = reminders.find((r) => String(r.eventId) === 'soccer:' + upcoming.id);
+  assert.ok(rec, 'reminder record created');
+  assert.equal(rec.kickoffUtc, upcoming.kickoff_utc * 1000);
+  assert.equal(rec.title, upcoming.name);
+});
+
+test('auto-refresh cadence is five minutes', async () => {
+  const { sandbox } = loadApp();
+  await sleep(10);
+  assert.equal(soccer(sandbox).SOCCER_REFRESH_MS, 5 * 60 * 1000);
+});

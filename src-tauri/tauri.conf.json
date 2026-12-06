@@ -10,6 +10,7 @@
         "height": 860,
         "minHeight": 620,
         "minWidth": 960,
+        "onNewWindow": { "action": "deny" },
         "resizable": true,
         "title": "VertexTV",
         "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -40,5 +41,5 @@
   },
   "identifier": "tv.vertex.desktop",
   "productName": "VertexTV",
-  "version": "0.4.7"
+  "version": "0.4.8"
 }

@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.7');
+      return Promise.resolve('0.4.8');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,12 +290,39 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.7', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.8', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
     case 'install_update':
       return Promise.resolve(null);
+    case 'get_soccer_streams': {
+      // Demo list (no desktop shell): same shape as the Rust
+      // command. The embed reference is a local placeholder page,
+      // never a real embed address.
+      const embed = 'data:text/html;charset=utf-8,' + encodeURIComponent(
+        '<!DOCTYPE html><html><body style="margin:0;background:#000;color:#F5F5F7;'
+        + 'font-family:Segoe UI,system-ui,sans-serif;display:grid;place-items:center;height:100vh">'
+        + '<div style="text-align:center"><div style="font-size:17px;font-weight:700">Embed player</div>'
+        + '<div style="color:#9A9AA0;font-size:13px;margin-top:6px">Demo data — the real embed loads here in the desktop app.</div></div>'
+        + '</body></html>');
+      const m = (id, mins, name, status) => ({
+        id, name, status, embed_url: embed,
+        kickoff_utc: now + mins * 60,
+        live_until_utc: now + (mins + 150) * 60,
+      });
+      return Promise.resolve({
+        fetched_at: now,
+        matches: [
+          m('demo-1', -38, 'Real Madrid vs Barcelona', 'live'),
+          m('demo-2', -12, 'Torino vs Genoa', 'live'),
+          m('demo-3', 75, 'Liverpool vs Arsenal', 'upcoming'),
+          m('demo-4', 190, 'PSG vs Marseille', 'upcoming'),
+          m('demo-5', 320, 'Inter vs Juventus', 'upcoming'),
+          m('demo-6', 1500, 'Bayern Munich vs Borussia Dortmund', 'upcoming'),
+        ],
+      });
+    }
     case 'send_notification':
     case 'open_external':
       return Promise.resolve(null);
@@ -432,9 +459,29 @@ const els = {
   xtLoadEpg: $('xtLoadEpg'),
   xtAllGuides: $('xtAllGuides'),
   xtError: $('xtError'),
+  // soccer streams
+  soccerList: $('soccerList'),
+  soccerStatus: $('soccerStatus'),
+  soccerSeg: $('soccerSeg'),
+  soccerSearch: $('soccerSearch'),
+  soccerSearchClear: $('soccerSearchClear'),
+  soccerLoading: $('soccerLoading'),
+  soccerError: $('soccerError'),
+  soccerMatches: $('soccerMatches'),
+  soccerEmpty: $('soccerEmpty'),
+  btnSoccerRefresh: $('btnSoccerRefresh'),
+  soccerWatch: $('soccerWatch'),
+  btnSoccerBack: $('btnSoccerBack'),
+  soccerWatchTitle: $('soccerWatchTitle'),
+  soccerWatchSub: $('soccerWatchSub'),
+  soccerWatchLive: $('soccerWatchLive'),
+  btnSoccerReload: $('btnSoccerReload'),
+  btnSoccerFull: $('btnSoccerFull'),
+  soccerFrameWrap: $('soccerFrameWrap'),
+  soccerFrameLoading: $('soccerFrameLoading'),
 };
 
-const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', settings: 'view-settings' };
+const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', soccer: 'view-soccer', settings: 'view-settings' };
 
 /* One-time localStorage key migration (v0.4.0 rename): copy each legacy
    krira.* value to its vertex.* key when the new key is absent. This
@@ -476,9 +523,15 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.7',
+  version: '0.4.8',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
-  loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
+  loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
+  // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
+  // filter + search, and the match open in the embed player.
+  soccer: {
+    matches: [], fetchedAt: 0, filter: 'all', query: '',
+    watching: null, // match object while the embed is open
+  },
   // Bumped on every successful feed load / favourite toggle; the
   // page-return render-skip keys below read these, so returning to
   // a tab whose inputs have not changed keeps its existing DOM.
@@ -2728,6 +2781,8 @@ function snapshotUi(tab) {
       return { query: state.hlQuery };
     case 'scores':
       return { sport: state.scoreSport };
+    case 'soccer':
+      return { filter: state.soccer.filter, query: state.soccer.query };
     case 'iptv':
       return {
         kind: state.iptv.kind, query: state.iptv.query,
@@ -2779,6 +2834,11 @@ function restoreUi(tab, ui) {
       els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) =>
         x.classList.toggle('active', x.dataset.sport === ui.sport));
     }
+  } else if (tab === 'soccer') {
+    if (ui.filter) state.soccer.filter = ui.filter;
+    state.soccer.query = ui.query || '';
+    setPageSearchValue(els.soccerSearch, els.soccerSearchClear, state.soccer.query);
+    syncSoccerSeg();
   } else if (tab === 'iptv') {
     if (ui.kind) state.iptv.kind = ui.kind;
     state.iptv.query = ui.query || '';
@@ -2894,6 +2954,22 @@ function switchTab(tab, navEntry, seq) {
   if (tab === 'channels' && !state.loaded.channels) loadChannels(false);
   if (tab === 'highlights' && !state.loaded.highlights) loadHighlights(false);
   if (tab === 'scores') loadScores(false);
+  if (tab !== 'soccer' && state.soccer.watching) {
+    // Leaving Soccer Streams stops the embed (audio/ads) — the
+    // watch view is transient, never a history place.
+    closeSoccerWatch();
+  }
+  if (tab === 'soccer') {
+    // Cached rows paint instantly; a list older than a minute
+    // refetches behind them (Rust TTL cache absorbs tab-hopping).
+    if (state.loaded.soccer) renderSoccer();
+    if (!state.loaded.soccer || Date.now() - state.soccer.fetchedAt * 1000 > 60000) {
+      loadSoccer(false);
+    }
+    startSoccerTimers();
+  } else {
+    stopSoccerTimers();
+  }
   if (tab === 'iptv') {
     // No longer forced to the playlist list: the entry (or the last
     // sub-view, for a plain tab click) decides where IPTV opens.
@@ -3157,6 +3233,10 @@ if (window.VertexPlayer) window.VertexPlayer.onClose = onPlayerClosed;
 // Transient layers eat the first Back: search dropdown, player
 // settings sheet, multi-view. Only then does history move.
 function closeTransientLayer() {
+  if (state.soccer.watching) {
+    closeSoccerWatch();
+    return true;
+  }
   if (isCardMenuOpen()) {
     closeCardMenu(false);
     return true;
@@ -5935,6 +6015,389 @@ async function loadHighlightCacheInfo() {
   }
 }
 
+// --- Soccer Streams -----------------------------------------------------------
+// Native list parsed in Rust from the streamking.cx soccer
+// category (get_soccer_streams: fresh fetch, short memory cache,
+// embed references pinned to the embed host). A match opens its
+// embed page in an iframe inside the app — no direct stream is
+// resolved. Popup defence is layered: the iframe sandbox omits
+// allow-popups / allow-top-navigation / allow-modals, and the
+// Tauri window itself denies new windows (tauri.conf.json
+// onNewWindow: deny), so embed ads cannot spawn browser windows
+// or navigate the app away. Kickoff epochs are UTC from the
+// source; everything displayed is local time.
+
+const SOCCER_REFRESH_MS = 5 * 60 * 1000; // auto-refresh while open
+const SOCCER_TICK_MS = 60 * 1000; // relative times / Live flips
+const SOCCER_BALL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5 15.2 9.8 14 13.5H10L8.8 9.8Z"/><path d="M12 3v4.5M20.6 9.3l-5.4.5M17.3 19.2 14 13.5M6.7 19.2 10 13.5M3.4 9.3l5.4.5"/></svg>';
+let soccerRefreshTimer = null;
+let soccerTickTimer = null;
+let soccerFrameEl = null;
+let soccerFrameLoadTimer = null;
+
+// Status from the clock, not just the fetched badge: a list left
+// open flips Upcoming -> Live at kickoff and drops ended matches
+// without waiting for the next fetch. The source badge still wins
+// for a match it calls live before its listed kickoff.
+function soccerStatusOf(m, nowMs) {
+  const now = (nowMs == null ? Date.now() : nowMs) / 1000;
+  if (m.live_until_utc && now >= m.live_until_utc) return 'ended';
+  if (m.status === 'ended') return 'ended';
+  if (m.status === 'live') return 'live';
+  if (now >= m.kickoff_utc) return 'live';
+  return 'upcoming';
+}
+
+function soccerDayLabel(tsMs) {
+  const d = new Date(tsMs);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const day = new Date(d); day.setHours(0, 0, 0, 0);
+  const diff = Math.round((day - today) / 86400000);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Tomorrow';
+  return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+}
+function soccerKickoffLabel(m) {
+  const ts = m.kickoff_utc * 1000;
+  const time = new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return `${soccerDayLabel(ts)} · ${time}`;
+}
+function soccerRelativeLabel(m, status) {
+  const mins = Math.round((m.kickoff_utc * 1000 - Date.now()) / 60000);
+  if (status === 'live') {
+    if (mins >= 0) return 'Starting now';
+    const ago = -mins;
+    return ago < 60 ? `Started ${ago}m ago` : `Started ${Math.floor(ago / 60)}h ${ago % 60}m ago`;
+  }
+  if (mins < 1) return 'Starting now';
+  if (mins < 60) return `in ${mins}m`;
+  const h = Math.floor(mins / 60);
+  const r = mins % 60;
+  if (h < 24) return r ? `in ${h}h ${r}m` : `in ${h}h`;
+  const d = Math.floor(h / 24);
+  return `in ${d}d ${h % 24}h`;
+}
+
+function soccerVisible() {
+  const q = state.soccer.query.trim().toLowerCase();
+  const now = Date.now();
+  return state.soccer.matches
+    .map((m) => ({ m, status: soccerStatusOf(m, now) }))
+    .filter(({ m, status }) => status !== 'ended'
+      && (state.soccer.filter === 'all' || state.soccer.filter === status)
+      && (!q || m.name.toLowerCase().includes(q)))
+    .sort((a, b) => (a.status === b.status
+      ? a.m.kickoff_utc - b.m.kickoff_utc
+      : a.status === 'live' ? -1 : 1));
+}
+
+function soccerReminderEvent(m) {
+  const parts = String(m.name || '').split(/\s+vs\s+/i);
+  return {
+    id: 'soccer:' + m.id,
+    start_timestamp: m.kickoff_utc,
+    team1: { name: parts[0] || m.name },
+    team2: { name: parts[1] || '' },
+    tournament: { name: 'Soccer Streams' },
+  };
+}
+
+function soccerRow(m, status) {
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.className = 'soccer-row' + (status === 'live' ? ' is-live' : '');
+  row.setAttribute('aria-label', `Watch ${m.name}`);
+  const ico = document.createElement('span');
+  ico.className = 'soccer-ico';
+  ico.innerHTML = SOCCER_BALL_SVG;
+  const main = document.createElement('span');
+  main.className = 'soccer-main';
+  const name = document.createElement('span');
+  name.className = 'soccer-name';
+  name.textContent = m.name;
+  const sub = document.createElement('span');
+  sub.className = 'soccer-sub';
+  sub.innerHTML = (status === 'live'
+    ? '<span class="mc-live"><span class="live-dot"></span>LIVE</span><span class="mc-sep">·</span>'
+    : '')
+    + `<span>${esc(soccerKickoffLabel(m))}</span><span class="mc-sep">·</span>`
+    + `<span>${esc(soccerRelativeLabel(m, status))}</span>`;
+  main.appendChild(name);
+  main.appendChild(sub);
+  const right = document.createElement('span');
+  right.className = 'soccer-right';
+  if (status !== 'live') right.appendChild(bellButton(soccerReminderEvent(m)));
+  const pill = document.createElement('span');
+  pill.className = 'play-pill';
+  pill.innerHTML = PLAY_SVG + '<span>Watch</span>';
+  right.appendChild(pill);
+  row.appendChild(ico);
+  row.appendChild(main);
+  row.appendChild(right);
+  row.addEventListener('click', () => openSoccerWatch(m));
+  return row;
+}
+
+function renderSoccer() {
+  if (!els.soccerMatches) return;
+  clearNoAnim(els.soccerMatches);
+  const visible = soccerVisible();
+  const liveCount = state.soccer.matches
+    .filter((m) => soccerStatusOf(m) === 'live').length;
+  const upcomingCount = state.soccer.matches
+    .filter((m) => soccerStatusOf(m) === 'upcoming').length;
+  const updated = state.soccer.fetchedAt
+    ? ' · updated ' + new Date(state.soccer.fetchedAt * 1000)
+      .toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    : '';
+  els.soccerStatus.textContent = state.loaded.soccer
+    ? `${liveCount} live · ${upcomingCount} upcoming${updated}`
+      + (MOCK ? ' · demo data (no desktop shell)' : '')
+    : 'Loading matches…';
+  els.soccerMatches.innerHTML = '';
+  // Live first as one group, then upcoming grouped by local day —
+  // the same group chrome as Home's tournament sections.
+  const groups = [];
+  const live = visible.filter((v) => v.status === 'live');
+  if (live.length) groups.push({ title: 'Live now', items: live });
+  visible.filter((v) => v.status !== 'live').forEach((v) => {
+    const title = soccerDayLabel(v.m.kickoff_utc * 1000);
+    const last = groups[groups.length - 1];
+    if (last && last.title === title) last.items.push(v);
+    else groups.push({ title, items: [v] });
+  });
+  groups.forEach((g) => {
+    const sec = document.createElement('div');
+    sec.className = 'tournament-group';
+    const head = document.createElement('div');
+    head.className = 't-head';
+    head.innerHTML = `<span>${esc(g.title)}</span><span class="t-count">${g.items.length}</span>`;
+    const rows = document.createElement('div');
+    rows.className = 'event-rows';
+    g.items.forEach(({ m, status }) => rows.appendChild(soccerRow(m, status)));
+    sec.appendChild(head);
+    sec.appendChild(rows);
+    els.soccerMatches.appendChild(sec);
+  });
+  els.soccerEmpty.classList.toggle('hidden', visible.length > 0 || !state.loaded.soccer);
+  if (!visible.length && state.loaded.soccer) {
+    els.soccerEmpty.textContent = state.soccer.query
+      ? 'No matches match your search.'
+      : state.soccer.filter === 'live'
+        ? 'No live matches right now — check Upcoming.'
+        : 'No matches here right now.';
+  }
+}
+
+function showSoccerError(message) {
+  els.soccerError.innerHTML = '<div class="err-icon" aria-hidden="true">'
+    + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5 15.2 9.8 14 13.5H10L8.8 9.8Z"/><path d="M12 3v4.5M20.6 9.3l-5.4.5M17.3 19.2 14 13.5M6.7 19.2 10 13.5M3.4 9.3l5.4.5"/></svg></div>'
+    + '<p class="soccer-error-title">Soccer matches could not be loaded</p>'
+    + `<p class="soccer-error-body">${esc(message)} Check your connection and try again.</p>`
+    + '<div class="err-actions"><button class="btn primary" id="btnSoccerRetry" type="button">Try again</button></div>';
+  els.soccerError.classList.remove('hidden');
+  const retry = $('btnSoccerRetry');
+  if (retry) retry.onclick = () => loadSoccer(true);
+}
+
+async function loadSoccer(force) {
+  if (loadInFlight.soccer) return loadInFlight.soccer;
+  const cached = state.loaded.soccer && state.soccer.matches.length > 0;
+  if (!cached) {
+    showSkeletons(els.soccerLoading, 6, 'skel-row');
+    els.soccerStatus.textContent = 'Loading matches…';
+  }
+  els.soccerError.classList.add('hidden');
+  if (els.btnSoccerRefresh) els.btnSoccerRefresh.disabled = true;
+  const run = (async () => {
+    try {
+      const res = await invoke('get_soccer_streams', { force: !!force });
+      state.soccer.matches = asArray(res && res.matches);
+      state.soccer.fetchedAt = (res && res.fetched_at) || Math.floor(Date.now() / 1000);
+      state.loaded.soccer = true;
+      els.soccerLoading.classList.add('hidden');
+      if (cached) renderQuiet(els.soccerMatches, renderSoccer);
+      else renderSoccer();
+      syncSoccerWatchMeta();
+    } catch (e) {
+      els.soccerLoading.classList.add('hidden');
+      if (cached) {
+        // Keep the list on screen; a failed background refresh is
+        // a toast, not an error page replacing good content.
+        toast('Could not refresh soccer matches — showing the last loaded list.');
+        renderSoccer();
+        return;
+      }
+      showSoccerError(errText(e) === 'failed'
+        ? 'The match source did not answer.'
+        : `The match source did not answer (${errText(e)}).`);
+      els.soccerStatus.textContent = 'Matches failed to load.';
+      els.soccerEmpty.classList.add('hidden');
+    } finally {
+      if (els.btnSoccerRefresh) els.btnSoccerRefresh.disabled = false;
+    }
+  })();
+  loadInFlight.soccer = run;
+  try { await run; } finally { if (loadInFlight.soccer === run) loadInFlight.soccer = null; }
+}
+
+function startSoccerTimers() {
+  stopSoccerTimers();
+  // Auto-refresh every 5 minutes while the page is open (list or
+  // watch view; the embed itself is never touched by a refresh).
+  soccerRefreshTimer = setInterval(() => {
+    if (state.tab === 'soccer') loadSoccer(true);
+  }, SOCCER_REFRESH_MS);
+  soccerTickTimer = setInterval(() => {
+    if (state.tab !== 'soccer') return;
+    if (state.soccer.watching) syncSoccerWatchMeta();
+    else if (state.loaded.soccer) renderQuiet(els.soccerMatches, renderSoccer);
+  }, SOCCER_TICK_MS);
+}
+function stopSoccerTimers() {
+  if (soccerRefreshTimer) clearInterval(soccerRefreshTimer);
+  if (soccerTickTimer) clearInterval(soccerTickTimer);
+  soccerRefreshTimer = null;
+  soccerTickTimer = null;
+}
+
+// Embed references were already pinned to the embed host in Rust;
+// check again here so the iframe can never be pointed elsewhere
+// by a malformed payload. Demo mode uses a local placeholder.
+function soccerEmbedAllowed(url) {
+  if (MOCK && typeof url === 'string' && url.startsWith('data:text/html')) return true;
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:'
+      && (u.hostname === 'beststreameast.xyz' || u.hostname.endsWith('.beststreameast.xyz'));
+  } catch { return false; }
+}
+
+function syncSoccerWatchMeta() {
+  const m = state.soccer.watching;
+  if (!m) return;
+  const status = soccerStatusOf(m);
+  els.soccerWatchTitle.textContent = m.name;
+  els.soccerWatchSub.textContent =
+    `Kickoff ${soccerKickoffLabel(m)} · ${soccerRelativeLabel(m, status)}`;
+  els.soccerWatchLive.classList.toggle('hidden', status !== 'live');
+}
+
+function mountSoccerFrame(m) {
+  unmountSoccerFrame();
+  const frame = document.createElement('iframe');
+  frame.className = 'soccer-frame';
+  frame.title = `${m.name} — stream player`;
+  // No allow-popups / allow-top-navigation / allow-modals: ads in
+  // the embed cannot open windows, hijack the app, or throw modal
+  // dialogs. Scripts + same-origin (the embed's own origin) keep
+  // the player working; presentation covers cast-style playback.
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation allow-forms');
+  frame.setAttribute('allow', 'autoplay; fullscreen; encrypted-media; picture-in-picture');
+  frame.setAttribute('allowfullscreen', '');
+  frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+  els.soccerFrameLoading.classList.remove('hidden');
+  frame.addEventListener('load', () => {
+    els.soccerFrameLoading.classList.add('hidden');
+    if (soccerFrameLoadTimer) clearTimeout(soccerFrameLoadTimer);
+  });
+  // A frame the source refuses to embed may never fire load; do
+  // not spin forever — the note under the player explains.
+  soccerFrameLoadTimer = setTimeout(() => {
+    els.soccerFrameLoading.classList.add('hidden');
+  }, 15000);
+  frame.src = m.embed_url;
+  els.soccerFrameWrap.appendChild(frame);
+  soccerFrameEl = frame;
+}
+function unmountSoccerFrame() {
+  if (soccerFrameLoadTimer) clearTimeout(soccerFrameLoadTimer);
+  soccerFrameLoadTimer = null;
+  if (soccerFrameEl) {
+    // Blank first so audio/ads stop even if removal is deferred.
+    try { soccerFrameEl.src = 'about:blank'; } catch { /* cross-origin guard */ }
+    if (soccerFrameEl.remove) soccerFrameEl.remove();
+    soccerFrameEl = null;
+  }
+  if (els.soccerFrameLoading) els.soccerFrameLoading.classList.add('hidden');
+}
+
+function openSoccerWatch(m) {
+  if (!m || !soccerEmbedAllowed(m.embed_url)) {
+    toast('This match has no playable embed right now.');
+    return;
+  }
+  blurActiveForPlayer();
+  state.soccer.watching = m;
+  els.soccerList.classList.add('hidden');
+  els.soccerWatch.classList.remove('hidden');
+  syncSoccerWatchMeta();
+  mountSoccerFrame(m);
+  if (els.mainScroll) els.mainScroll.scrollTop = 0;
+}
+function closeSoccerWatch() {
+  if (!state.soccer.watching) return;
+  state.soccer.watching = null;
+  unmountSoccerFrame();
+  if (document.fullscreenElement && document.exitFullscreen) {
+    document.exitFullscreen().catch(() => {});
+  }
+  els.soccerWatch.classList.add('hidden');
+  els.soccerList.classList.remove('hidden');
+  renderSoccer();
+}
+
+function syncSoccerSeg() {
+  if (!els.soccerSeg) return;
+  els.soccerSeg.querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.soccerFilter === state.soccer.filter);
+  });
+}
+if (els.soccerSeg) {
+  els.soccerSeg.querySelectorAll('.seg-btn').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.soccer.filter = b.dataset.soccerFilter || 'all';
+      syncSoccerSeg();
+      renderSoccer();
+      scheduleNavReplace();
+    });
+  });
+}
+wirePageSearch(els.soccerSearch, els.soccerSearchClear, (value) => {
+  state.soccer.query = value;
+  renderSoccer();
+  scheduleNavReplace();
+});
+if (els.btnSoccerRefresh) {
+  els.btnSoccerRefresh.addEventListener('click', () => loadSoccer(true));
+}
+if (els.btnSoccerBack) els.btnSoccerBack.addEventListener('click', closeSoccerWatch);
+if (els.btnSoccerReload) {
+  els.btnSoccerReload.addEventListener('click', () => {
+    if (state.soccer.watching) mountSoccerFrame(state.soccer.watching);
+  });
+}
+if (els.btnSoccerFull) {
+  els.btnSoccerFull.addEventListener('click', () => {
+    const wrap = els.soccerFrameWrap;
+    if (!wrap) return;
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    } else if (wrap.requestFullscreen) {
+      wrap.requestFullscreen().catch(() => toast('Fullscreen is not available here.'));
+    } else {
+      toast('Fullscreen is not available here.');
+    }
+  });
+}
+
+// Test / integrator hook (tests/soccer.test.js).
+window.VertexSoccer = {
+  loadSoccer, renderSoccer, openSoccerWatch, closeSoccerWatch,
+  soccerStatusOf, soccerVisible, soccerEmbedAllowed,
+  SOCCER_REFRESH_MS, state,
+};
+
 // --- refresh / settings --------------------------------------------------------
 
 async function refreshAll() {
@@ -5942,11 +6405,12 @@ async function refreshAll() {
   els.refresh.classList.add('spinning');
   try {
     await invoke('refresh_feeds').catch(() => {});
-    state.loaded = { home: false, channels: false, highlights: false, scores: false, iptv: state.loaded.iptv };
+    state.loaded = { home: false, channels: false, highlights: false, scores: false, iptv: state.loaded.iptv, soccer: state.loaded.soccer };
     await loadEvents(true);
     if (state.tab === 'channels') await loadChannels(true);
     if (state.tab === 'highlights') await loadHighlights(true);
     if (state.tab === 'scores') await loadScores(true);
+    if (state.tab === 'soccer') await loadSoccer(true);
     toast('Feeds refreshed.');
   } finally {
     els.refresh.disabled = false;
@@ -6019,8 +6483,11 @@ els.favFilter.addEventListener('click', () => {
   scheduleNavReplace();
 });
 els.refresh.addEventListener('click', refreshAll);
-if (els.btnBack) els.btnBack.addEventListener('click', goBack);
-if (els.btnForward) els.btnForward.addEventListener('click', goForward);
+// Titlebar Back/Forward take the same transient-layer-first path
+// as Alt+arrows / mouse side buttons, so Back from the Soccer
+// embed (or a menu/sheet) closes that layer before history moves.
+if (els.btnBack) els.btnBack.addEventListener('click', navBackAction);
+if (els.btnForward) els.btnForward.addEventListener('click', navForwardAction);
 // Mini restore moves the nav pointer onto the player entry (the
 // player's own handler exits mini; registration order makes this
 // run after it — either order lands in the same place).
@@ -6406,6 +6873,25 @@ $('btnXtreamSave').addEventListener('click', async () => {
     if (els.sideVersion) els.sideVersion.textContent = state.version;
   }).catch(() => { /* keep the default */ });
   loadEvents(false);
+  // Smoke-test deep link (mock mode only, like ?mockStream=):
+  // ?mockTab=soccer&mockTheme=light&mockWatch=1 opens straight
+  // into a section so headless screenshots need no clicking.
+  if (MOCK) {
+    const q = new URLSearchParams(location.search);
+    if (q.get('mockTheme') === 'light' || q.get('mockTheme') === 'dark') {
+      applyTheme(q.get('mockTheme'));
+    }
+    const mockTab = q.get('mockTab');
+    if (mockTab && VIEWS[mockTab]) {
+      goTab(mockTab);
+      if (mockTab === 'soccer' && q.get('mockWatch') === '1') {
+        loadSoccer(false).then(() => {
+          const first = soccerVisible()[0];
+          if (first) openSoccerWatch(first.m);
+        });
+      }
+    }
+  }
   applyBufferPref();
   loadProxySettings();
   loadHighlightCacheInfo();
