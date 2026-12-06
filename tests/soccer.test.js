@@ -90,7 +90,7 @@ class El {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function loadApp() {
+function loadApp(search) {
   const byId = {};
   const mainScroll = new El('div');
   const windowListeners = {};
@@ -120,7 +120,7 @@ function loadApp() {
     performance: { now: () => Date.now() },
     URLSearchParams,
     URL,
-    location: { search: '' },
+    location: { search: search || '' },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -230,41 +230,70 @@ test('status flips with the clock, ended drops out', async () => {
   assert.equal(S.soccerStatusOf({ ...m, status: 'live' }, now * 1000), 'live');
 });
 
-test('watch view mounts sandboxed iframe, back clears it', async () => {
+test('match opens player window, bar shows, list stays usable', async () => {
   const { sandbox, nav, byId } = loadApp();
   await sleep(10);
   nav.goTab('soccer');
   await sleep(10);
   const S = soccer(sandbox);
   const first = S.soccerVisible()[0].m;
-  S.openSoccerWatch(first);
+  assert.equal(await S.openSoccerWatch(first), true);
   assert.equal(S.state.soccer.watching.id, first.id);
-  const wrap = byId.soccerFrameWrap;
-  const frame = wrap.children[wrap.children.length - 1];
-  assert.equal(frame.tagName, 'IFRAME');
-  assert.equal(frame.src, first.embed_url);
-  const sandboxAttr = frame.getAttribute('sandbox');
-  assert.match(sandboxAttr, /allow-scripts/);
-  assert.doesNotMatch(sandboxAttr, /allow-popups/);
-  assert.doesNotMatch(sandboxAttr, /allow-top-navigation/);
-  assert.doesNotMatch(sandboxAttr, /allow-modals/);
-  assert.match(frame.getAttribute('allow'), /fullscreen/);
-  // Titlebar Back closes the embed first (transient layer).
-  vm.runInContext('navBackAction()', sandbox);
+  assert.equal(byId.soccerPlayerBar.classList.contains('hidden'), false);
+  assert.equal(byId.soccerPlayerTitle.textContent, first.name);
+  assert.match(byId.soccerPlayerSub.textContent, /Soccer player window/);
+  // The list is never swapped out for a watch view.
+  assert.equal(byId.soccerList.classList.contains('hidden'), false);
+  // Clicking another match replaces the player window content.
+  const second = S.soccerVisible()[1].m;
+  assert.equal(await S.openSoccerWatch(second), true);
+  assert.equal(S.state.soccer.watching.id, second.id);
+  assert.equal(byId.soccerPlayerTitle.textContent, second.name);
+  // Close player clears now-playing.
+  await S.closeSoccerWatch();
   assert.equal(S.state.soccer.watching, null);
-  assert.equal(frame.src, 'about:blank');
-  assert.equal(nav.state.tab, 'soccer');
+  assert.equal(byId.soccerPlayerBar.classList.contains('hidden'), true);
 });
 
-test('leaving the tab stops the embed', async () => {
+test('player window closed from its title bar clears now-playing', async () => {
+  const { sandbox, nav, byId } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  await S.openSoccerWatch(S.soccerVisible()[0].m);
+  assert.ok(S.state.soccer.watching);
+  S.onSoccerPlayerClosed();
+  assert.equal(S.state.soccer.watching, null);
+  assert.equal(byId.soccerPlayerBar.classList.contains('hidden'), true);
+});
+
+test('leaving the tab keeps the player window playing', async () => {
   const { sandbox, nav } = loadApp();
   await sleep(10);
   nav.goTab('soccer');
   await sleep(10);
   const S = soccer(sandbox);
-  S.openSoccerWatch(S.soccerVisible()[0].m);
+  await S.openSoccerWatch(S.soccerVisible()[0].m);
   assert.ok(S.state.soccer.watching);
   nav.goTab('home');
+  assert.ok(S.state.soccer.watching, 'separate window keeps playing');
+  nav.goTab('soccer');
+  assert.ok(S.state.soccer.watching);
+});
+
+test('player-open failure shows a clean error card with retry', async () => {
+  const { sandbox, nav, byId } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  S.showSoccerPlayerError(first, 'The soccer player window did not open.');
+  assert.equal(byId.soccerPlayerError.classList.contains('hidden'), false);
+  assert.match(byId.soccerPlayerError.innerHTML, /player window could not be opened/);
+  assert.match(byId.soccerPlayerError.innerHTML, /btnSoccerPlayerRetry/);
+  assert.match(byId.soccerPlayerError.innerHTML, /btnSoccerPlayerDismiss/);
   assert.equal(S.state.soccer.watching, null);
 });
 
@@ -278,12 +307,12 @@ test('embed host is pinned in the frontend too', async () => {
   assert.equal(S.soccerEmbedAllowed('https://beststreameast.xyz.evil.com/match/a/1/'), false);
   assert.equal(S.soccerEmbedAllowed('https://example.com/match/a/1/'), false);
   assert.equal(S.soccerEmbedAllowed('javascript:alert(1)'), false);
-  // A refused embed never opens the watch view.
-  S.openSoccerWatch({
+  // A refused embed never opens the player window.
+  assert.equal(await S.openSoccerWatch({
     id: 'bad', name: 'Bad vs Host', status: 'live',
     kickoff_utc: 0, live_until_utc: 0,
     embed_url: 'https://example.com/match/bad/1/',
-  });
+  }), false);
   assert.equal(S.state.soccer.watching, null);
 });
 
@@ -308,4 +337,58 @@ test('auto-refresh cadence is five minutes', async () => {
   const { sandbox } = loadApp();
   await sleep(10);
   assert.equal(soccer(sandbox).SOCCER_REFRESH_MS, 5 * 60 * 1000);
+});
+
+test('direct playback opens the own player first', async () => {
+  const { sandbox, nav, byId, player } = loadApp('?mockStream=https://example.net/live.m3u8');
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  assert.equal(await S.openSoccerWatch(first), true);
+  assert.equal(S.state.soccer.watchingMode, 'direct');
+  assert.equal(player.ctx.key, 'soccer:' + first.id);
+  assert.equal(player.ctx.title, first.name);
+  assert.match(byId.soccerPlayerSub.textContent, /VertexTV player/);
+  assert.equal(byId.btnSoccerFocus.classList.contains('hidden'), true);
+  // The stream option hands the player the pre-resolved session,
+  // then re-resolves fresh on the next ask.
+  const opt = player.ctx.streams[0];
+  assert.equal((await opt.resolve()).proxy_url, 'https://example.net/live.m3u8');
+  assert.equal((await opt.resolve()).proxy_url, 'https://example.net/live.m3u8');
+  // Closing from the bar stops direct playback and clears state.
+  await S.closeSoccerWatch();
+  assert.equal(S.state.soccer.watching, null);
+  assert.equal(S.state.soccer.watchingMode, null);
+});
+
+test('direct playback failure falls back to the player window', async () => {
+  const { sandbox, nav, byId, player } = loadApp('?mockStream=https://example.net/live.m3u8');
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  await S.openSoccerWatch(first);
+  assert.equal(S.state.soccer.watchingMode, 'direct');
+  // Player exhausted recovery -> onError hook -> window fallback.
+  S.onSoccerDirectFailed();
+  await sleep(10);
+  assert.equal(S.state.soccer.watchingMode, 'window');
+  assert.equal(S.state.soccer.watching.id, first.id);
+  assert.match(byId.soccerPlayerSub.textContent, /Soccer player window/);
+  assert.equal(player._open, false);
+});
+
+test('resolve failure falls back to the player window with the bar accurate', async () => {
+  const { sandbox, nav, byId } = loadApp(); // no mockStream: direct resolve rejects
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  assert.equal(await S.openSoccerWatch(first), true);
+  assert.equal(S.state.soccer.watchingMode, 'window');
+  assert.match(byId.soccerPlayerSub.textContent, /Soccer player window/);
 });

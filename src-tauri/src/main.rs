@@ -264,6 +264,10 @@ fn main() {
             iptv::iptv_ping,
             iptv::search_iptv,
             soccer::get_soccer_streams,
+            soccer::open_soccer_player,
+            soccer::close_soccer_player,
+            soccer::focus_soccer_player,
+            soccer::resolve_soccer_stream,
             send_notification,
             open_external,
         ])

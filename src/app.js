@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.8');
+      return Promise.resolve('0.4.9');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.8', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.9', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -304,7 +304,7 @@ function mockInvoke(cmd, args) {
         '<!DOCTYPE html><html><body style="margin:0;background:#000;color:#F5F5F7;'
         + 'font-family:Segoe UI,system-ui,sans-serif;display:grid;place-items:center;height:100vh">'
         + '<div style="text-align:center"><div style="font-size:17px;font-weight:700">Embed player</div>'
-        + '<div style="color:#9A9AA0;font-size:13px;margin-top:6px">Demo data — the real embed loads here in the desktop app.</div></div>'
+        + '<div style="color:#9A9AA0;font-size:13px;margin-top:6px">Demo data — the real embed loads in the player window in the desktop app.</div></div>'
         + '</body></html>');
       const m = (id, mins, name, status) => ({
         id, name, status, embed_url: embed,
@@ -323,6 +323,16 @@ function mockInvoke(cmd, args) {
         ],
       });
     }
+    case 'resolve_soccer_stream': {
+      const u = new URLSearchParams(location.search).get('mockStream');
+      if (u) return Promise.resolve({ proxy_url: u, title: (args && args.title) || 'Match', stream_type: 'soccer', kind: 'hls' });
+      return Promise.reject(new Error('mock: no direct stream in demo'));
+    }
+    case 'open_soccer_player':
+    case 'close_soccer_player':
+      return Promise.resolve(null);
+    case 'focus_soccer_player':
+      return Promise.resolve(true);
     case 'send_notification':
     case 'open_external':
       return Promise.resolve(null);
@@ -470,15 +480,14 @@ const els = {
   soccerMatches: $('soccerMatches'),
   soccerEmpty: $('soccerEmpty'),
   btnSoccerRefresh: $('btnSoccerRefresh'),
-  soccerWatch: $('soccerWatch'),
-  btnSoccerBack: $('btnSoccerBack'),
-  soccerWatchTitle: $('soccerWatchTitle'),
-  soccerWatchSub: $('soccerWatchSub'),
-  soccerWatchLive: $('soccerWatchLive'),
+  soccerPlayerBar: $('soccerPlayerBar'),
+  soccerPlayerTitle: $('soccerPlayerTitle'),
+  soccerPlayerSub: $('soccerPlayerSub'),
+  soccerPlayerLive: $('soccerPlayerLive'),
+  btnSoccerFocus: $('btnSoccerFocus'),
   btnSoccerReload: $('btnSoccerReload'),
-  btnSoccerFull: $('btnSoccerFull'),
-  soccerFrameWrap: $('soccerFrameWrap'),
-  soccerFrameLoading: $('soccerFrameLoading'),
+  btnSoccerClose: $('btnSoccerClose'),
+  soccerPlayerError: $('soccerPlayerError'),
 };
 
 const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', soccer: 'view-soccer', settings: 'view-settings' };
@@ -523,14 +532,15 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.8',
+  version: '0.4.9',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
   // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
   // filter + search, and the match open in the embed player.
   soccer: {
     matches: [], fetchedAt: 0, filter: 'all', query: '',
-    watching: null, // match object while the embed is open
+    watching: null, // match object while playing (either path)
+    watchingMode: null, // 'direct' (own player) | 'window' (embed window)
   },
   // Bumped on every successful feed load / favourite toggle; the
   // page-return render-skip keys below read these, so returning to
@@ -2954,11 +2964,8 @@ function switchTab(tab, navEntry, seq) {
   if (tab === 'channels' && !state.loaded.channels) loadChannels(false);
   if (tab === 'highlights' && !state.loaded.highlights) loadHighlights(false);
   if (tab === 'scores') loadScores(false);
-  if (tab !== 'soccer' && state.soccer.watching) {
-    // Leaving Soccer Streams stops the embed (audio/ads) — the
-    // watch view is transient, never a history place.
-    closeSoccerWatch();
-  }
+  // The Soccer player is its own window: leaving this tab does
+  // not stop it, and the list stays usable while a match plays.
   if (tab === 'soccer') {
     // Cached rows paint instantly; a list older than a minute
     // refetches behind them (Rust TTL cache absorbs tab-hopping).
@@ -3206,6 +3213,18 @@ function restorePlayerEntry() {
 // (applyNav's own close is suppressed — see suppressOnClose.)
 function onPlayerClosed() {
   setZapContext(null); // no player, no channel list to zap
+  // Direct Soccer playback closed from the player itself: the
+  // now-playing bar must not claim it is still playing. (The
+  // fallback path sets mode 'window' before closing, so it is
+  // untouched here.)
+  if (state.soccer.watchingMode === 'direct' && soccerDirectKey
+      && playerKeyNow() === soccerDirectKey) {
+    state.soccer.watching = null;
+    state.soccer.watchingMode = null;
+    soccerDirectKey = null;
+    syncSoccerPlayerBar();
+    if (state.loaded.soccer) renderSoccer();
+  }
   if (suppressOnClose) return;
   const at = navStack.findIndex((e) => e.kind === 'player');
   if (at < 0) return;
@@ -3233,10 +3252,6 @@ if (window.VertexPlayer) window.VertexPlayer.onClose = onPlayerClosed;
 // Transient layers eat the first Back: search dropdown, player
 // settings sheet, multi-view. Only then does history move.
 function closeTransientLayer() {
-  if (state.soccer.watching) {
-    closeSoccerWatch();
-    return true;
-  }
   if (isCardMenuOpen()) {
     closeCardMenu(false);
     return true;
@@ -6018,22 +6033,28 @@ async function loadHighlightCacheInfo() {
 // --- Soccer Streams -----------------------------------------------------------
 // Native list parsed in Rust from the streamking.cx soccer
 // category (get_soccer_streams: fresh fetch, short memory cache,
-// embed references pinned to the embed host). A match opens its
-// embed page in an iframe inside the app — no direct stream is
-// resolved. Popup defence is layered: the iframe sandbox omits
-// allow-popups / allow-top-navigation / allow-modals, and the
-// Tauri window itself denies new windows (tauri.conf.json
-// onNewWindow: deny), so embed ads cannot spawn browser windows
-// or navigate the app away. Kickoff epochs are UTC from the
-// source; everything displayed is local time.
+// embed references pinned to the embed host). A match tries the
+// app's own player first: Rust resolve_soccer_stream reads the
+// embed page, extracts + validates the manifest, and registers it
+// with the loopback proxy (stream URL never reaches the frontend).
+// On resolve or playback failure it falls back automatically to
+// the embed page top-level in a dedicated player window (Rust
+// open_soccer_player) — it cannot be framed here: the embed host
+// sends X-Frame-Options: SAMEORIGIN, so an iframe is refused.
+// Popup defence is in Rust: the
+// player window denies new windows and non-HTTPS navigation,
+// and the main window keeps its own onNewWindow deny. The list
+// stays usable while a match plays; clicking another match
+// reuses the player window, closing it stops playback. Kickoff
+// epochs are UTC from the source; everything displayed is local.
 
 const SOCCER_REFRESH_MS = 5 * 60 * 1000; // auto-refresh while open
 const SOCCER_TICK_MS = 60 * 1000; // relative times / Live flips
 const SOCCER_BALL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5 15.2 9.8 14 13.5H10L8.8 9.8Z"/><path d="M12 3v4.5M20.6 9.3l-5.4.5M17.3 19.2 14 13.5M6.7 19.2 10 13.5M3.4 9.3l5.4.5"/></svg>';
 let soccerRefreshTimer = null;
 let soccerTickTimer = null;
-let soccerFrameEl = null;
-let soccerFrameLoadTimer = null;
+let soccerOpenToken = 0; // latest click wins on rapid re-clicks
+let soccerFailedMatch = null; // for the player-error retry
 
 // Status from the clock, not just the fetched badge: a list left
 // open flips Upcoming -> Live at kickoff and drops ended matches
@@ -6105,7 +6126,9 @@ function soccerReminderEvent(m) {
 function soccerRow(m, status) {
   const row = document.createElement('button');
   row.type = 'button';
-  row.className = 'soccer-row' + (status === 'live' ? ' is-live' : '');
+  const playing = !!(state.soccer.watching && state.soccer.watching.id === m.id);
+  row.className = 'soccer-row' + (status === 'live' ? ' is-live' : '')
+    + (playing ? ' is-playing' : '');
   row.setAttribute('aria-label', `Watch ${m.name}`);
   const ico = document.createElement('span');
   ico.className = 'soccer-ico';
@@ -6129,7 +6152,7 @@ function soccerRow(m, status) {
   if (status !== 'live') right.appendChild(bellButton(soccerReminderEvent(m)));
   const pill = document.createElement('span');
   pill.className = 'play-pill';
-  pill.innerHTML = PLAY_SVG + '<span>Watch</span>';
+  pill.innerHTML = PLAY_SVG + `<span>${playing ? 'Playing' : 'Watch'}</span>`;
   right.appendChild(pill);
   row.appendChild(ico);
   row.appendChild(main);
@@ -6218,7 +6241,7 @@ async function loadSoccer(force) {
       els.soccerLoading.classList.add('hidden');
       if (cached) renderQuiet(els.soccerMatches, renderSoccer);
       else renderSoccer();
-      syncSoccerWatchMeta();
+      syncSoccerPlayerBar();
     } catch (e) {
       els.soccerLoading.classList.add('hidden');
       if (cached) {
@@ -6243,15 +6266,15 @@ async function loadSoccer(force) {
 
 function startSoccerTimers() {
   stopSoccerTimers();
-  // Auto-refresh every 5 minutes while the page is open (list or
-  // watch view; the embed itself is never touched by a refresh).
+  // Auto-refresh every 5 minutes while the page is open (the
+  // player window itself is never touched by a refresh).
   soccerRefreshTimer = setInterval(() => {
     if (state.tab === 'soccer') loadSoccer(true);
   }, SOCCER_REFRESH_MS);
   soccerTickTimer = setInterval(() => {
     if (state.tab !== 'soccer') return;
-    if (state.soccer.watching) syncSoccerWatchMeta();
-    else if (state.loaded.soccer) renderQuiet(els.soccerMatches, renderSoccer);
+    if (state.soccer.watching) syncSoccerPlayerBar();
+    if (state.loaded.soccer) renderQuiet(els.soccerMatches, renderSoccer);
   }, SOCCER_TICK_MS);
 }
 function stopSoccerTimers() {
@@ -6262,8 +6285,9 @@ function stopSoccerTimers() {
 }
 
 // Embed references were already pinned to the embed host in Rust;
-// check again here so the iframe can never be pointed elsewhere
-// by a malformed payload. Demo mode uses a local placeholder.
+// check again here (and again in Rust before the window opens) so
+// the player window can never be pointed elsewhere by a malformed
+// payload. Demo mode uses a local placeholder.
 function soccerEmbedAllowed(url) {
   if (MOCK && typeof url === 'string' && url.startsWith('data:text/html')) return true;
   try {
@@ -6273,79 +6297,170 @@ function soccerEmbedAllowed(url) {
   } catch { return false; }
 }
 
-function syncSoccerWatchMeta() {
+function syncSoccerPlayerBar() {
   const m = state.soccer.watching;
+  if (!els.soccerPlayerBar) return;
+  els.soccerPlayerBar.classList.toggle('hidden', !m);
   if (!m) return;
   const status = soccerStatusOf(m);
-  els.soccerWatchTitle.textContent = m.name;
-  els.soccerWatchSub.textContent =
-    `Kickoff ${soccerKickoffLabel(m)} · ${soccerRelativeLabel(m, status)}`;
-  els.soccerWatchLive.classList.toggle('hidden', status !== 'live');
-}
-
-function mountSoccerFrame(m) {
-  unmountSoccerFrame();
-  const frame = document.createElement('iframe');
-  frame.className = 'soccer-frame';
-  frame.title = `${m.name} — stream player`;
-  // No allow-popups / allow-top-navigation / allow-modals: ads in
-  // the embed cannot open windows, hijack the app, or throw modal
-  // dialogs. Scripts + same-origin (the embed's own origin) keep
-  // the player working; presentation covers cast-style playback.
-  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation allow-forms');
-  frame.setAttribute('allow', 'autoplay; fullscreen; encrypted-media; picture-in-picture');
-  frame.setAttribute('allowfullscreen', '');
-  frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-  els.soccerFrameLoading.classList.remove('hidden');
-  frame.addEventListener('load', () => {
-    els.soccerFrameLoading.classList.add('hidden');
-    if (soccerFrameLoadTimer) clearTimeout(soccerFrameLoadTimer);
-  });
-  // A frame the source refuses to embed may never fire load; do
-  // not spin forever — the note under the player explains.
-  soccerFrameLoadTimer = setTimeout(() => {
-    els.soccerFrameLoading.classList.add('hidden');
-  }, 15000);
-  frame.src = m.embed_url;
-  els.soccerFrameWrap.appendChild(frame);
-  soccerFrameEl = frame;
-}
-function unmountSoccerFrame() {
-  if (soccerFrameLoadTimer) clearTimeout(soccerFrameLoadTimer);
-  soccerFrameLoadTimer = null;
-  if (soccerFrameEl) {
-    // Blank first so audio/ads stop even if removal is deferred.
-    try { soccerFrameEl.src = 'about:blank'; } catch { /* cross-origin guard */ }
-    if (soccerFrameEl.remove) soccerFrameEl.remove();
-    soccerFrameEl = null;
+  els.soccerPlayerTitle.textContent = m.name;
+  const where = state.soccer.watchingMode === 'direct'
+    ? 'Playing in the VertexTV player'
+    : 'Playing in the Soccer player window';
+  els.soccerPlayerSub.textContent =
+    `${where} · Kickoff ${soccerKickoffLabel(m)} · ${soccerRelativeLabel(m, status)}`;
+  if (els.btnSoccerFocus) {
+    els.btnSoccerFocus.classList.toggle('hidden', state.soccer.watchingMode === 'direct');
   }
-  if (els.soccerFrameLoading) els.soccerFrameLoading.classList.add('hidden');
+  els.soccerPlayerLive.classList.toggle('hidden', status !== 'live');
 }
 
-function openSoccerWatch(m) {
+// Clean monochrome error card (same Apple-style treatment as the
+// list error — no red/orange) when the player window cannot be
+// opened. There is no iframe fallback: the embed host refuses
+// framing, so a fallback frame would only show the same refusal.
+function showSoccerPlayerError(m, message) {
+  soccerFailedMatch = m || null;
+  if (!els.soccerPlayerError) return;
+  els.soccerPlayerError.innerHTML = '<div class="err-icon" aria-hidden="true">'
+    + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5 15.2 9.8 14 13.5H10L8.8 9.8Z"/><path d="M12 3v4.5M20.6 9.3l-5.4.5M17.3 19.2 14 13.5M6.7 19.2 10 13.5M3.4 9.3l5.4.5"/></svg></div>'
+    + '<p class="soccer-error-title">The player window could not be opened</p>'
+    + `<p class="soccer-error-body">${esc(message)} The match list is still here — try again, or pick another match.</p>`
+    + '<div class="err-actions"><button class="btn primary" id="btnSoccerPlayerRetry" type="button">Try again</button>'
+    + '<button class="btn" id="btnSoccerPlayerDismiss" type="button">Dismiss</button></div>';
+  els.soccerPlayerError.classList.remove('hidden');
+  const retry = $('btnSoccerPlayerRetry');
+  if (retry) retry.onclick = () => { if (soccerFailedMatch) openSoccerWatch(soccerFailedMatch); };
+  const dismiss = $('btnSoccerPlayerDismiss');
+  if (dismiss) dismiss.onclick = hideSoccerPlayerError;
+}
+function hideSoccerPlayerError() {
+  soccerFailedMatch = null;
+  if (els.soccerPlayerError) els.soccerPlayerError.classList.add('hidden');
+}
+
+// Direct-first watch: pre-resolve through Rust (embed -> validated
+// manifest -> loopback proxy session). Success opens the app's own
+// player; the stream option re-resolves fresh whenever the player
+// asks again (recovery / retry), never reusing a stale session.
+// Any resolve failure — or the player later reporting total
+// playback failure via onError — falls back to the dedicated
+// embed window with a toast, so a match always opens somehow.
+let soccerDirectKey = null; // player key of the direct session
+async function openSoccerWatch(m) {
   if (!m || !soccerEmbedAllowed(m.embed_url)) {
     toast('This match has no playable embed right now.');
-    return;
+    return false;
   }
   blurActiveForPlayer();
-  state.soccer.watching = m;
-  els.soccerList.classList.add('hidden');
-  els.soccerWatch.classList.remove('hidden');
-  syncSoccerWatchMeta();
-  mountSoccerFrame(m);
-  if (els.mainScroll) els.mainScroll.scrollTop = 0;
-}
-function closeSoccerWatch() {
-  if (!state.soccer.watching) return;
-  state.soccer.watching = null;
-  unmountSoccerFrame();
-  if (document.fullscreenElement && document.exitFullscreen) {
-    document.exitFullscreen().catch(() => {});
+  const token = ++soccerOpenToken;
+  let resolved = null;
+  try {
+    resolved = await invoke('resolve_soccer_stream', { embedUrl: m.embed_url, title: m.name });
+  } catch { resolved = null; }
+  if (token !== soccerOpenToken) return false;
+  if (resolved && (resolved.proxy_url || resolved.url)) {
+    hideSoccerPlayerError();
+    invoke('close_soccer_player').catch(() => {});
+    state.soccer.watching = m;
+    state.soccer.watchingMode = 'direct';
+    soccerDirectKey = 'soccer:' + m.id;
+    syncSoccerPlayerBar();
+    renderSoccer();
+    let first = resolved;
+    playStreams(m.name, 'Soccer Streams', soccerStatusOf(m) === 'live',
+      [{
+        label: 'Soccer Streams',
+        resolve: () => {
+          if (first) { const r = first; first = null; return Promise.resolve(r); }
+          return invoke('resolve_soccer_stream', { embedUrl: m.embed_url, title: m.name });
+        },
+      }], 0, { key: soccerDirectKey, reconnect: true });
+    return true;
   }
-  els.soccerWatch.classList.add('hidden');
-  els.soccerList.classList.remove('hidden');
+  toast('Direct playback did not work for this match — opening the player window.');
+  return openSoccerWindow(m, token);
+}
+
+async function openSoccerWindow(m, token) {
+  const P = playerApi();
+  if (P && P.ctx && String(P.ctx.key || '').startsWith('soccer:')
+      && state.soccer.watchingMode === 'direct'
+      && (!state.soccer.watching || state.soccer.watching.id !== m.id)) {
+    try { P.close(); } catch { /* already closed */ }
+  }
+  try {
+    await invoke('open_soccer_player', { embedUrl: m.embed_url, title: m.name });
+  } catch (e) {
+    if (token !== soccerOpenToken) return false;
+    const msg = errText(e);
+    showSoccerPlayerError(m, msg === 'failed'
+      ? 'The soccer player window did not open.'
+      : `The soccer player window did not open (${msg}).`);
+    return false;
+  }
+  if (token !== soccerOpenToken) return false;
+  hideSoccerPlayerError();
+  state.soccer.watching = m;
+  state.soccer.watchingMode = 'window';
+  soccerDirectKey = null;
+  syncSoccerPlayerBar();
+  renderSoccer();
+  if (MOCK) toast('Demo data — in the desktop app the match opens in the Soccer player window.');
+  return true;
+}
+
+// The own player exhausted its recovery ladder on a direct soccer
+// stream (player.js onError): close it and fall back to the embed
+// window for the same match, once.
+function onSoccerDirectFailed() {
+  const m = state.soccer.watching;
+  if (!m || state.soccer.watchingMode !== 'direct') return;
+  const P = playerApi();
+  if (!P || !P.ctx || P.ctx.key !== soccerDirectKey) return;
+  state.soccer.watchingMode = 'window'; // guard against re-entry
+  toast('Direct playback failed — opening the player window.');
+  const token = ++soccerOpenToken;
+  try { P.close(); } catch { /* already closed */ }
+  openSoccerWindow(m, token);
+}
+if (window.VertexPlayer) window.VertexPlayer.onError = onSoccerDirectFailed;
+
+async function closeSoccerWatch() {
+  soccerOpenToken++;
+  const wasWatching = !!state.soccer.watching;
+  const wasDirect = state.soccer.watchingMode === 'direct';
+  state.soccer.watching = null;
+  state.soccer.watchingMode = null;
+  soccerDirectKey = null;
+  syncSoccerPlayerBar();
+  if (wasWatching) renderSoccer();
+  if (wasDirect) {
+    const P = playerApi();
+    if (P && P.ctx && String(P.ctx.key || '').startsWith('soccer:')) {
+      try { P.close(); } catch { /* already closed */ }
+    }
+  }
+  try { await invoke('close_soccer_player'); } catch { /* already closed */ }
+}
+
+// The player window was closed from its own title bar: Rust
+// emits soccer-player:closed and the list clears now-playing.
+// (Direct playback has no window; its close is the player's own.)
+function onSoccerPlayerClosed() {
+  if (!state.soccer.watching || state.soccer.watchingMode !== 'window') return;
+  state.soccer.watching = null;
+  state.soccer.watchingMode = null;
+  syncSoccerPlayerBar();
   renderSoccer();
 }
+(() => {
+  const listen = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
+  if (typeof listen === 'function') {
+    const p = listen('soccer-player:closed', () => onSoccerPlayerClosed());
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  }
+})();
 
 function syncSoccerSeg() {
   if (!els.soccerSeg) return;
@@ -6371,30 +6486,27 @@ wirePageSearch(els.soccerSearch, els.soccerSearchClear, (value) => {
 if (els.btnSoccerRefresh) {
   els.btnSoccerRefresh.addEventListener('click', () => loadSoccer(true));
 }
-if (els.btnSoccerBack) els.btnSoccerBack.addEventListener('click', closeSoccerWatch);
-if (els.btnSoccerReload) {
-  els.btnSoccerReload.addEventListener('click', () => {
-    if (state.soccer.watching) mountSoccerFrame(state.soccer.watching);
+if (els.btnSoccerFocus) {
+  els.btnSoccerFocus.addEventListener('click', async () => {
+    let focused = false;
+    try { focused = await invoke('focus_soccer_player'); } catch { focused = false; }
+    if (!focused && state.soccer.watching && state.soccer.watchingMode === 'window') openSoccerWatch(state.soccer.watching);
   });
 }
-if (els.btnSoccerFull) {
-  els.btnSoccerFull.addEventListener('click', () => {
-    const wrap = els.soccerFrameWrap;
-    if (!wrap) return;
-    if (document.fullscreenElement) {
-      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
-    } else if (wrap.requestFullscreen) {
-      wrap.requestFullscreen().catch(() => toast('Fullscreen is not available here.'));
-    } else {
-      toast('Fullscreen is not available here.');
-    }
+if (els.btnSoccerReload) {
+  els.btnSoccerReload.addEventListener('click', () => {
+    if (state.soccer.watching) openSoccerWatch(state.soccer.watching);
   });
+}
+if (els.btnSoccerClose) {
+  els.btnSoccerClose.addEventListener('click', () => closeSoccerWatch());
 }
 
 // Test / integrator hook (tests/soccer.test.js).
 window.VertexSoccer = {
   loadSoccer, renderSoccer, openSoccerWatch, closeSoccerWatch,
-  soccerStatusOf, soccerVisible, soccerEmbedAllowed,
+  onSoccerPlayerClosed, showSoccerPlayerError,
+  soccerStatusOf, soccerVisible, soccerEmbedAllowed, onSoccerDirectFailed,
   SOCCER_REFRESH_MS, state,
 };
 
