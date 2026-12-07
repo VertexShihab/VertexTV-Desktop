@@ -31,6 +31,7 @@ use resolve::ResolverState;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tauri::Manager;
 use tokio::sync::Mutex;
 
 /// Shared state: the API client, the loopback proxy, the resolver
@@ -207,7 +208,28 @@ fn main() {
             soccer_cache: std::sync::Mutex::new(None),
         })
         .manage(update::UpdateDownloadState::default())
-        .setup(move |_app| {
+        .setup(move |app| {
+            // Closing the main window closes the whole app. Without
+            // this, closing main while the Soccer player window is
+            // open destroys only main and leaves the player (and the
+            // process) running with no list to control it — the app
+            // looks like it refused to close. Intercept the close
+            // request (title-bar X, Alt+F4, taskbar close all land
+            // here), force-destroy the player window, and exit, so
+            // no window or zombie process survives. Both calls are
+            // non-blocking messages to the event loop, safe from
+            // this main-thread handler; deliberately no lifecycle
+            // lock here (see soccer::destroy_soccer_player).
+            if let Some(main_window) = app.get_webview_window("main") {
+                let app_handle = app.handle().clone();
+                main_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        soccer::destroy_soccer_player(&app_handle);
+                        app_handle.exit(0);
+                    }
+                });
+            }
             // Start the loopback proxy before the window is created, so
             // the renderer can play through it from the first paint.
             let proxy = Arc::clone(&proxy_for_setup);

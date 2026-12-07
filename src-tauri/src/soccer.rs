@@ -547,6 +547,43 @@ fn validated_embed_url(embed_url: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
+/// Serializes player-window open / reuse / close / focus.
+///
+/// These run on blocking-pool threads (see `open_soccer_player`),
+/// so two rapid Watch clicks could otherwise both see "no window
+/// yet" and race to build the same label, or a Close could land
+/// between the existence check and the build and leave an orphan
+/// window playing with no now-playing bar. The lock is only ever
+/// taken on those blocking threads — never on the main thread,
+/// where waiting on it while a build waits for the event loop
+/// would deadlock the app again (the main-window exit path uses
+/// the lock-free `destroy_soccer_player` below instead).
+fn soccer_player_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// True from the moment a close of the player window is requested
+/// (its own X, the Close player button, or app exit) until the
+/// window is destroyed or a fresh one is built. A window that is
+/// closing still answers `get_webview_window` until the event
+/// loop processes the destroy, so reopening in that gap must wait
+/// for it to disappear and build fresh — navigating the dying
+/// window would leave the list showing a match with no window.
+static SOCCER_PLAYER_CLOSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Force-destroy the player window if it exists (stops playback
+/// immediately, bypassing any close-request interception).
+/// Lock-free and non-blocking — safe to call from the main
+/// thread's window-event handler during app exit.
+pub fn destroy_soccer_player(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(SOCCER_PLAYER_LABEL) {
+        SOCCER_PLAYER_CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = window.destroy();
+    }
+}
+
 /// Open (or reuse) the dedicated Soccer player window on the
 /// match's embed page, loaded top-level so the embed host's
 /// `X-Frame-Options: SAMEORIGIN` does not apply. Native
@@ -562,16 +599,67 @@ fn validated_embed_url(embed_url: &str) -> Result<url::Url, String> {
 /// contains a Chrome token) is self-consistent, like the
 /// user's own browser. Likewise its own data directory +
 /// autoplay browser args (see SOCCER_PLAYER_BROWSER_ARGS).
+///
+/// ASYNC + blocking thread, never a synchronous command: Tauri
+/// documents that `WebviewWindowBuilder::build()` deadlocks on
+/// Windows when called from a synchronous command (which runs on
+/// the main thread), because WebView2 environment/controller
+/// creation completes through the main-thread message loop that
+/// the blocked command is starving (wry#583). That was the
+/// v0.4.10 "app close hoy na" bug: this command was sync, and
+/// v0.4.10's separate data directory + browser args force a
+/// fresh WebView2 environment, so the build hung forever — the
+/// player window shell appeared black, the invoke never
+/// returned (no now-playing bar), and neither window's X was
+/// ever processed because the event loop was deadlocked, while
+/// the main renderer (a separate process) kept painting and
+/// scrolling as if the app were alive. Building from a blocking
+/// thread leaves the event loop free to service creation.
 #[tauri::command]
-pub fn open_soccer_player(
+pub async fn open_soccer_player(
     app: tauri::AppHandle,
     embed_url: String,
     title: String,
 ) -> Result<(), String> {
     let url = validated_embed_url(&embed_url)?;
     let title = soccer_player_title(&title);
+    tauri::async_runtime::spawn_blocking(move || open_soccer_player_blocking(app, url, title))
+        .await
+        .map_err(|_| "could not open the soccer player window".to_string())?
+}
+
+fn open_soccer_player_blocking(
+    app: tauri::AppHandle,
+    url: url::Url,
+    title: String,
+) -> Result<(), String> {
+    let _guard = soccer_player_lock().lock().unwrap();
     *soccer_window_title().lock().unwrap() = title.clone();
     emit_soccer_diag(&app, "opening", &diag_host(&url), "loading player window");
+    // A close requested a moment ago (the window's own X, which
+    // does not take the lifecycle lock) may not have been
+    // processed yet: wait for the dying window to disappear so
+    // the fresh build below does not collide with its label.
+    if SOCCER_PLAYER_CLOSING.load(std::sync::atomic::Ordering::SeqCst) {
+        for _ in 0..60 {
+            if app.get_webview_window(SOCCER_PLAYER_LABEL).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if app.get_webview_window(SOCCER_PLAYER_LABEL).is_some() {
+            // Still there after 3 s: force it down and give the
+            // event loop a moment before building over the label.
+            destroy_soccer_player(&app);
+            for _ in 0..20 {
+                if app.get_webview_window(SOCCER_PLAYER_LABEL).is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        SOCCER_PLAYER_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     if let Some(window) = app.get_webview_window(SOCCER_PLAYER_LABEL) {
         window
             .navigate(url)
@@ -696,11 +784,20 @@ pub fn open_soccer_player(
     let window = builder
         .build()
         .map_err(|_| "could not open the soccer player window".to_string())?;
+    SOCCER_PLAYER_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
     let app_for_close = app.clone();
-    window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
+    window.on_window_event(move |event| match event {
+        // The window's own X: never prevent the close — just mark
+        // it closing so a reopen in the gap builds fresh (see
+        // SOCCER_PLAYER_CLOSING). Playback stops with the window.
+        tauri::WindowEvent::CloseRequested { .. } => {
+            SOCCER_PLAYER_CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        tauri::WindowEvent::Destroyed => {
+            SOCCER_PLAYER_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
             let _ = app_for_close.emit("soccer-player:closed", ());
         }
+        _ => {}
     });
     Ok(())
 }
@@ -720,32 +817,45 @@ pub fn open_soccer_in_browser(app: tauri::AppHandle, embed_url: String) -> Resul
 }
 
 /// Close the Soccer player window (stops playback). A no-op when
-/// it is already closed.
+/// it is already closed. Async on a blocking thread under the
+/// lifecycle lock, like the open path: a Close clicked while a
+/// build is still in flight waits for the build, then destroys
+/// the finished window instead of missing it. `destroy()` rather
+/// than `close()`: force-close with no close-request round trip,
+/// so nothing (page or handler) can keep it alive; the Destroyed
+/// handler still emits `soccer-player:closed` for the list.
 #[tauri::command]
-pub fn close_soccer_player(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(SOCCER_PLAYER_LABEL) {
-        window
-            .close()
-            .map_err(|_| "could not close the soccer player window".to_string())?;
-    }
-    Ok(())
+pub async fn close_soccer_player(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = soccer_player_lock().lock().unwrap();
+        destroy_soccer_player(&app);
+    })
+    .await
+    .map_err(|_| "could not close the soccer player window".to_string())
 }
 
 /// Bring the Soccer player window to the front without reloading
-/// it. Returns false when no player window is open.
+/// it. Returns false when no player window is open. Async +
+/// lifecycle lock like the other window commands, so it cannot
+/// run on the main thread or race a build/close in flight.
 #[tauri::command]
-pub fn focus_soccer_player(app: tauri::AppHandle) -> bool {
-    match app.get_webview_window(SOCCER_PLAYER_LABEL) {
-        Some(window) => {
-            if window.is_minimized().unwrap_or(false) {
-                let _ = window.unminimize();
+pub async fn focus_soccer_player(app: tauri::AppHandle) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = soccer_player_lock().lock().unwrap();
+        match app.get_webview_window(SOCCER_PLAYER_LABEL) {
+            Some(window) if !SOCCER_PLAYER_CLOSING.load(std::sync::atomic::Ordering::SeqCst) => {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.unminimize();
+                }
+                let _ = window.show();
+                let _ = window.set_focus();
+                true
             }
-            let _ = window.show();
-            let _ = window.set_focus();
-            true
+            _ => false,
         }
-        None => false,
-    }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------

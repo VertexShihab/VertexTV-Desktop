@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.10');
+      return Promise.resolve('0.4.11');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.10', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.11', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -535,7 +535,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.10',
+  version: '0.4.11',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
   // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
@@ -755,6 +755,10 @@ if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
       }
       try { await w.toggleMaximize(); await syncTbWinMax(); syncTbWinMaxSoon(); } catch { /* no window api */ }
     };
+    // close(), not destroy(): the Rust main-window CloseRequested
+    // handler intercepts this, force-closes the Soccer player
+    // window too, and exits the app — destroy() would bypass that
+    // and could leave the player window (and process) behind.
     els.tbWinClose.onclick = async () => { try { await tbWindow()?.close(); } catch { window.close(); } };
     try {
       const w = tbWindow();
