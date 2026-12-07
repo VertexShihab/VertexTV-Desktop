@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.9');
+      return Promise.resolve('0.4.10');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.9', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.10', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -329,6 +329,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no direct stream in demo'));
     }
     case 'open_soccer_player':
+    case 'open_soccer_in_browser':
     case 'close_soccer_player':
       return Promise.resolve(null);
     case 'focus_soccer_player':
@@ -484,6 +485,8 @@ const els = {
   soccerPlayerTitle: $('soccerPlayerTitle'),
   soccerPlayerSub: $('soccerPlayerSub'),
   soccerPlayerLive: $('soccerPlayerLive'),
+  soccerPlayerDiag: $('soccerPlayerDiag'),
+  btnSoccerBrowser: $('btnSoccerBrowser'),
   btnSoccerFocus: $('btnSoccerFocus'),
   btnSoccerReload: $('btnSoccerReload'),
   btnSoccerClose: $('btnSoccerClose'),
@@ -532,7 +535,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.9',
+  version: '0.4.10',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
   // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
@@ -541,6 +544,7 @@ const state = {
     matches: [], fetchedAt: 0, filter: 'all', query: '',
     watching: null, // match object while playing (either path)
     watchingMode: null, // 'direct' (own player) | 'window' (embed window)
+    diag: [], // player-window diagnostics trail (hosts only)
   },
   // Bumped on every successful feed load / favourite toggle; the
   // page-return render-skip keys below read these, so returning to
@@ -6309,10 +6313,88 @@ function syncSoccerPlayerBar() {
     : 'Playing in the Soccer player window';
   els.soccerPlayerSub.textContent =
     `${where} · Kickoff ${soccerKickoffLabel(m)} · ${soccerRelativeLabel(m, status)}`;
+  syncSoccerDiag();
   if (els.btnSoccerFocus) {
     els.btnSoccerFocus.classList.toggle('hidden', state.soccer.watchingMode === 'direct');
   }
   els.soccerPlayerLive.classList.toggle('hidden', status !== 'live');
+}
+
+// Player-window diagnostics (Rust `soccer-player:diag` events:
+// navigation / page-load / popup / page-title / video state,
+// hosts only, never URLs). The bar shows the latest state plus
+// the host trail, so a play that stops shows exactly where:
+// still loading, loaded but no video, a blocked popup, or a
+// Cloudflare interstitial title.
+function soccerDiagLabel(d) {
+  const host = d.host ? ` ${d.host}` : '';
+  switch (d.kind) {
+    case 'opening': return `Opening player window${host}…`;
+    case 'nav': return `Navigating to${host}…`;
+    case 'nav-blocked': return `Navigation blocked${host ? ' to' + host : ''}`;
+    case 'loading': return `Loading${host}…`;
+    case 'loaded': return `Page loaded${host} — waiting for video…`;
+    case 'title': return `Player page: ${d.detail}`;
+    case 'player': return `Player state: ${d.detail}`;
+    case 'popup': return `Popup handled${host} (${d.detail})`;
+    case 'popup-blocked': return `Popup blocked${host}`;
+    default: return d.detail || d.kind;
+  }
+}
+function syncSoccerDiag() {
+  if (!els.soccerPlayerDiag) return;
+  const trail = state.soccer.diag;
+  const show = !!state.soccer.watching
+    && state.soccer.watchingMode === 'window' && trail.length > 0;
+  els.soccerPlayerDiag.classList.toggle('hidden', !show);
+  if (!show) { els.soccerPlayerDiag.textContent = ''; return; }
+  const latest = trail[trail.length - 1];
+  const hosts = [];
+  for (const d of trail) {
+    if (d.host && hosts[hosts.length - 1] !== d.host) hosts.push(d.host);
+  }
+  let text = soccerDiagLabel(latest);
+  const noVideo = trail.some((d) => d.kind === 'player' && /no-video|video-no-source/.test(d.detail || ''));
+  const playing = trail.some((d) => d.kind === 'player' && /playing/.test(d.detail || ''));
+  if (noVideo && !playing) {
+    text += ' — if no video appears, use Open in browser.';
+  }
+  if (hosts.length > 1) text += ` (via ${hosts.slice(-4).join(' → ')})`;
+  els.soccerPlayerDiag.textContent = text;
+}
+function onSoccerDiag(payload) {
+  if (!payload || typeof payload.kind !== 'string') return;
+  const clean = (v, n) => String(v || '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, n);
+  state.soccer.diag.push({
+    kind: clean(payload.kind, 24),
+    host: clean(payload.host, 120),
+    detail: clean(payload.detail, 200),
+  });
+  if (state.soccer.diag.length > 12) {
+    state.soccer.diag.splice(0, state.soccer.diag.length - 12);
+  }
+  syncSoccerDiag();
+}
+
+// Last-resort playback: the embed page in the system browser
+// (Rust re-pins the embed host before opening). The match stays
+// watchable even if both in-app paths fail on this PC.
+async function openSoccerInBrowser(m) {
+  const match = m || state.soccer.watching || soccerFailedMatch;
+  if (!match || !soccerEmbedAllowed(match.embed_url)) {
+    toast('This match has no playable embed right now.');
+    return false;
+  }
+  try {
+    await invoke('open_soccer_in_browser', { embedUrl: match.embed_url });
+    toast(MOCK
+      ? 'Demo data — in the desktop app the match opens in your browser.'
+      : 'Match opened in your browser.');
+    return true;
+  } catch (e) {
+    toast('Could not open the match in your browser.');
+    return false;
+  }
 }
 
 // Clean monochrome error card (same Apple-style treatment as the
@@ -6327,10 +6409,13 @@ function showSoccerPlayerError(m, message) {
     + '<p class="soccer-error-title">The player window could not be opened</p>'
     + `<p class="soccer-error-body">${esc(message)} The match list is still here — try again, or pick another match.</p>`
     + '<div class="err-actions"><button class="btn primary" id="btnSoccerPlayerRetry" type="button">Try again</button>'
+    + '<button class="btn" id="btnSoccerPlayerBrowser" type="button">Open in browser</button>'
     + '<button class="btn" id="btnSoccerPlayerDismiss" type="button">Dismiss</button></div>';
   els.soccerPlayerError.classList.remove('hidden');
   const retry = $('btnSoccerPlayerRetry');
   if (retry) retry.onclick = () => { if (soccerFailedMatch) openSoccerWatch(soccerFailedMatch); };
+  const browser = $('btnSoccerPlayerBrowser');
+  if (browser) browser.onclick = () => { if (soccerFailedMatch) openSoccerInBrowser(soccerFailedMatch); };
   const dismiss = $('btnSoccerPlayerDismiss');
   if (dismiss) dismiss.onclick = hideSoccerPlayerError;
 }
@@ -6353,6 +6438,7 @@ async function openSoccerWatch(m) {
     return false;
   }
   blurActiveForPlayer();
+  state.soccer.diag = [];
   const token = ++soccerOpenToken;
   let resolved = null;
   try {
@@ -6432,6 +6518,7 @@ async function closeSoccerWatch() {
   const wasDirect = state.soccer.watchingMode === 'direct';
   state.soccer.watching = null;
   state.soccer.watchingMode = null;
+  state.soccer.diag = [];
   soccerDirectKey = null;
   syncSoccerPlayerBar();
   if (wasWatching) renderSoccer();
@@ -6451,6 +6538,7 @@ function onSoccerPlayerClosed() {
   if (!state.soccer.watching || state.soccer.watchingMode !== 'window') return;
   state.soccer.watching = null;
   state.soccer.watchingMode = null;
+  state.soccer.diag = [];
   syncSoccerPlayerBar();
   renderSoccer();
 }
@@ -6459,6 +6547,8 @@ function onSoccerPlayerClosed() {
   if (typeof listen === 'function') {
     const p = listen('soccer-player:closed', () => onSoccerPlayerClosed());
     if (p && typeof p.catch === 'function') p.catch(() => {});
+    const d = listen('soccer-player:diag', (ev) => onSoccerDiag(ev && ev.payload));
+    if (d && typeof d.catch === 'function') d.catch(() => {});
   }
 })();
 
@@ -6501,11 +6591,15 @@ if (els.btnSoccerReload) {
 if (els.btnSoccerClose) {
   els.btnSoccerClose.addEventListener('click', () => closeSoccerWatch());
 }
+if (els.btnSoccerBrowser) {
+  els.btnSoccerBrowser.addEventListener('click', () => openSoccerInBrowser());
+}
 
 // Test / integrator hook (tests/soccer.test.js).
 window.VertexSoccer = {
   loadSoccer, renderSoccer, openSoccerWatch, closeSoccerWatch,
-  onSoccerPlayerClosed, showSoccerPlayerError,
+  onSoccerPlayerClosed, showSoccerPlayerError, onSoccerDiag,
+  openSoccerInBrowser, soccerDiagLabel,
   soccerStatusOf, soccerVisible, soccerEmbedAllowed, onSoccerDirectFailed,
   SOCCER_REFRESH_MS, state,
 };
@@ -6997,9 +7091,20 @@ $('btnXtreamSave').addEventListener('click', async () => {
     if (mockTab && VIEWS[mockTab]) {
       goTab(mockTab);
       if (mockTab === 'soccer' && q.get('mockWatch') === '1') {
-        loadSoccer(false).then(() => {
+        loadSoccer(false).then(async () => {
           const first = soccerVisible()[0];
-          if (first) openSoccerWatch(first.m);
+          if (!first) return;
+          await openSoccerWatch(first.m);
+          // ?mockDiag=1 feeds sample player-window diagnostics
+          // so the bar state is screenshot-able headlessly.
+          if (q.get('mockDiag') === '1') {
+            onSoccerDiag({ kind: 'opening', host: 'beststreameast.xyz', detail: 'loading player window' });
+            onSoccerDiag({ kind: 'loaded', host: 'beststreameast.xyz', detail: 'page loaded' });
+            onSoccerDiag({ kind: 'player', host: '', detail: 'no-video videos=0 frames=1' });
+          }
+          if (q.get('mockError') === '1') {
+            showSoccerPlayerError(first.m, 'The soccer player window did not open.');
+          }
         });
       }
     }

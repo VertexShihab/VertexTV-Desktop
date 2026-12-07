@@ -265,6 +265,7 @@ fn main() {
             iptv::search_iptv,
             soccer::get_soccer_streams,
             soccer::open_soccer_player,
+            soccer::open_soccer_in_browser,
             soccer::close_soccer_player,
             soccer::focus_soccer_player,
             soccer::resolve_soccer_stream,

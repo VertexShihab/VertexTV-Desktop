@@ -13,7 +13,11 @@
 //! Playback tries the app's own player first (`resolve_soccer_stream`
 //! below: embed page -> validated manifest -> loopback proxy) and
 //! falls back to the embed page loaded top-level in a dedicated
-//! Tauri webview window (`open_soccer_player`). It cannot be
+//! Tauri webview window (`open_soccer_player`), with a system-
+//! browser open (`open_soccer_in_browser`) as the last resort.
+//! The player window reports host-only diagnostics
+//! (`soccer-player:diag`) so a failed play shows exactly where it
+//! stopped. It cannot be
 //! framed: the embed host answers `X-Frame-Options: SAMEORIGIN`
 //! (verified 2026-12-06), so an iframe in the main window is
 //! refused by the webview. Top-level navigation is not subject
@@ -343,10 +347,6 @@ pub async fn get_soccer_streams(
 /// another match reuses it (navigate + retitle); closing it stops
 /// playback and the main window list stays usable throughout.
 pub const SOCCER_PLAYER_LABEL: &str = "soccer-player";
-/// Same desktop Chrome UA as the main window (tauri.conf.json), so
-/// the embed host sees the same client it would in a browser tab.
-const SOCCER_PLAYER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
 /// Window title from the match name: control characters and
 /// newlines collapsed, length capped, never empty.
 fn soccer_player_title(name: &str) -> String {
@@ -363,6 +363,122 @@ fn soccer_player_title(name: &str) -> String {
     }
 }
 
+/// Browser arguments for the player window (Windows/WebView2;
+/// ignored elsewhere). Autoplay without a user gesture: embed
+/// players start muted-or-not on their own schedule and
+/// WebView2's default policy can leave them paused on a black
+/// frame even after the user clicked Watch in the main window
+/// (that click is not a gesture inside this webview). The
+/// `--disable-features` trio repeats wry's own defaults, which
+/// setting custom arguments would otherwise drop. These args
+/// differ from the main window's, so the player window also
+/// gets its own data directory below — WebView2 refuses to
+/// create a second webview with different browser arguments
+/// on a shared profile, and a separate profile also keeps the
+/// embed site's cookies/storage out of the app's own.
+const SOCCER_PLAYER_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+
+/// One diagnostics event for the now-playing bar: what happened,
+/// on which host, and a short plain detail. Hosts and page
+/// titles only — never a full URL, path or query.
+#[derive(Debug, Clone, Serialize)]
+pub struct SoccerDiag {
+    pub kind: String,
+    pub host: String,
+    pub detail: String,
+}
+
+fn emit_soccer_diag(app: &tauri::AppHandle, kind: &str, host: &str, detail: &str) {
+    let _ = app.emit(
+        "soccer-player:diag",
+        SoccerDiag {
+            kind: kind.to_string(),
+            host: host.chars().take(120).collect(),
+            detail: detail.chars().take(200).collect(),
+        },
+    );
+}
+
+/// Host label for diagnostics: the host for http(s), the scheme
+/// for about:/blob: (their "host" would be noise or empty).
+fn diag_host(url: &url::Url) -> String {
+    match url.scheme() {
+        "http" | "https" => url.host_str().unwrap_or("").to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Current player-window title (the match name), so the
+/// diagnostics title channel below can restore it after the
+/// injected script borrows `document.title` to report state.
+/// The embed page gets no Tauri IPC capability, so the title is
+/// the one channel back to Rust that grants it nothing.
+fn soccer_window_title() -> &'static std::sync::Mutex<String> {
+    static TITLE: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| std::sync::Mutex::new("Soccer player".to_string()))
+}
+
+/// Injected into every frame of the player window. Reports
+/// player state (video elements found / playing / paused /
+/// errored, frame count) to the top frame, which forwards it
+/// through `document.title` with a `VTXDIAG:` prefix for Rust
+/// to pick up; also nudges a sourced-but-paused video to play
+/// once per element (autoplay is allowed by the browser args
+/// above, but some players wait for a click on an ad overlay
+/// that a popup policy may have eaten). It reads no page data
+/// beyond media-element state and sends nothing anywhere.
+const SOCCER_DIAG_SCRIPT: &str = r#"
+(() => {
+  if (window.__vtxSoccerDiag) return;
+  window.__vtxSoccerDiag = true;
+  const top = window.top === window;
+  let lastSent = '';
+  const report = (detail) => {
+    if (detail === lastSent) return;
+    lastSent = detail;
+    if (top) {
+      try { document.title = 'VTXDIAG:' + detail; } catch (e) {}
+    } else {
+      try { window.top.postMessage({ __vtxSoccer: detail }, '*'); } catch (e) {}
+    }
+  };
+  if (top) {
+    window.addEventListener('message', (ev) => {
+      const d = ev && ev.data && ev.data.__vtxSoccer;
+      if (typeof d === 'string' && d) report('frame ' + d.slice(0, 120));
+    });
+  }
+  const started = Date.now();
+  const tick = () => {
+    try {
+      const vids = Array.from(document.querySelectorAll('video'));
+      const frames = document.querySelectorAll('iframe').length;
+      let state = 'no-video';
+      for (const v of vids) {
+        if (v.error) { state = 'video-error-' + (v.error.code || '?'); break; }
+        if (!v.paused && v.readyState >= 2) { state = 'playing'; break; }
+        if (v.readyState >= 2) state = 'paused-ready';
+        else if (v.currentSrc || v.src) state = 'loading';
+        else if (state === 'no-video') state = 'video-no-source';
+      }
+      report(state + ' videos=' + vids.length + ' frames=' + frames);
+      // One play() nudge per sourced, paused element, early on.
+      if (Date.now() - started < 60000) {
+        for (const v of vids) {
+          if (v.paused && (v.currentSrc || v.src) && !v.__vtxNudged) {
+            v.__vtxNudged = true;
+            const p = v.play();
+            if (p && p.catch) p.catch(() => {});
+          }
+        }
+      }
+    } catch (e) {}
+  };
+  setInterval(tick, 2000);
+  setTimeout(tick, 1500);
+})();
+"#;
+
 /// Top-level navigation policy for the player window.
 ///
 /// The initial page is pinned to the embed host (see
@@ -371,18 +487,45 @@ fn soccer_player_title(name: &str) -> String {
 /// hosts we cannot enumerate: from this VM the embed host answers
 /// 403 (datacenter IP), so its real redirect/player hosts are
 /// unobservable here, and a strict host allowlist guessed blind
-/// could break playback on the user's PC. The safer-for-playback
-/// choice, made deliberately: allow any HTTPS top-level
-/// navigation (plus `about:blank`), deny every other scheme
-/// (http downgrade, data:, javascript:, file:, custom app
-/// schemes). Popups/new windows are denied outright, so an ad
-/// cannot spawn windows; the worst a hostile page can do is
-/// navigate this one dedicated window, which the user closes —
-/// the main window is never navigable from here (no Tauri IPC
-/// capability is granted to this window either: capabilities
-/// list only `main`).
+/// could break playback on the user's PC. Allow http/https
+/// top-level navigation (an http redirect denied outright was a
+/// blank dead end; this window holds no IPC capability and no
+/// app state, so the downgrade risk is contained to it), plus
+/// `about:blank` and page-created `blob:` pages. Every other
+/// scheme (data:, javascript:, file:, custom app schemes) is
+/// denied and reported to the diagnostics bar.
 fn soccer_navigation_allowed(url: &url::Url) -> bool {
-    url.scheme() == "https" || url.as_str() == "about:blank"
+    matches!(url.scheme(), "https" | "http" | "blob") || url.as_str() == "about:blank"
+}
+
+/// What to do with a `window.open` / target=_blank request from
+/// the embed page. Denying every popup (the v0.4.9 policy) can
+/// break players that open `about:blank` first and write the
+/// player into it, or that treat a blocked popup as an adblock
+/// signal and refuse to play. So: `about:blank` opens for real
+/// (browser behaviour; the user closes it if it turns into an
+/// ad), an embed-host page loads in this same window (player
+/// continuation, no extra window), and everything else — the
+/// ad hosts — is denied and reported.
+#[derive(Debug, PartialEq, Eq)]
+enum SoccerPopup {
+    AllowBlank,
+    NavigateSameWindow,
+    Deny,
+}
+
+fn soccer_popup_decision(url: &url::Url) -> SoccerPopup {
+    if url.as_str() == "about:blank" {
+        return SoccerPopup::AllowBlank;
+    }
+    if url.scheme() == "https" {
+        if let Some(host) = url.host_str() {
+            if host == EMBED_HOST || host.ends_with(&format!(".{EMBED_HOST}")) {
+                return SoccerPopup::NavigateSameWindow;
+            }
+        }
+    }
+    SoccerPopup::Deny
 }
 
 /// Validate the embed reference the frontend hands back for the
@@ -411,6 +554,14 @@ fn validated_embed_url(embed_url: &str) -> Result<url::Url, String> {
 /// HTML5 fullscreen works inside the window. Closing the window
 /// stops playback and emits `soccer-player:closed` so the list
 /// can clear its now-playing state.
+///
+/// Deliberately NO custom user-agent (v0.4.9 set a Chrome/131
+/// string): WebView2 still sends client hints for its real
+/// Chromium version, and that mismatch is a classic Cloudflare
+/// bot-score trigger — the native WebView2 UA (which still
+/// contains a Chrome token) is self-consistent, like the
+/// user's own browser. Likewise its own data directory +
+/// autoplay browser args (see SOCCER_PLAYER_BROWSER_ARGS).
 #[tauri::command]
 pub fn open_soccer_player(
     app: tauri::AppHandle,
@@ -419,6 +570,8 @@ pub fn open_soccer_player(
 ) -> Result<(), String> {
     let url = validated_embed_url(&embed_url)?;
     let title = soccer_player_title(&title);
+    *soccer_window_title().lock().unwrap() = title.clone();
+    emit_soccer_diag(&app, "opening", &diag_host(&url), "loading player window");
     if let Some(window) = app.get_webview_window(SOCCER_PLAYER_LABEL) {
         window
             .navigate(url)
@@ -431,7 +584,16 @@ pub fn open_soccer_player(
         let _ = window.set_focus();
         return Ok(());
     }
-    let window = tauri::WebviewWindowBuilder::new(
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map(|d| d.join("soccer-player-profile"))
+        .ok();
+    let app_nav = app.clone();
+    let app_popup = app.clone();
+    let app_load = app.clone();
+    let app_title = app.clone();
+    let mut builder = tauri::WebviewWindowBuilder::new(
         &app,
         SOCCER_PLAYER_LABEL,
         tauri::WebviewUrl::External(url),
@@ -445,13 +607,95 @@ pub fn open_soccer_player(
     .decorations(true)
     .center()
     .focused(true)
-    .user_agent(SOCCER_PLAYER_UA)
     .background_color(tauri::window::Color(0, 0, 0, 255))
-    // Ads in the embed cannot open popup/new windows at all.
-    .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
-    .on_navigation(soccer_navigation_allowed)
-    .build()
-    .map_err(|_| "could not open the soccer player window".to_string())?;
+    .additional_browser_args(SOCCER_PLAYER_BROWSER_ARGS)
+    .initialization_script_for_all_frames(SOCCER_DIAG_SCRIPT)
+    .on_navigation(move |url| {
+        let allowed = soccer_navigation_allowed(url);
+        emit_soccer_diag(
+            &app_nav,
+            if allowed { "nav" } else { "nav-blocked" },
+            &diag_host(url),
+            if allowed {
+                "navigating"
+            } else {
+                "navigation blocked by policy"
+            },
+        );
+        allowed
+    })
+    .on_new_window(move |url, _features| match soccer_popup_decision(&url) {
+        SoccerPopup::AllowBlank => {
+            emit_soccer_diag(&app_popup, "popup", "about", "blank popup allowed");
+            tauri::webview::NewWindowResponse::Allow
+        }
+        SoccerPopup::NavigateSameWindow => {
+            emit_soccer_diag(
+                &app_popup,
+                "popup",
+                &diag_host(&url),
+                "popup redirected into player window",
+            );
+            if let Some(window) = app_popup.get_webview_window(SOCCER_PLAYER_LABEL) {
+                let _ = window.navigate(url);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        }
+        SoccerPopup::Deny => {
+            emit_soccer_diag(
+                &app_popup,
+                "popup-blocked",
+                &diag_host(&url),
+                "popup blocked",
+            );
+            tauri::webview::NewWindowResponse::Deny
+        }
+    })
+    .on_page_load(move |_webview, payload| {
+        let (kind, detail) = match payload.event() {
+            tauri::webview::PageLoadEvent::Started => ("loading", "page loading"),
+            tauri::webview::PageLoadEvent::Finished => ("loaded", "page loaded"),
+        };
+        emit_soccer_diag(&app_load, kind, &diag_host(payload.url()), detail);
+    })
+    .on_document_title_changed(move |webview, title| {
+        if let Some(detail) = title.strip_prefix("VTXDIAG:") {
+            emit_soccer_diag(&app_title, "player", "", detail.trim());
+            // Restore the match-name window title the script
+            // borrowed; the page's own title is not shown.
+            let restore = soccer_window_title().lock().unwrap().clone();
+            let _ = webview.set_title(&restore);
+        } else if !title.trim().is_empty() {
+            // The page title itself is a strong signal (a
+            // Cloudflare interstitial titles itself "Just a
+            // moment..."), so surface it, sanitized + capped.
+            let clean: String = title
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            emit_soccer_diag(&app_title, "title", "", clean.trim());
+        }
+    })
+    .on_permission_request(|_webview, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        match kind {
+            // Protected-media (EME/ClearKey) and pointer lock are
+            // player features; granting them avoids a prompt the
+            // embed cannot answer. Everything intrusive (camera,
+            // mic, location, notifications, clipboard, capture)
+            // is denied outright so no prompt can hang playback.
+            PermissionKind::MediaKeySystemAccess | PermissionKind::PointerLock => {
+                PermissionResponse::Allow
+            }
+            _ => PermissionResponse::Deny,
+        }
+    });
+    if let Some(dir) = data_dir {
+        builder = builder.data_directory(dir);
+    }
+    let window = builder
+        .build()
+        .map_err(|_| "could not open the soccer player window".to_string())?;
     let app_for_close = app.clone();
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -459,6 +703,20 @@ pub fn open_soccer_player(
         }
     });
     Ok(())
+}
+
+/// Last-resort playback: open the match embed in the user's
+/// system browser, where the same page the list links to plays
+/// with the browser's own profile, codecs and popup handling.
+/// Same embed-host pinning as the player window, so this can
+/// never become an arbitrary-URL opener.
+#[tauri::command]
+pub fn open_soccer_in_browser(app: tauri::AppHandle, embed_url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = validated_embed_url(&embed_url)?;
+    app.opener()
+        .open_url(url.to_string(), None::<&str>)
+        .map_err(|_| "could not open the match in your browser".to_string())
 }
 
 /// Close the Soccer player window (stops playback). A no-op when
@@ -559,11 +817,44 @@ fn stream_kind_of(url: &str) -> Option<crate::hls::StreamKind> {
     }
 }
 
+/// Weaker candidate shape: the manifest marker is in the path or
+/// query but not as the extension (tokenized playlist endpoints
+/// like `/live/<id>/m3u8?tok=...`). Only tried after strict
+/// `.m3u8`/`.mpd` candidates, and the manifest sniff still has
+/// the final word, so a false positive costs one fetch.
+fn weak_stream_kind_of(url: &str) -> Option<crate::hls::StreamKind> {
+    if stream_kind_of(url).is_some() {
+        return None; // already a strict candidate
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !public_host(&parsed)
+    {
+        return None;
+    }
+    let hay = format!(
+        "{}?{}",
+        parsed.path().to_ascii_lowercase(),
+        parsed.query().unwrap_or("").to_ascii_lowercase()
+    );
+    if hay.contains("m3u8") {
+        Some(crate::hls::StreamKind::Hls)
+    } else if hay.contains(".mpd") || hay.contains("/mpd") {
+        Some(crate::hls::StreamKind::Dash)
+    } else {
+        None
+    }
+}
+
 /// Undo the escaping embed pages apply to URLs in JS/JSON/HTML.
 fn unescape_embed_text(html: &str) -> String {
     html.replace("\\/", "/")
         .replace("\\u0026", "&")
         .replace("\\u003d", "=")
+        .replace("\\u002f", "/")
+        .replace("\\u002F", "/")
         .replace("&amp;", "&")
         .replace("&#38;", "&")
 }
@@ -579,6 +870,7 @@ fn trim_url_tail(u: &str) -> &str {
 pub fn extract_stream_candidates(html: &str) -> Vec<String> {
     let text = unescape_embed_text(html);
     let mut out: Vec<String> = Vec::new();
+    let mut weak: Vec<String> = Vec::new();
     let mut rest = text.as_str();
     while let Some(at) = rest.find("https://") {
         let tail = &rest[at..];
@@ -591,6 +883,11 @@ pub fn extract_stream_candidates(html: &str) -> Vec<String> {
             if out.len() >= MAX_STREAM_CANDIDATES {
                 break;
             }
+        } else if weak_stream_kind_of(candidate).is_some()
+            && !weak.iter().any(|u| u == candidate)
+            && weak.len() < MAX_STREAM_CANDIDATES
+        {
+            weak.push(candidate.to_string());
         }
         rest = &tail[8..];
     }
@@ -599,16 +896,19 @@ pub fn extract_stream_candidates(html: &str) -> Vec<String> {
     if out.len() < MAX_STREAM_CANDIDATES {
         for blob in base64_blobs(&text) {
             use base64::Engine as _;
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(blob.as_bytes())
-            else {
+            // Plain base64, and the reversed-string variant some
+            // players wrap sources in (`split('').reverse()`).
+            let reversed: String = blob.chars().rev().collect();
+            let decoded_text = [blob.as_str(), reversed.as_str()].iter().find_map(|b| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b.as_bytes())
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .filter(|t| t.contains("https://"))
+            });
+            let Some(decoded) = decoded_text else {
                 continue;
             };
-            let Ok(decoded) = String::from_utf8(bytes) else {
-                continue;
-            };
-            if !decoded.contains("https://") {
-                continue;
-            }
             for candidate in extract_stream_candidates(&decoded) {
                 if !out.contains(&candidate) {
                     out.push(candidate);
@@ -617,6 +917,58 @@ pub fn extract_stream_candidates(html: &str) -> Vec<String> {
                     }
                 }
             }
+        }
+    }
+    for candidate in weak {
+        if out.len() >= MAX_STREAM_CANDIDATES {
+            break;
+        }
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// Relative / protocol-relative stream references (`/live/x.m3u8`,
+/// `//cdn.example.net/x.m3u8`) resolved against the page URL.
+/// Players served from the embed host itself often reference the
+/// manifest this way, which the absolute-URL scan cannot see.
+pub fn extract_relative_stream_candidates(html: &str, page_url: &str) -> Vec<String> {
+    let Ok(base) = url::Url::parse(page_url) else {
+        return Vec::new();
+    };
+    let text = unescape_embed_text(html);
+    let mut out: Vec<String> = Vec::new();
+    for marker in [".m3u8", ".mpd"] {
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(marker) {
+            let upto = &rest[..at + marker.len()];
+            // Walk back to the opening quote / bracket.
+            let start = upto
+                .rfind(['"', '\'', '(', '=', ' ', '<', '`'])
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let raw = &upto[start..];
+            // Query string after the marker, if present.
+            let after = &rest[at + marker.len()..];
+            let query: String = after
+                .chars()
+                .take_while(|c| !matches!(c, '"' | '\'' | '<' | '>' | ' ' | '`' | '\\'))
+                .collect();
+            let reference = format!("{raw}{query}");
+            if !reference.starts_with("https://") {
+                if let Ok(joined) = base.join(&reference) {
+                    let candidate = trim_url_tail(joined.as_str()).to_string();
+                    if stream_kind_of(&candidate).is_some() && !out.contains(&candidate) {
+                        out.push(candidate);
+                        if out.len() >= MAX_STREAM_CANDIDATES {
+                            return out;
+                        }
+                    }
+                }
+            }
+            rest = &rest[at + marker.len()..];
         }
     }
     out
@@ -653,7 +1005,7 @@ pub fn extract_iframe_sources(html: &str, page_url: &str) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     let mut rest = html;
-    while let Some(at) = rest.find("<iframe") {
+    while let Some(at) = rest.find("<iframe").or_else(|| rest.find("<embed")) {
         let tag_rest = &rest[at..];
         let Some(tag_end) = tag_rest.find('>') else {
             break;
@@ -710,8 +1062,22 @@ async fn fetch_embed_page(
         .header(reqwest::header::REFERER, referer)
         .header(
             reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("Sec-Fetch-User", "?1")
+        // Client hints matching CHROME_UA (Chrome/136), so the
+        // header set is self-consistent like a real navigation.
+        .header(
+            "sec-ch-ua",
+            "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"",
+        )
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", "\"Windows\"")
         .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
         .send()
         .await
@@ -781,8 +1147,15 @@ async fn resolve_embed_page(
 > {
     let html = fetch_embed_page(client, page_url, referer).await?;
     let headers = stream_headers(page_url);
-    for candidate in extract_stream_candidates(&html) {
-        let Some(kind) = stream_kind_of(&candidate) else {
+    let mut candidates = extract_stream_candidates(&html);
+    for candidate in extract_relative_stream_candidates(&html, page_url) {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    for candidate in candidates {
+        let Some(kind) = stream_kind_of(&candidate).or_else(|| weak_stream_kind_of(&candidate))
+        else {
             continue;
         };
         if manifest_ok(client, &candidate, &headers, &kind).await {
@@ -981,7 +1354,7 @@ mod tests {
     }
 
     #[test]
-    fn player_navigation_is_https_only() {
+    fn player_navigation_policy() {
         let ok = |u: &str| soccer_navigation_allowed(&url::Url::parse(u).unwrap());
         assert!(ok("https://beststreameast.xyz/match/a-vs-b/123/"));
         // Player/CDN/Cloudflare redirect hosts are not enumerable
@@ -989,11 +1362,56 @@ mod tests {
         // navigated to top-level; popups stay denied.
         assert!(ok("https://player.example.net/embed/1"));
         assert!(ok("about:blank"));
-        assert!(!ok("http://beststreameast.xyz/match/a-vs-b/123/"));
+        // http redirect + page-created blob pages are allowed in
+        // this IPC-less window; denying them was a blank page.
+        assert!(ok("http://beststreameast.xyz/match/a-vs-b/123/"));
+        assert!(ok("blob:https://beststreameast.xyz/abc"));
         assert!(!ok("data:text/html,hi"));
         assert!(!ok("javascript:alert(1)"));
         assert!(!ok("file:///etc/passwd"));
         assert!(!ok("tauri://localhost/index.html"));
+    }
+
+    #[test]
+    fn popup_policy_allows_blank_and_embed_only() {
+        let decide = |u: &str| soccer_popup_decision(&url::Url::parse(u).unwrap());
+        assert_eq!(decide("about:blank"), SoccerPopup::AllowBlank);
+        assert_eq!(
+            decide("https://beststreameast.xyz/match/a-vs-b/123/"),
+            SoccerPopup::NavigateSameWindow
+        );
+        assert_eq!(
+            decide("https://player.beststreameast.xyz/embed/1"),
+            SoccerPopup::NavigateSameWindow
+        );
+        assert_eq!(decide("https://ads.example.net/pop"), SoccerPopup::Deny);
+        assert_eq!(
+            decide("https://beststreameast.xyz.evil.com/pop"),
+            SoccerPopup::Deny
+        );
+        assert_eq!(
+            decide("http://beststreameast.xyz/match/a/1/"),
+            SoccerPopup::Deny
+        );
+    }
+
+    #[test]
+    fn weak_and_relative_stream_candidates() {
+        // Weak shape (marker not the extension) after strict ones.
+        let html = "https://cdn.example.net/live/abc/m3u8?tok=1 https://cdn.example.net/a.m3u8";
+        let got = extract_stream_candidates(html);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].ends_with("/a.m3u8"), "strict candidate first");
+        assert!(weak_stream_kind_of(&got[1]).is_some());
+        // Relative + protocol-relative references resolve.
+        let html =
+            r#"<script>var a="/live/x.m3u8?tok=9";var b="//cdn.example.net/y.m3u8";</script>"#;
+        let got = extract_relative_stream_candidates(html, "https://beststreameast.xyz/match/a/1/");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got
+            .iter()
+            .any(|u| u.contains("beststreameast.xyz/live/x.m3u8?tok=9")));
+        assert!(got.iter().any(|u| u.contains("cdn.example.net/y.m3u8")));
     }
 
     #[test]

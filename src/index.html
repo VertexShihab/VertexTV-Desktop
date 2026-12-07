@@ -149,7 +149,7 @@ window.__loadVendor = (function () {
         <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg></span>
         <span class="nav-lbl">Settings</span>
       </button>
-      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.9</span></span>
+      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.10</span></span>
     </div>
   </aside>
   <div class="app-main">
@@ -485,9 +485,10 @@ window.__loadVendor = (function () {
          streamking.cx soccer category (fresh fetch, short memory
          cache, 5-minute auto-refresh while open). A match opens
          its embed page top-level in a dedicated player window
-         (the embed host refuses framing), with popups and
-         non-HTTPS navigation denied in Rust. No direct stream
-         is resolved. -->
+         (the embed host refuses framing). Direct playback in
+         the app player is tried first; the player window
+         reports host-only diagnostics to the now-playing bar,
+         and Open in browser is the last-resort fallback. -->
     <section id="view-soccer" class="view hidden">
       <div id="soccerList">
         <div class="iptv-head">
@@ -523,11 +524,13 @@ window.__loadVendor = (function () {
           <div class="grow soccer-player-titlewrap">
             <p class="soccer-player-title" id="soccerPlayerTitle">Match</p>
             <p id="soccerPlayerSub" class="status"></p>
+            <p id="soccerPlayerDiag" class="status soccer-diag hidden"></p>
           </div>
           <span id="soccerPlayerLive" class="live-badge hidden">LIVE</span>
           <div class="iptv-actions soccer-player-actions">
             <button id="btnSoccerFocus" class="btn" type="button">Focus player</button>
             <button id="btnSoccerReload" class="btn" type="button">Reload</button>
+            <button id="btnSoccerBrowser" class="btn" type="button">Open in browser</button>
             <button id="btnSoccerClose" class="btn" type="button">Close player</button>
           </div>
         </div>
@@ -623,7 +626,7 @@ window.__loadVendor = (function () {
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.9</span></p>
+          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.10</span></p>
           <p class="muted">Live events, channels, highlights and scores, plus your own IPTV playlists, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>

@@ -1578,6 +1578,8 @@ body.player-mode #multiview { top: 40px; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .soccer-player-bar .status { margin: 2px 0 0; }
+.soccer-diag { font-size: 12px; overflow-wrap: anywhere; }
+.soccer-diag.hidden { display: none; }
 .soccer-player-actions { flex-wrap: wrap; }
 #soccerPlayerError { margin-top: 0; }
 @media (max-width: 900px) {

@@ -392,3 +392,48 @@ test('resolve failure falls back to the player window with the bar accurate', as
   assert.equal(S.state.soccer.watchingMode, 'window');
   assert.match(byId.soccerPlayerSub.textContent, /Soccer player window/);
 });
+
+test('player diagnostics render in the now-playing bar', async () => {
+  const { sandbox, nav, byId } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  assert.equal(await S.openSoccerWatch(first), true);
+  assert.equal(S.state.soccer.watchingMode, 'window');
+  S.onSoccerDiag({ kind: 'opening', host: 'beststreameast.xyz', detail: 'loading player window' });
+  S.onSoccerDiag({ kind: 'loaded', host: 'beststreameast.xyz', detail: 'page loaded' });
+  S.onSoccerDiag({ kind: 'player', host: '', detail: 'no-video videos=0 frames=1' });
+  assert.equal(byId.soccerPlayerDiag.classList.contains('hidden'), false);
+  assert.match(byId.soccerPlayerDiag.textContent, /no-video/);
+  assert.match(byId.soccerPlayerDiag.textContent, /Open in browser/);
+  // Playing state clears the browser hint.
+  S.onSoccerDiag({ kind: 'player', host: '', detail: 'playing videos=1 frames=1' });
+  assert.match(byId.soccerPlayerDiag.textContent, /playing/);
+  assert.doesNotMatch(byId.soccerPlayerDiag.textContent, /use Open in browser/);
+  // Trail is capped and junk payloads are ignored.
+  S.onSoccerDiag(null);
+  S.onSoccerDiag({ nope: true });
+  for (let i = 0; i < 20; i++) S.onSoccerDiag({ kind: 'nav', host: 'h' + i + '.example.net', detail: 'navigating' });
+  assert.ok(S.state.soccer.diag.length <= 12);
+  await S.closeSoccerWatch();
+  assert.equal(S.state.soccer.diag.length, 0);
+});
+
+test('open in browser fallback uses the watching match', async () => {
+  const { sandbox, nav } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  assert.equal(await S.openSoccerWatch(first), true);
+  // Demo embed is allowed in mock mode; the command resolves.
+  assert.equal(await S.openSoccerInBrowser(), true);
+  assert.equal(await S.openSoccerInBrowser(first), true);
+  // A foreign embed is refused before any invoke.
+  assert.equal(await S.openSoccerInBrowser({
+    id: 'x', name: 'A vs B', embed_url: 'https://example.com/match/a/1/',
+  }), false);
+});
