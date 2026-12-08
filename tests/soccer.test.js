@@ -407,6 +407,9 @@ test('player diagnostics render in the now-playing bar', async () => {
   S.onSoccerDiag({ kind: 'player', host: '', detail: 'no-video videos=0 frames=1' });
   assert.equal(byId.soccerPlayerDiag.classList.contains('hidden'), false);
   assert.match(byId.soccerPlayerDiag.textContent, /no-video/);
+  assert.equal(
+    S.soccerDiagLabel({ kind: 'capture', host: 'cdn.example.net', detail: 'stream candidate found, checking it' }),
+    'stream candidate found, checking it (cdn.example.net)');
   assert.match(byId.soccerPlayerDiag.textContent, /Open in browser/);
   // Playing state clears the browser hint.
   S.onSoccerDiag({ kind: 'player', host: '', detail: 'playing videos=1 frames=1' });
@@ -438,7 +441,7 @@ test('open in browser fallback uses the watching match', async () => {
   }), false);
 });
 
-test('website mode is default, match list toggle swaps modes', async () => {
+test('match list is default, website toggle swaps modes', async () => {
   const { sandbox, nav, byId } = loadApp();
   // index.html ships #player-root hidden; mirror that in the stub.
   sandbox.document.getElementById('player-root').hidden = true;
@@ -446,9 +449,10 @@ test('website mode is default, match list toggle swaps modes', async () => {
   nav.goTab('soccer');
   await sleep(20);
   const S = soccer(sandbox);
-  assert.equal(S.state.soccer.mode, 'site');
-  // index.html ships the section with soccer-site-mode; the stub
-  // DOM does not parse HTML, so re-apply the mode to check wiring.
+  // Native match list is the default surface (v0.4.13); the raw
+  // website is only the secondary toggle.
+  assert.equal(S.state.soccer.mode, 'list');
+  assert.equal(byId['view-soccer'].classList.contains('soccer-site-mode'), false);
   S.setSoccerMode('site');
   await sleep(20);
   assert.equal(byId['view-soccer'].classList.contains('soccer-site-mode'), true);

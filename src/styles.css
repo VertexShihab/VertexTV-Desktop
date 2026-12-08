@@ -1593,12 +1593,12 @@ body.player-mode #multiview { top: 40px; }
 }
 
 /* --- Soccer Streams: direct website (child webview) --------------
-   Website mode (default): the section fills the content height,
+   Website mode (secondary toggle): the section fills the content height,
    the native toolbar + status sit above, and the child webview is
    positioned by Rust exactly over .soccer-site-host (frontend
    measures it). The fallback card inside the host is what shows
    before the webview covers it, or if creation fails. Match list
-   mode swaps back to the native list; the toolbar toggle stays. */
+   mode (the default) shows the native list; the toggle stays. */
 #view-soccer.soccer-site-mode {
   display: flex; flex-direction: column;
   height: calc(100vh - 54px - 60px); min-height: 420px;

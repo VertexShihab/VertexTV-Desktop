@@ -10,16 +10,17 @@
 //! disk), parses the cards, and hands the frontend match name,
 //! kickoff / live-until epochs, status and the embed reference.
 //!
-//! The Soccer Streams tab itself opens the category page directly
-//! inside the app content area as a top-level child webview
-//! (`soccer_site_show`, Tauri multiwebview) — match clicks navigate
-//! that same webview to the embed/player. The native parsed list
-//! stays behind a toggle as fallback: its playback tries the app's
-//! own player first (`resolve_soccer_stream` below: embed page ->
-//! validated manifest -> loopback proxy) and falls back to the
-//! embed page loaded top-level in a dedicated Tauri webview window
-//! (`open_soccer_player`), with a system-browser open
-//! (`open_soccer_in_browser`) as the last resort.
+//! The Soccer Streams tab defaults to the native parsed match
+//! list (the raw website stays behind a secondary Website toggle,
+//! a top-level child webview via `soccer_site_show`). A match
+//! click plays in the app's own player: first the direct resolver
+//! (`resolve_soccer_stream`: embed page -> validated manifest ->
+//! loopback proxy), then runtime capture (a hidden offscreen
+//! helper webview loads the embed top-level and reports the
+//! manifest the player itself requests — see the capture section
+//! below). Only if both fail does it fall back to the embed page
+//! top-level in a dedicated player window (`open_soccer_player`),
+//! with a system-browser open (`open_soccer_in_browser`) last.
 //! The player window reports host-only diagnostics
 //! (`soccer-player:diag`) so a failed play shows exactly where it
 //! stopped. It cannot be
@@ -841,6 +842,9 @@ pub fn open_soccer_in_browser(app: tauri::AppHandle, embed_url: String) -> Resul
 /// handler still emits `soccer-player:closed` for the list.
 #[tauri::command]
 pub async fn close_soccer_player(app: tauri::AppHandle) -> Result<(), String> {
+    // Closing also cancels an in-flight stream capture (the
+    // now-playing bar's Close works while still resolving).
+    cancel_soccer_capture(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = soccer_player_lock().lock().unwrap();
         destroy_soccer_player(&app);
@@ -1630,10 +1634,11 @@ async fn manifest_ok(
     stream_url: &str,
     headers: &std::collections::HashMap<String, String>,
     kind: &crate::hls::StreamKind,
+    timeout_secs: u64,
 ) -> bool {
     let mut req = client
         .get(stream_url)
-        .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS));
+        .timeout(std::time::Duration::from_secs(timeout_secs));
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -1683,7 +1688,7 @@ async fn resolve_embed_page(
         else {
             continue;
         };
-        if manifest_ok(client, &candidate, &headers, &kind).await {
+        if manifest_ok(client, &candidate, &headers, &kind, 8).await {
             return Ok((candidate, headers, kind));
         }
     }
@@ -1699,20 +1704,432 @@ async fn resolve_embed_page(
     Err("no direct stream could be read from the match embed".to_string())
 }
 
-/// Try direct playback: resolve the match embed to a stream and
-/// register it with the loopback proxy for the app's own player.
+// ---------------------------------------------------------------------------
+// Runtime capture (second own-player path, v0.4.13).
+//
+// The direct resolver above reads the embed page over plain HTTP,
+// which the embed host refuses from some networks (403 on this VM;
+// the user's PC loads the same page fine in a browser). So when
+// direct resolution fails, a hidden offscreen helper webview loads
+// the embed top-level on the user's own machine — same profile,
+// browser args, popup/navigation/permission policy as the player
+// window, and likewise NO Tauri IPC capability — with
+// src/soccer-capture.js injected into every frame. The script
+// watches for the manifest the embed player itself requests
+// (fetch/XHR, media src, performance entries, DOM/scripts) and
+// reports candidates through document.title (VTXCAP: + base64
+// JSON), the channel that grants the page nothing. Rust validates
+// each candidate exactly like a direct one (HTTPS, public host,
+// no credentials, manifest sniff with the reporting page as
+// Referer, then the embed as Referer) and registers the winner
+// with the loopback proxy for the app's own player. The helper is
+// destroyed (about:blank first, so no ghost audio) on capture,
+// timeout (~25 s), supersede (another match clicked / Close) or
+// app exit; failure falls back to the player window, then Open
+// in browser. Candidate URLs live only in this session state and
+// the proxy registry — never frontend, disk, logs or errors;
+// diagnostics carry hosts and stage names only.
+// ---------------------------------------------------------------------------
+
+pub const SOCCER_CAPTURE_LABEL: &str = "soccer-capture";
+const CAPTURE_TIMEOUT_SECS: u64 = 25;
+const CAPTURE_SCRIPT: &str = include_str!("../../src/soccer-capture.js");
+
+#[derive(Default)]
+struct CaptureSession {
+    generation: u64,
+    active: bool,
+    helper_closed: bool,
+    /// (candidate stream URL, reporting page URL) in arrival order.
+    candidates: Vec<(String, String)>,
+}
+
+fn capture_session() -> &'static std::sync::Mutex<CaptureSession> {
+    static SESSION: std::sync::OnceLock<std::sync::Mutex<CaptureSession>> =
+        std::sync::OnceLock::new();
+    SESSION.get_or_init(|| std::sync::Mutex::new(CaptureSession::default()))
+}
+
+/// Serializes helper-window create/reuse/destroy on blocking
+/// threads, like the player/site locks (never the main thread).
+fn soccer_capture_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+static SOCCER_CAPTURE_CLOSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Decode + validate one VTXCAP title report. Pure; fixture-tested.
+/// Returns (candidate, reporting page); both HTTPS, public host,
+/// no embedded credentials, candidate manifest-shaped.
+fn decode_capture_title(title: &str) -> Option<(String, String)> {
+    use base64::Engine as _;
+    let payload = title.strip_prefix("VTXCAP:")?;
+    if payload.is_empty() || payload.len() > 8192 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.as_bytes())
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let candidate = value.get("u")?.as_str()?;
+    let page = value.get("p")?.as_str()?;
+    if candidate.len() > 4096 || page.len() > 4096 {
+        return None;
+    }
+    if stream_kind_of(candidate).is_none() && weak_stream_kind_of(candidate).is_none() {
+        return None;
+    }
+    let parsed_page = url::Url::parse(page).ok()?;
+    if parsed_page.scheme() != "https"
+        || !parsed_page.username().is_empty()
+        || parsed_page.password().is_some()
+        || !public_host(&parsed_page)
+    {
+        return None;
+    }
+    Some((candidate.to_string(), page.to_string()))
+}
+
+/// Record a candidate from the helper (title handler). Only while
+/// a capture is active; deduped and capped. Returns true when new.
+fn note_capture_candidate(candidate: String, page: String) -> bool {
+    let mut session = capture_session().lock().unwrap();
+    if !session.active
+        || session.candidates.len() >= 24
+        || session.candidates.iter().any(|(u, _)| u == &candidate)
+    {
+        return false;
+    }
+    session.candidates.push((candidate, page));
+    true
+}
+
+/// Begin a capture session, superseding any in-flight one (its
+/// poll loop sees the generation move and bails without touching
+/// the helper, which the new session reuses or rebuilds).
+fn begin_capture() -> u64 {
+    let mut session = capture_session().lock().unwrap();
+    session.generation += 1;
+    session.active = true;
+    session.helper_closed = false;
+    session.candidates.clear();
+    session.generation
+}
+
+fn capture_is_current(generation: u64) -> bool {
+    let session = capture_session().lock().unwrap();
+    session.active && session.generation == generation
+}
+
+/// End the session if it is still the current one.
+fn end_capture(generation: u64) {
+    let mut session = capture_session().lock().unwrap();
+    if session.generation == generation {
+        session.active = false;
+        session.candidates.clear();
+    }
+}
+
+/// Destroy the helper window (stops any ghost audio with it).
+/// Lock-free and non-blocking — safe from the main thread during
+/// app exit, like destroy_soccer_player.
+pub fn destroy_soccer_capture(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window(SOCCER_CAPTURE_LABEL) {
+        SOCCER_CAPTURE_CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(blank) = url::Url::parse("about:blank") {
+            let _ = window.navigate(blank);
+        }
+        let _ = window.destroy();
+    }
+}
+
+/// Cancel any in-flight capture and destroy the helper. Called
+/// when a new resolve supersedes it, on Close player, and at app
+/// exit (via destroy_soccer_capture there).
+pub fn cancel_soccer_capture(app: &tauri::AppHandle) {
+    {
+        let mut session = capture_session().lock().unwrap();
+        session.generation += 1;
+        session.active = false;
+        session.candidates.clear();
+    }
+    destroy_soccer_capture(app);
+}
+
+/// Create (or reuse + navigate) the offscreen helper on the embed
+/// page. Blocking-thread only, under the capture lock — window
+/// creation must never run on the main thread (wry#583 lesson).
+fn open_capture_helper_blocking(app: tauri::AppHandle, url: url::Url) -> Result<(), String> {
+    let _guard = soccer_capture_lock().lock().unwrap();
+    if SOCCER_CAPTURE_CLOSING.load(std::sync::atomic::Ordering::SeqCst) {
+        for _ in 0..60 {
+            if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_some() {
+            destroy_soccer_capture(&app);
+            for _ in 0..20 {
+                if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        SOCCER_CAPTURE_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Some(window) = app.get_webview_window(SOCCER_CAPTURE_LABEL) {
+        window
+            .navigate(url)
+            .map_err(|_| "could not load the match for stream capture".to_string())?;
+        // Keep it offscreen and unfocused on reuse too.
+        let _ = window.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
+        return Ok(());
+    }
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map(|d| d.join("soccer-player-profile"))
+        .ok();
+    let app_nav = app.clone();
+    let app_popup = app.clone();
+    let app_load = app.clone();
+    let app_title = app.clone();
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        SOCCER_CAPTURE_LABEL,
+        tauri::WebviewUrl::External(url),
+    )
+    .title("VertexTV stream capture")
+    .inner_size(1024.0, 576.0)
+    // Offscreen but "visible": a truly hidden/minimized window
+    // reports document.hidden and many players never start;
+    // offscreen keeps visibilityState visible so the embed
+    // behaves as it does for a viewer, without ever painting
+    // over the app. No decorations, no taskbar entry, no focus.
+    .position(-10000.0, -10000.0)
+    .decorations(false)
+    .skip_taskbar(true)
+    .focused(false)
+    .resizable(false)
+    .background_color(tauri::window::Color(0, 0, 0, 255))
+    .additional_browser_args(SOCCER_PLAYER_BROWSER_ARGS)
+    .initialization_script_for_all_frames(CAPTURE_SCRIPT)
+    .on_navigation(move |url| {
+        let allowed = soccer_navigation_allowed(url);
+        if !allowed {
+            emit_soccer_diag(
+                &app_nav,
+                "capture",
+                &diag_host(url),
+                "navigation blocked by policy",
+            );
+        }
+        allowed
+    })
+    .on_new_window(move |url, _features| match soccer_popup_decision(&url) {
+        SoccerPopup::AllowBlank => tauri::webview::NewWindowResponse::Allow,
+        SoccerPopup::NavigateSameWindow => {
+            if let Some(window) = app_popup.get_webview_window(SOCCER_CAPTURE_LABEL) {
+                let _ = window.navigate(url);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        }
+        SoccerPopup::Deny => {
+            emit_soccer_diag(&app_popup, "capture", &diag_host(&url), "popup blocked");
+            tauri::webview::NewWindowResponse::Deny
+        }
+    })
+    .on_page_load(move |_webview, payload| {
+        if payload.url().as_str() == "about:blank" {
+            return;
+        }
+        let detail = match payload.event() {
+            tauri::webview::PageLoadEvent::Started => "loading match page",
+            tauri::webview::PageLoadEvent::Finished => "match page loaded, waiting for stream",
+        };
+        emit_soccer_diag(&app_load, "capture", &diag_host(payload.url()), detail);
+    })
+    .on_document_title_changed(move |webview, title| {
+        if let Some((candidate, page)) = decode_capture_title(&title) {
+            let host = url::Url::parse(&candidate)
+                .map(|u| diag_host(&u))
+                .unwrap_or_default();
+            if note_capture_candidate(candidate, page) {
+                emit_soccer_diag(
+                    &app_title,
+                    "capture",
+                    &host,
+                    "stream candidate found, checking it",
+                );
+            }
+            // Restore the helper title the script borrowed.
+            let _ = webview.set_title("VertexTV stream capture");
+        }
+        // Any other title (the page's own) is ignored: the helper
+        // is never shown, and page titles are not diagnostics here.
+    })
+    .on_permission_request(|_webview, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        match kind {
+            PermissionKind::MediaKeySystemAccess | PermissionKind::PointerLock => {
+                PermissionResponse::Allow
+            }
+            _ => PermissionResponse::Deny,
+        }
+    });
+    if let Some(dir) = data_dir {
+        builder = builder.data_directory(dir);
+    }
+    let window = builder
+        .build()
+        .map_err(|_| "could not open the stream capture helper".to_string())?;
+    SOCCER_CAPTURE_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { .. } => {
+            SOCCER_CAPTURE_CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        tauri::WindowEvent::Destroyed => {
+            SOCCER_CAPTURE_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
+            capture_session().lock().unwrap().helper_closed = true;
+        }
+        _ => {}
+    });
+    Ok(())
+}
+
+/// Run one capture: helper loads the embed, candidates are
+/// validated as they arrive, first good manifest wins. Bounded
+/// by CAPTURE_TIMEOUT_SECS; supersede/close bail out fast.
+async fn capture_soccer_stream(
+    app: &tauri::AppHandle,
+    client: &reqwest::Client,
+    embed: &url::Url,
+) -> Result<
+    (
+        String,
+        std::collections::HashMap<String, String>,
+        crate::hls::StreamKind,
+    ),
+    String,
+> {
+    let generation = begin_capture();
+    emit_soccer_diag(app, "capture", &diag_host(embed), "opening stream capture");
+    let app_open = app.clone();
+    let embed_open = embed.clone();
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        open_capture_helper_blocking(app_open, embed_open)
+    })
+    .await
+    .map_err(|_| "could not open the stream capture helper".to_string())
+    .and_then(|r| r);
+    if let Err(e) = opened {
+        end_capture(generation);
+        return Err(e);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CAPTURE_TIMEOUT_SECS);
+    let mut tried: HashSet<String> = HashSet::new();
+    let result = loop {
+        if !capture_is_current(generation) {
+            break Err("stream capture was superseded".to_string());
+        }
+        let (candidates, helper_closed) = {
+            let session = capture_session().lock().unwrap();
+            (session.candidates.clone(), session.helper_closed)
+        };
+        let mut found = None;
+        for (candidate, page) in candidates {
+            if tried.contains(&candidate) {
+                continue;
+            }
+            tried.insert(candidate.clone());
+            let Some(kind) = stream_kind_of(&candidate).or_else(|| weak_stream_kind_of(&candidate))
+            else {
+                continue;
+            };
+            // Referer variants: the frame that requested the
+            // manifest first, then the embed page itself.
+            for referer in [page.as_str(), embed.as_str()] {
+                let headers = stream_headers(referer);
+                if manifest_ok(client, &candidate, &headers, &kind, 6).await {
+                    found = Some((candidate.clone(), headers, kind.clone()));
+                    break;
+                }
+                if !capture_is_current(generation) {
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some(found) = found {
+            emit_soccer_diag(
+                app,
+                "capture",
+                &url::Url::parse(&found.0)
+                    .map(|u| diag_host(&u))
+                    .unwrap_or_default(),
+                "stream captured for the VertexTV player",
+            );
+            break Ok(found);
+        }
+        if helper_closed {
+            break Err("the stream capture helper was closed".to_string());
+        }
+        if std::time::Instant::now() >= deadline {
+            emit_soccer_diag(app, "capture", &diag_host(embed), "no stream found in time");
+            break Err("no stream could be captured from the match embed".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    // Only the current session owns the helper; a superseded one
+    // leaves it to its successor.
+    if capture_is_current(generation) {
+        end_capture(generation);
+        destroy_soccer_capture(app);
+    }
+    result
+}
+
+/// Play in the app's own player: resolve the match embed to a
+/// stream and register it with the loopback proxy. Path 1 is the
+/// direct resolver (bounded, so a slow embed cannot stall the
+/// click); path 2 is runtime capture in the offscreen helper.
 /// Fresh on every call (the player re-resolves through here too);
-/// on any failure the frontend falls back to the player window.
+/// on total failure the frontend falls back to the player window.
+/// A new call supersedes any capture still running.
 #[tauri::command]
 pub async fn resolve_soccer_stream(
+    app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     embed_url: String,
     title: String,
 ) -> Result<crate::resolve::ResolveResult, String> {
     let url = validated_embed_url(&embed_url)?;
+    cancel_soccer_capture(&app);
     let client = state.proxy.client();
-    let (stream_url, headers, kind) =
-        resolve_embed_page(&client, url.as_str(), SOCCER_PAGE_URL, 0).await?;
+    emit_soccer_diag(&app, "capture", &diag_host(&url), "checking direct stream");
+    let direct = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        resolve_embed_page(&client, url.as_str(), SOCCER_PAGE_URL, 0),
+    )
+    .await;
+    let (stream_url, headers, kind) = match direct {
+        Ok(Ok(found)) => found,
+        _ => {
+            emit_soccer_diag(
+                &app,
+                "capture",
+                &diag_host(&url),
+                "direct stream unavailable, capturing from match page",
+            );
+            capture_soccer_stream(&app, &client, &url).await?
+        }
+    };
     let (proxy_url, _token) =
         crate::hls::register_session(&state.proxy, stream_url, headers, kind.clone(), None);
     Ok(crate::resolve::ResolveResult {
@@ -2011,5 +2428,90 @@ mod tests {
         let got = extract_iframe_sources(html, "https://beststreameast.xyz/match/a-vs-b/1/");
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got[1].starts_with("https://beststreameast.xyz/embed/2"));
+    }
+
+    #[test]
+    fn capture_title_decodes_and_validates() {
+        use base64::Engine as _;
+        let encode = |u: &str, p: &str| {
+            let json = serde_json::json!({ "u": u, "p": p }).to_string();
+            format!(
+                "VTXCAP:{}",
+                base64::engine::general_purpose::STANDARD.encode(json.as_bytes())
+            )
+        };
+        let ok = encode(
+            "https://cdn.example.net/live/a.m3u8?tok=1",
+            "https://player.example.net/embed/1",
+        );
+        let (candidate, page) = decode_capture_title(&ok).expect("valid report");
+        assert!(candidate.ends_with("/a.m3u8?tok=1"));
+        assert!(page.contains("player.example.net"));
+        // Weak manifest shape is accepted (sniff decides).
+        assert!(decode_capture_title(&encode(
+            "https://cdn.example.net/live/abc/m3u8?tok=1",
+            "https://beststreameast.xyz/match/a/1/",
+        ))
+        .is_some());
+        // Rejected: http, private host, credentials, non-manifest,
+        // bad page, garbage payload, missing prefix, oversized.
+        for bad in [
+            encode(
+                "http://cdn.example.net/a.m3u8",
+                "https://player.example.net/",
+            ),
+            encode("https://127.0.0.1/a.m3u8", "https://player.example.net/"),
+            encode(
+                "https://user:pass@cdn.example.net/a.m3u8",
+                "https://player.example.net/",
+            ),
+            encode(
+                "https://cdn.example.net/a.mp4",
+                "https://player.example.net/",
+            ),
+            encode(
+                "https://cdn.example.net/a.m3u8",
+                "http://player.example.net/",
+            ),
+            encode("https://cdn.example.net/a.m3u8", "https://localhost/"),
+            "VTXCAP:not-base64!!".to_string(),
+            "VTXCAP:".to_string(),
+            format!("VTXCAP:{}", "A".repeat(9000)),
+            "playing videos=1".to_string(),
+        ] {
+            assert!(decode_capture_title(&bad).is_none(), "{bad:.60}");
+        }
+    }
+
+    #[test]
+    fn capture_session_supersede_and_dedupe() {
+        // No active session: candidates are dropped.
+        {
+            let mut session = capture_session().lock().unwrap();
+            session.active = false;
+            session.candidates.clear();
+        }
+        assert!(!note_capture_candidate(
+            "https://cdn.example.net/a.m3u8".to_string(),
+            "https://player.example.net/".to_string(),
+        ));
+        let gen = begin_capture();
+        assert!(capture_is_current(gen));
+        assert!(note_capture_candidate(
+            "https://cdn.example.net/a.m3u8".to_string(),
+            "https://player.example.net/".to_string(),
+        ));
+        assert!(!note_capture_candidate(
+            "https://cdn.example.net/a.m3u8".to_string(),
+            "https://player.example.net/".to_string(),
+        ));
+        // A newer capture supersedes: old generation is stale and
+        // its candidate list is gone.
+        let gen2 = begin_capture();
+        assert!(!capture_is_current(gen));
+        assert!(capture_is_current(gen2));
+        assert!(capture_session().lock().unwrap().candidates.is_empty());
+        end_capture(gen2);
+        assert!(!capture_is_current(gen2));
     }
 }

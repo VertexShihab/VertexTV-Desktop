@@ -227,6 +227,7 @@ fn main() {
                         api.prevent_close();
                         soccer::destroy_soccer_player(&app_handle);
                         soccer::destroy_soccer_site(&app_handle);
+                        soccer::destroy_soccer_capture(&app_handle);
                         app_handle.exit(0);
                     }
                 });

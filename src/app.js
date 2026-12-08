@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.12');
+      return Promise.resolve('0.4.13');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.12', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.13', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -552,7 +552,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.12',
+  version: '0.4.13',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
   // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
@@ -560,9 +560,9 @@ const state = {
   soccer: {
     matches: [], fetchedAt: 0, filter: 'all', query: '',
     watching: null, // match object while playing (either path)
-    watchingMode: null, // 'direct' (own player) | 'window' (embed window)
+    watchingMode: null, // 'resolving' | 'direct' (own player) | 'window' (embed window)
     diag: [], // player-window diagnostics trail (hosts only)
-    mode: 'site', // 'site' (website in-app, default) | 'list' (native list)
+    mode: 'list', // 'list' (native list, default) | 'site' (website in-app)
     siteDiag: [], // site-webview diagnostics trail (hosts only)
   },
   // Bumped on every successful feed load / favourite toggle; the
@@ -2991,9 +2991,10 @@ function switchTab(tab, navEntry, seq) {
   if (tab === 'channels' && !state.loaded.channels) loadChannels(false);
   if (tab === 'highlights' && !state.loaded.highlights) loadHighlights(false);
   if (tab === 'scores') loadScores(false);
-  // Soccer: Website mode shows the in-app site webview (leaving
-  // hides + suspends it, no ghost audio); the separate player
-  // window, when used from the list, keeps playing across tabs.
+  // Soccer: the native match list is the default surface;
+  // Website mode (secondary toggle) shows the in-app site webview
+  // (leaving hides + suspends it, no ghost audio); the separate
+  // player window, when used, keeps playing across tabs.
   if (tab === 'soccer') {
     showSoccerSite();
     // Cached rows paint instantly; a list older than a minute
@@ -6066,15 +6067,17 @@ async function loadHighlightCacheInfo() {
 }
 
 // --- Soccer Streams -----------------------------------------------------------
-// Website mode (default): the category page in a top-level child
-// webview inside the content area (see the site section below).
-// Match list mode: native list parsed in Rust from the streamking.cx soccer
-// category (get_soccer_streams: fresh fetch, short memory cache,
-// embed references pinned to the embed host). A match tries the
-// app's own player first: Rust resolve_soccer_stream reads the
-// embed page, extracts + validates the manifest, and registers it
-// with the loopback proxy (stream URL never reaches the frontend).
-// On resolve or playback failure it falls back automatically to
+// Match list mode (default): native list parsed in Rust from the
+// streamking.cx soccer category (get_soccer_streams: fresh fetch,
+// short memory cache, embed references pinned to the embed host).
+// The raw website stays behind a secondary Website toggle (child
+// webview, see the site section below) — it is not the default
+// surface. A match click plays in the app's own player: Rust
+// resolve_soccer_stream first tries the direct resolver (embed
+// page -> validated manifest -> loopback proxy), then runtime
+// capture (hidden offscreen helper loads the embed and reports
+// the manifest its player requests; stream URL never reaches the
+// frontend). On resolve or playback failure it falls back to
 // the embed page top-level in a dedicated player window (Rust
 // open_soccer_player) — it cannot be framed here: the embed host
 // sends X-Frame-Options: SAMEORIGIN, so an iframe is refused.
@@ -6343,12 +6346,14 @@ function syncSoccerPlayerBar() {
   els.soccerPlayerTitle.textContent = m.name;
   const where = state.soccer.watchingMode === 'direct'
     ? 'Playing in the VertexTV player'
-    : 'Playing in the Soccer player window';
+    : state.soccer.watchingMode === 'resolving'
+      ? 'Finding the stream for the VertexTV player'
+      : 'Playing in the Soccer player window';
   els.soccerPlayerSub.textContent =
     `${where} · Kickoff ${soccerKickoffLabel(m)} · ${soccerRelativeLabel(m, status)}`;
   syncSoccerDiag();
   if (els.btnSoccerFocus) {
-    els.btnSoccerFocus.classList.toggle('hidden', state.soccer.watchingMode === 'direct');
+    els.btnSoccerFocus.classList.toggle('hidden', state.soccer.watchingMode !== 'window');
   }
   els.soccerPlayerLive.classList.toggle('hidden', status !== 'live');
 }
@@ -6373,6 +6378,7 @@ function soccerDiagLabel(d) {
     case 'player': return `Player state: ${d.detail}`;
     case 'popup': return `Popup handled${host} (${d.detail})`;
     case 'popup-blocked': return `Popup blocked${host}`;
+    case 'capture': return d.host ? `${d.detail} (${d.host})` : d.detail;
     default: return d.detail || d.kind;
   }
 }
@@ -6380,7 +6386,8 @@ function syncSoccerDiag() {
   if (!els.soccerPlayerDiag) return;
   const trail = state.soccer.diag;
   const show = !!state.soccer.watching
-    && state.soccer.watchingMode === 'window' && trail.length > 0;
+    && (state.soccer.watchingMode === 'window'
+      || state.soccer.watchingMode === 'resolving') && trail.length > 0;
   els.soccerPlayerDiag.classList.toggle('hidden', !show);
   if (!show) { els.soccerPlayerDiag.textContent = ''; return; }
   const latest = trail[trail.length - 1];
@@ -6480,6 +6487,14 @@ async function openSoccerWatch(m) {
   blurActiveForPlayer();
   state.soccer.diag = [];
   const token = ++soccerOpenToken;
+  // Show the now-playing bar in its resolving state right away:
+  // direct check, then capture (up to ~25 s) report stage lines
+  // into it, and Close player cancels the capture in Rust.
+  state.soccer.watching = m;
+  state.soccer.watchingMode = 'resolving';
+  soccerDirectKey = null;
+  syncSoccerPlayerBar();
+  renderSoccer();
   let resolved = null;
   try {
     resolved = await invoke('resolve_soccer_stream', { embedUrl: m.embed_url, title: m.name });
@@ -6504,7 +6519,7 @@ async function openSoccerWatch(m) {
       }], 0, { key: soccerDirectKey, reconnect: true });
     return true;
   }
-  toast('Direct playback did not work for this match — opening the player window.');
+  toast('Own-player playback did not work for this match — opening the player window.');
   return openSoccerWindow(m, token);
 }
 
@@ -6593,7 +6608,7 @@ function onSoccerPlayerClosed() {
 })();
 
 // --- Soccer website in-app (child webview) ------------------------------
-// Website mode is the default: Rust positions a top-level child
+// Website mode is the secondary toggle: Rust positions a top-level child
 // webview exactly over #soccerSiteHost (measured here, logical px
 // = CSS px relative to the window client area). ResizeObserver on
 // the host covers window resize, sidebar collapse/expand and
@@ -6710,7 +6725,7 @@ function queueSoccerSiteBounds() {
 }
 
 function setSoccerMode(mode) {
-  state.soccer.mode = mode === 'list' ? 'list' : 'site';
+  state.soccer.mode = mode === 'site' ? 'site' : 'list';
   if (els.soccerView) {
     els.soccerView.classList.toggle('soccer-site-mode', state.soccer.mode === 'site');
   }

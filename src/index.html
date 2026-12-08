@@ -154,7 +154,7 @@ window.__loadVendor = (function () {
         <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg></span>
         <span class="nav-lbl">Settings</span>
       </button>
-      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.12</span></span>
+      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.13</span></span>
     </div>
   </aside>
   <div class="app-main">
@@ -500,7 +500,7 @@ window.__loadVendor = (function () {
          line. The native parsed list stays behind the Match list
          toggle as fallback (direct playback, then the dedicated
          player window, then Open in browser). -->
-    <section id="view-soccer" class="view hidden soccer-site-mode">
+    <section id="view-soccer" class="view hidden">
       <div id="soccerSiteBar" class="soccer-site-bar">
         <div class="soccer-site-tools">
           <span class="soccer-site-only soccer-site-nav">
@@ -519,8 +519,8 @@ window.__loadVendor = (function () {
             <button id="btnSoccerSiteBrowser" class="btn" type="button">Open in browser</button>
           </span>
           <div class="seg soccer-mode-seg" id="soccerModeSeg" role="tablist" aria-label="Soccer view">
-            <button class="seg-btn active" data-soccer-mode="site" type="button">Website</button>
-            <button class="seg-btn" data-soccer-mode="list" type="button">Match list</button>
+            <button class="seg-btn active" data-soccer-mode="list" type="button">Match list</button>
+            <button class="seg-btn" data-soccer-mode="site" type="button">Website</button>
           </div>
         </div>
         <p id="soccerSiteStatus" class="status soccer-site-status" role="status">Loading soccer site…</p>
@@ -671,7 +671,7 @@ window.__loadVendor = (function () {
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.12</span></p>
+          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.13</span></p>
           <p class="muted">Live events, channels, highlights and scores, plus your own IPTV playlists, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
