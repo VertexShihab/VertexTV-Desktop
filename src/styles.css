@@ -27,13 +27,14 @@
   --card-shadow: none;
   --glass-fill: rgba(20,20,22,.72);
   --glass-fill-strong: rgba(20,20,22,.85);
-  /* Title bar design B glass: translucent grey over the black
-     canvas (mockup B bar reads lighter than the page), darker
-     search pill sunk into it, quiet cluster behind nav. */
-  --tb-glass: rgba(44,44,48,.58);
-  --tb-sheen: rgba(255,255,255,.07);
-  --tb-highlight: rgba(255,255,255,.08);
-  --tb-search-bg: rgba(10,10,12,.66);
+  /* Title bar design B layout, theme-matched colour (user order
+     2026-12-09): bar background is exactly --surface in both
+     themes, same as the sidebar — no glass tint/sheen. Search
+     pill sits one step up on the card token. */
+  --tb-glass: var(--surface);
+  --tb-sheen: transparent;
+  --tb-highlight: transparent;
+  --tb-search-bg: var(--card);
   --tb-cluster: rgba(255,255,255,.05);
   --tb-hover: rgba(255,255,255,.10);
   /* VertexTV aliases onto the AniStation tokens above. */
@@ -63,10 +64,10 @@
   --card-shadow: 0 1px 2px rgba(0,0,0,.05), 0 4px 14px rgba(0,0,0,.05);
   --glass-fill: rgba(255,255,255,.72);
   --glass-fill-strong: rgba(255,255,255,.86);
-  --tb-glass: rgba(255,255,255,.62);
-  --tb-sheen: rgba(255,255,255,.55);
-  --tb-highlight: rgba(255,255,255,.75);
-  --tb-search-bg: rgba(232,232,237,.82);
+  --tb-glass: var(--surface);
+  --tb-sheen: transparent;
+  --tb-highlight: transparent;
+  --tb-search-bg: var(--card2);
   --tb-cluster: rgba(0,0,0,.04);
   --tb-hover: rgba(0,0,0,.06);
   --accent-dim: rgba(0,0,0,.06);
@@ -119,10 +120,9 @@ a { color: var(--text); }
   flex: 0 0 54px; height: 54px; min-height: 54px; max-height: 54px;
   box-sizing: border-box; display: flex; align-items: center; gap: 0;
   font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-  background: linear-gradient(180deg, var(--tb-sheen), transparent 58%), var(--tb-glass);
-  -webkit-backdrop-filter: blur(22px) saturate(1.5);
-  backdrop-filter: blur(22px) saturate(1.5);
-  box-shadow: inset 0 1px 0 var(--tb-highlight);
+  /* Theme-matched (2026-12-09): exactly --surface, like the
+     sidebar, in dark and light — no glass/blur/sheen. */
+  background: var(--surface);
   border-bottom: 1px solid var(--line); user-select: none; -webkit-user-select: none;
   z-index: 100; padding: 0 0 0 17px;
 }
@@ -179,7 +179,7 @@ a { color: var(--text); }
 .tb-right { display: flex; align-items: center; gap: 0; flex: 0 0 auto; align-self: center; }
 #btnTheme { margin-right: 14px; }
 /* Window controls sit flush in the bar (AniStation .tb-win). */
-#topbar .win-controls { align-self: center; display: flex; align-items: center; gap: 2px; flex: 0 0 auto; padding: 0 3px 0 7px; }
+#topbar .win-controls { align-self: center; display: flex; align-items: center; gap: 4px; flex: 0 0 auto; padding: 0 6px 0 7px; }
 
 /* --- shell: sidebar + main below the titlebar --- */
 #app { display: flex; align-items: stretch; flex: 1; min-height: 0; }
@@ -340,7 +340,9 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .hero-card:hover { transform: translateY(-2px); border-color: hsla(var(--league-tint), 80%, 80%, .55); }
 .hero-card.is-offline { filter: saturate(.35); }
 .hero-top { display: flex; align-items: center; gap: 10px; }
-.hero-top .card-kebab-slot { margin-left: auto; }
+/* Kebab pushed to the card's right edge (user order 2026-12-09):
+   negative right margin eats most of the 22px card padding. */
+.hero-top .card-kebab-slot { margin-left: auto; margin-right: -14px; margin-top: -6px; }
 .hero-top .mc-live { color: #FF8FA8; }
 .hero-top .live-dot { background: #FF8FA8; }
 .hero-clock { color: rgba(255,255,255,.85); font-weight: 700; font-size: 12.5px; }
@@ -394,11 +396,14 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .t-viewall:hover { color: var(--text); }
 .event-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .event-row {
-  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 26px 30px; align-items: center; gap: 14px;
+  /* 4 children = 4 columns; the old extra 30px column held the
+     kebab ~44px in from the right edge (user order 2026-12-09:
+     kebab at the card right edge). */
+  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 30px; align-items: center; gap: 14px;
   background: linear-gradient(120deg, hsla(var(--league-tint, 262), 55%, 50%, .13), transparent 55%), var(--card);
   border: 1px solid var(--line);
   border-left: 3px solid hsla(var(--league-tint, 262), 65%, 55%, .75);
-  border-radius: var(--radius); padding: 12px 16px; text-align: left; color: var(--text);
+  border-radius: var(--radius); padding: 12px 6px 12px 16px; text-align: left; color: var(--text);
   width: 100%; box-shadow: var(--card-shadow);
   transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
@@ -941,12 +946,14 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-controls { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
 .p-controls .spacer { flex: 1; }
 .p-vol { width: 80px; accent-color: #fff; filter: drop-shadow(0 1px 3px rgba(0,0,0,.85)); flex: none; }
-.win-controls { display: flex; align-items: center; gap: 2px; }
+.win-controls { display: flex; align-items: center; gap: 4px; }
+/* Bigger hit area + glyph (user order 2026-12-09): 40x32. */
 .win-btn {
-  width: 25px; height: 20px; border: none; background: transparent; color: var(--muted);
-  display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; padding: 0;
+  width: 40px; height: 32px; border: none; background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; padding: 0;
   -webkit-app-region: no-drag;
 }
+.win-btn svg { width: 14px; height: 14px; }
 .win-btn:hover { background: rgba(255, 255, 255, 0.14); color: var(--text); }
 .win-btn:active { background: rgba(255, 255, 255, 0.20); }
 :root[data-theme="light"] .win-btn:hover { background: rgba(0, 0, 0, 0.08); }

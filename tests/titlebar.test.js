@@ -71,9 +71,17 @@ test('every interactive child is no-drag (clicks cannot be eaten by dragging)', 
   assert.match(css, /\.tb-search \{[^}]*-webkit-app-region: no-drag;/s);
 });
 
-test('glass bar + centred search pill in both themes', () => {
-  assert.match(css, /#topbar \{[^}]*background: linear-gradient\(180deg, var\(--tb-sheen\)[^}]*var\(--tb-glass\)/s);
-  assert.match(css, /#topbar \{[^}]*backdrop-filter: blur\(22px\) saturate\(1\.5\)/s);
+test('theme-matched bar + centred search pill in both themes', () => {
+  // User order 2026-12-09: title bar colour matched to the app
+  // theme — background exactly --surface (sidebar token) in
+  // dark and light, no glass gradient/blur/sheen.
+  assert.match(css, /#topbar \{[^}]*background: var\(--surface\);/s);
+  assert.doesNotMatch(css, /#topbar \{[^}]*backdrop-filter/s);
+  assert.equal(css.split('--tb-glass: var(--surface);').length - 1, 2,
+    'tb-glass token is the surface token in both themes');
+  // Bigger window buttons (2026-12-09): 40x32 hit area.
+  assert.match(css, /\.win-btn \{[^}]*width: 40px; height: 32px;/s);
+  assert.match(css, /\.win-btn svg \{ width: 14px; height: 14px; \}/);
   assert.match(css, /\.tb-center \{[^}]*position: absolute; left: max\(50%, 575px\); top: 50%; transform: translate\(-50%, -50%\)/s);
   assert.match(css, /\.tb-search-results \{[^}]*left: 50%; transform: translateX\(-50%\)/s);
   // Tokens defined for dark (:root) and light.
@@ -83,7 +91,15 @@ test('glass bar + centred search pill in both themes', () => {
   assert.match(css, /@media \(prefers-reduced-transparency: reduce\) \{[\s\S]*?#topbar[^{]*\{[^}]*backdrop-filter: none;/);
 });
 
-test('player mode: 40px slim glass, brand + window controls only', () => {
+test('match kebab at card right edge (hero + league rows)', () => {
+  // User order 2026-12-09: kebab further right. Hero slot eats
+  // card padding; event-row grid has no spare column after it.
+  assert.match(css, /\.hero-top \.card-kebab-slot \{ margin-left: auto; margin-right: -14px;/);
+  assert.match(css, /\.event-row \{[^}]*grid-template-columns: 34px minmax\(0, 1fr\) auto 30px;/s);
+  assert.match(css, /\.event-row \{[^}]*padding: 12px 6px 12px 16px;/s);
+});
+
+test('player mode: 40px slim bar, brand + window controls only', () => {
   assert.match(css, /body\.player-mode #topbar \{ flex: 0 0 40px; height: 40px;/);
   const hide = css.match(/body\.player-mode #topbar #btnSidebarToggle,[\s\S]*?\{ display: none; \}/);
   assert.ok(hide, 'player-mode hide rule present');
