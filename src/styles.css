@@ -976,23 +976,28 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 #player-root.idle .p-sheet, #player-root.idle .p-sheet-backdrop,
 #player-root.idle .p-sheet-pop { opacity: 0; pointer-events: none; }
 
-/* Mini player (AniStation "Pop"): the player shrinks to a floating
-   corner box over the list while the stream keeps playing, so the user
-   can browse matches without stopping the match. Unlike the v0.3.0
-   mini, the top and bottom chrome STAY rendered here — pause, seek,
-   volume and settings keep working without restoring first. Only the
-   sheet + popover hide (they would cover the whole box). The bottom
-   bar rides 32px up so it clears the restore/close strip, which
-   NEVER hides — it is the way back. Entering fullscreen exits
-   mini mode. */
+/* Mini player: the player shrinks to a floating box over the list
+   while the stream keeps playing, so the user can browse matches
+   without stopping the match. Clean mini (user order 2026-12-09):
+   the full-player chrome does NOT render here — no seekbar, volume,
+   aspect, gear, multi-view or LIVE badge. Only the mini bar shows:
+   play/pause, title, expand, close. The box drags anywhere in the
+   window (player.js sets left/top and remembers the spot); the
+   default spot is the bottom-right corner. Entering fullscreen
+   exits mini mode. */
 #player-root.mini {
   inset: auto 16px 16px auto; width: 360px; height: 236px;
   border-radius: 12px; overflow: hidden;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
+  cursor: grab; touch-action: none;
 }
+#player-root.mini.dragging { cursor: grabbing; }
+#player-root.mini .p-chrome,
 #player-root.mini .p-sheet,
 #player-root.mini .p-sheet-backdrop,
-#player-root.mini .p-sheet-pop { display: none; }
+#player-root.mini .p-sheet-pop,
+#player-root.mini .p-flash,
+#player-root.mini .p-toast { display: none; }
 #player-root.mini #playerError { display: none; } /* error text is laid
   out for a full-size player and collides with the chrome in the
   360x236 box; restore to see it. Spinner/stage are separate and
@@ -1000,15 +1005,15 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 #player-root.mini .player-stage { display: none; } /* stage text sits
   36px below centre, i.e. inside the bottom-bar zone of the short
   box; the spinner alone says "loading". */
-#player-root.mini .p-bottom { bottom: 40px; }
-#player-root.mini .p-mini-bar .p-btn { width: 32px; height: 32px; }
+#player-root.mini .p-mini-bar .p-btn { width: 32px; height: 32px; cursor: pointer; }
 #player-root.mini .p-mini-bar .p-btn svg { width: 16px; height: 16px; }
-#player-root.mini.idle { cursor: default; }
+#player-root.mini.idle { cursor: grab; }
+#player-root.mini.dragging.idle { cursor: grabbing; }
 #player-root.mini .p-mini-bar { display: flex; }
 .p-mini-bar {
   position: absolute; left: 0; right: 0; bottom: 0; z-index: 8;
   display: none; align-items: center; gap: 4px;
-  padding: 6px 8px;
+  padding: 18px 8px 6px;
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.75));
 }
 .p-mini-title {
@@ -1575,8 +1580,8 @@ body.player-mode #multiview { top: 40px; }
 }
 .mv-pill-clear:hover { opacity: 1; background: rgba(127,127,127,.28); }
 .mv-pill-clear svg { width: 14px; height: 14px; }
-/* Mini player owns the bottom-right corner (360x236 at 16px):
-   ride above it instead of hiding underneath. The pill is
+/* Mini player defaults to the bottom-right corner (360x236 at
+   16px): ride above it instead of hiding underneath. The pill is
    appended to <body> after #player-root, so ~ reaches it. */
 #player-root.mini:not([hidden]) ~ .mv-pill { bottom: 264px; }
 .mv-grid { flex: 1; min-height: 0; display: grid; gap: 4px; padding: 4px; }

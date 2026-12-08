@@ -23,7 +23,8 @@
 //     only, centre double-click = fullscreen
 //   - A-key aspect-ratio cycling (fullscreen only, 16:10 first),
 //     video-element resizing per ratio (16:9 = contain, no scorebug
-//     crop), PiP, mini player (corner box WITH its chrome usable)
+//     crop), PiP, mini player (clean floating box: play/pause, title, expand,
+//     close only — no seekbar/chrome; draggable, position remembered)
 //   - Deliberately NOT ported: subtitles/CC and skip intro/outro
 //     (sports streams carry neither), resume and auto-next (no
 //     episodes; live has no position), download, hold-to-2x (live
@@ -210,6 +211,7 @@
     title: $('p-title'), sub: $('p-sub'), liveBadge: $('p-live'),
     spinner: $('p-spinner'), stage: $('p-stage'), toastEl: $('p-toast'),
     miniBar: $('p-mini-bar'), miniTitle: $('p-mini-title'),
+    miniPlay: $('p-mini-play'),
     miniRestore: $('p-mini-restore'), miniClose: $('p-mini-close'),
     flashL: $('p-flash-l'), flashR: $('p-flash-r'),
     error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnSwitchServer: $('btnSwitchServer'), btnBackToList: $('btnBackToList'),
@@ -451,6 +453,8 @@
     els.root.classList.remove('idle');
     P.mini = false;
     els.root.classList.remove('mini');
+    els.root.classList.remove('dragging');
+    P._clearMiniPosInline();
     els.miniBar.hidden = true;
     P._diag = { tOpen: performance.now(), tManifest: 0, tFirstFrame: 0 };
     P._syncMaximized();
@@ -506,6 +510,8 @@
     els.root.classList.remove('idle');
     P.mini = false;
     els.root.classList.remove('mini');
+    els.root.classList.remove('dragging');
+    P._clearMiniPosInline();
     els.miniBar.hidden = true;
     P._syncPlayerTitlebar(); // full app bar returns
     if (P.onClose) P.onClose();
@@ -1907,7 +1913,9 @@
   P._paintPlay = function () {
     // No centre play/pause circle: the paused frame is just the picture,
     // and the bottom play button is the control.
-    els.playBtn.innerHTML = els.video.paused ? SVG.play : SVG.pause;
+    const glyph = els.video.paused ? SVG.play : SVG.pause;
+    els.playBtn.innerHTML = glyph;
+    if (els.miniPlay) els.miniPlay.innerHTML = glyph;
   };
 
   P._paintMute = function () {
@@ -2081,19 +2089,64 @@
 
   /* ------------------------------ mini player ------------------------------ */
 
-  // Mini player (AniStation "Pop", P-07 minimum port): the player
-  // shrinks to a floating corner box over the list while the stream
-  // keeps playing — and the chrome STAYS usable (top + bottom bars
-  // render over the mini box; only the sheet/popover hide). The
-  // restore/close strip never hides. Entering fullscreen exits mini
+  // Mini player: the player shrinks to a floating box over the list
+  // while the stream keeps playing. Clean mini (user order
+  // 2026-12-09): NO full-player chrome in mini — no seekbar, volume,
+  // aspect, gear, multi-view or LIVE badge (CSS hides .p-chrome).
+  // Only the mini bar shows: play/pause, title, expand, close. The
+  // box drags anywhere in the window (wire() pointer handlers) and
+  // the spot is remembered; default is the bottom-right corner.
+  // Single click on the picture = play/pause, double-click =
+  // expand back to the full player. Entering fullscreen exits mini
   // mode; closing the player clears it. Mini restores the full app
   // title bar (player-mode off) so the list is browsable.
+  const MINI_POS_KEY = 'vertex.miniPlayerPos';
+  P._clampMiniPos = function (x, y) {
+    const r = els.root.getBoundingClientRect
+      ? els.root.getBoundingClientRect() : null;
+    const w = (r && r.width) || 360;
+    const h = (r && r.height) || 236;
+    const vw = window.innerWidth
+      || (document.documentElement && document.documentElement.clientWidth) || w;
+    const vh = window.innerHeight
+      || (document.documentElement && document.documentElement.clientHeight) || h;
+    return {
+      x: Math.max(0, Math.min(x, Math.max(0, vw - w))),
+      y: Math.max(0, Math.min(y, Math.max(0, vh - h))),
+    };
+  };
+  P._setMiniPos = function (x, y, save) {
+    const pos = P._clampMiniPos(x, y);
+    els.root.style.left = pos.x + 'px';
+    els.root.style.top = pos.y + 'px';
+    els.root.style.right = 'auto';
+    els.root.style.bottom = 'auto';
+    if (save) {
+      try { localStorage.setItem(MINI_POS_KEY, JSON.stringify(pos)); } catch { /* private mode */ }
+    }
+    return pos;
+  };
+  P._clearMiniPosInline = function () {
+    if (!els.root.style) return;
+    els.root.style.left = '';
+    els.root.style.top = '';
+    els.root.style.right = '';
+    els.root.style.bottom = '';
+  };
+  P._applySavedMiniPos = function () {
+    let pos = null;
+    try { pos = JSON.parse(localStorage.getItem(MINI_POS_KEY)); } catch { pos = null; }
+    if (pos && isFinite(pos.x) && isFinite(pos.y)) P._setMiniPos(pos.x, pos.y, false);
+    else P._clearMiniPosInline(); // CSS default: bottom-right corner
+  };
   P._enterMini = function () {
     if (document.fullscreenElement) P._toggleFullscreen();
     P.mini = true;
     els.root.classList.add('mini');
+    P._applySavedMiniPos();
     els.miniTitle.textContent = (P.ctx && P.ctx.title) || '';
     els.miniBar.hidden = false;
+    P._paintPlay();
     P._badgeDims = ''; P._paintQualityBadge(); // hidden in mini
     P._paintBehindLive();
     P.closeMenu();
@@ -2104,6 +2157,8 @@
   P._exitMini = function () {
     P.mini = false;
     els.root.classList.remove('mini');
+    els.root.classList.remove('dragging');
+    P._clearMiniPosInline();
     els.miniBar.hidden = true;
     P._badgeDims = ''; P._paintQualityBadge();
     P._paintBehindLive();
@@ -2946,6 +3001,7 @@
     els.pipBtn.innerHTML = SVG.pip;
     els.miniBtn.innerHTML = SVG.mini;
     if (els.mvBtn) els.mvBtn.innerHTML = SVG.multiview;
+    if (els.miniPlay) els.miniPlay.innerHTML = SVG.pause;
     els.miniRestore.innerHTML = SVG.fullscreen;
     els.miniClose.innerHTML = SVG.close;
 
@@ -3009,6 +3065,7 @@
         P._toast('Could not add to multi-view: ' + (err && err.message ? err.message : err));
       }
     };
+    if (els.miniPlay) els.miniPlay.onclick = () => P._toggle();
     els.miniRestore.onclick = () => P._exitMini();
     els.miniClose.onclick = () => P.close();
     els.muteBtn.onclick = () => {
@@ -3136,6 +3193,9 @@
       return !!(t.closest && t.closest('.p-top, .p-bottom, .player-shell'));
     };
     const handleVideoClick = (pos) => {
+      // Clean mini: a click on the picture is play/pause (there is
+      // no chrome to toggle); double-click expands (dblclick below).
+      if (P.mini) { P._toggle(); return; }
       if (els.root.classList.contains('idle')) P._wake();
       else P._hideChrome(pos);
     };
@@ -3149,6 +3209,7 @@
     // (two-finger gesture) or pointercancel kills the tap, and
     // two-finger scroll stays a wheel event — untouched here.
     let tapDown = null; // { id, x, y, t, target }
+    let miniDrag = null; // { id, startX, startY, origLeft, origTop, moved }
     const activePointers = new Set();
     let suppressClickUntil = 0;
     els.root.addEventListener('pointerdown', (e) => {
@@ -3162,10 +3223,48 @@
         return;
       }
       tapDown = { id, x: e.clientX || 0, y: e.clientY || 0, t: Date.now(), target: e.target };
+      // Mini drag: press anywhere on the box except its buttons.
+      // Movement past 4px becomes a drag (the click that follows is
+      // suppressed); a still press stays a click (play/pause).
+      if (P.mini && !(e.target.closest
+          && e.target.closest('button, input, select, a'))) {
+        const r = els.root.getBoundingClientRect();
+        miniDrag = {
+          id, startX: e.clientX || 0, startY: e.clientY || 0,
+          origLeft: r.left || 0, origTop: r.top || 0, moved: false,
+        };
+        try { els.root.setPointerCapture(e.pointerId); } catch { /* stub/old engine */ }
+      }
+    });
+    els.root.addEventListener('pointermove', (e) => {
+      if (!miniDrag) return;
+      const id = e.pointerId != null ? e.pointerId : 'mouse';
+      if (miniDrag.id !== id) return;
+      const dx = (e.clientX || 0) - miniDrag.startX;
+      const dy = (e.clientY || 0) - miniDrag.startY;
+      if (!miniDrag.moved && Math.hypot(dx, dy) <= 4) return;
+      miniDrag.moved = true;
+      els.root.classList.add('dragging');
+      P._setMiniPos(miniDrag.origLeft + dx, miniDrag.origTop + dy, false);
+      if (e.preventDefault) e.preventDefault();
     });
     els.root.addEventListener('pointerup', (e) => {
       const id = e.pointerId != null ? e.pointerId : 'mouse';
       activePointers.delete(id);
+      if (miniDrag && miniDrag.id === id) {
+        const drag = miniDrag;
+        miniDrag = null;
+        els.root.classList.remove('dragging');
+        if (drag.moved) {
+          // Remember the spot; the compatibility click must not
+          // play/pause after a drag.
+          const r = els.root.getBoundingClientRect();
+          P._setMiniPos(r.left || 0, r.top || 0, true);
+          suppressClickUntil = Date.now() + 600;
+          tapDown = null;
+          return;
+        }
+      }
       if (!tapDown || tapDown.id !== id) return;
       const d = tapDown;
       tapDown = null;
@@ -3177,7 +3276,13 @@
       // Touchpad taps drift a few px between down and up — 16px
       // still separates a tap from a drag/scroll gesture.
       if (Math.hypot((e.clientX || 0) - d.x, (e.clientY || 0) - d.y) > 16) return;
-      if (!isToggleTarget(d.target)) return; // control tap: click wakes
+      // In mini the bar (title area) is part of the box: a tap
+      // there is a picture tap, not a control tap. Buttons are
+      // excluded by isToggleTarget as usual.
+      const miniBarTap = P.mini && d.target.closest
+        && d.target.closest('.p-mini-bar')
+        && !(d.target.closest && d.target.closest('button'));
+      if (!isToggleTarget(d.target) && !miniBarTap) return; // control tap: click wakes
       suppressClickUntil = Date.now() + 600;
       // Double-tap: a pending single toggle is cancelled and the
       // dblclick handler (fullscreen / seek) owns the gesture.
@@ -3189,12 +3294,19 @@
       const id = e.pointerId != null ? e.pointerId : 'mouse';
       activePointers.delete(id);
       if (tapDown && tapDown.id === id) tapDown = null;
+      if (miniDrag && miniDrag.id === id) {
+        miniDrag = null;
+        els.root.classList.remove('dragging');
+      }
     });
     els.root.addEventListener('click', (e) => {
       tapDown = null; // press ended either way (synthetic clicks too)
       if (Date.now() < suppressClickUntil) return; // tap already handled
       if (e.button != null && e.button !== 0) return; // left-click only
-      if (!isToggleTarget(e.target)) { P._wake(); return; } // control click keeps chrome up
+      const miniBarClick = P.mini && e.target.closest
+        && e.target.closest('.p-mini-bar')
+        && !(e.target.closest && e.target.closest('button'));
+      if (!isToggleTarget(e.target) && !miniBarClick) { P._wake(); return; } // control click keeps chrome up
       // Hold guard measured AT the click: press duration only.
       // (It used to be checked inside the 220 ms timer, so any
       // press longer than ~180 ms — a normal click — counted as
@@ -3208,6 +3320,13 @@
       clickTimer = setTimeout(() => handleVideoClick(pos), 220);
     });
     els.root.addEventListener('dblclick', (e) => {
+      if (P.mini) {
+        if (e.target.closest && e.target.closest('button')) return;
+        clearTimeout(clickTimer);
+        clickTimer = null;
+        P._exitMini(); // double-click expands to the full player
+        return;
+      }
       if (!isToggleTarget(e.target)) return;
       clearTimeout(clickTimer);
       // AniStation double-click: the left/right third seeks -/+10 s —
@@ -3235,6 +3354,7 @@
     // Pinch (ctrlKey) never touches volume. The seekbar and the sheet
     // are separate elements, so a wheel there never reaches the video.
     v.addEventListener('wheel', (e) => {
+      if (P.mini) return; // clean mini: no hidden volume control
       if (e.ctrlKey) return;
       const dy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
       if (Math.abs(dy) < 50) return;
@@ -3430,6 +3550,10 @@
     // the window behind the player's back — re-read the state, debounced,
     // while the player is open.
     window.addEventListener('resize', () => {
+      if (P.mini && !els.root.hidden) {
+        const r = els.root.getBoundingClientRect();
+        P._setMiniPos(r.left || 0, r.top || 0, true); // stay in window
+      }
       if (els.root.hidden) return;
       clearTimeout(P._maxTimer);
       P._maxTimer = setTimeout(() => P._syncMaximized(), 150);

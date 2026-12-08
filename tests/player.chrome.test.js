@@ -243,3 +243,67 @@ test('multi-view top / mini bottom swap: positions, labels, queue add', async ()
   assert.deepEqual(await captured.item.resolve(), { proxy_url: 'x' });
   assert.match(h.els['p-toast'].textContent, /Queued for multi-view \(2\)/);
 });
+
+test('clean mini: only play/title/expand/close, no seekbar or chrome', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.html'), 'utf8');
+  const barStart = html.indexOf('id="p-mini-bar"');
+  const bar = html.slice(barStart, html.indexOf('</div>', barStart));
+  assert.match(bar, /id="p-mini-play"/);
+  assert.match(bar, /id="p-mini-title"/);
+  assert.match(bar, /id="p-mini-restore"[^>]*aria-label="Expand player"/);
+  assert.match(bar, /id="p-mini-close"/);
+  assert.equal((bar.match(/<button/g) || []).length, 3, 'exactly three mini buttons');
+  assert.doesNotMatch(bar, /seek|volume|aspect|settings|multiview|LIVE/i);
+  const css = fs.readFileSync(path.join(__dirname, '..', 'src', 'styles.css'), 'utf8');
+  assert.match(css, /#player-root\.mini \.p-chrome,[\s\S]*?display: none;/,
+    'full-player chrome (top+bottom incl seekbar) hidden in mini');
+  assert.doesNotMatch(css, /#player-root\.mini \.p-bottom \{ bottom:/);
+});
+
+test('mini drags anywhere, clamps to window, remembers spot; click pauses, dblclick expands', async () => {
+  const h = loadPlayer();
+  h.sandbox.innerWidth = 1440;
+  h.sandbox.innerHeight = 900;
+  // Rect follows the inline left/top once dragged (360x236 box).
+  h.root.getBoundingClientRect = () => {
+    const left = parseFloat(h.root.style.left) || 1064;
+    const top = parseFloat(h.root.style.top) || 648;
+    return { width: 360, height: 236, left, top, right: left + 360, bottom: top + 236 };
+  };
+  h.P.ctx = { title: 'Team A vs Team B', isLive: true };
+  h.P._enterMini();
+  assert.equal(h.P.mini, true);
+  assert.equal(h.els['p-mini-title'].textContent, 'Team A vs Team B');
+  // Drag from bottom-right toward top-left.
+  h.fire('pointerdown', { button: 0, pointerId: 3, target: h.video, clientX: 1200, clientY: 700 });
+  h.fire('pointermove', { buttons: 1, pointerId: 3, target: h.video, clientX: 200, clientY: 200 });
+  assert.equal(h.root.style.left, '64px');
+  assert.equal(h.root.style.top, '148px');
+  h.fire('pointerup', { button: 0, pointerId: 3, target: h.video, clientX: 200, clientY: 200 });
+  h.fire('click', { button: 0, target: h.video, clientX: 200, clientY: 200 });
+  await sleep(300);
+  assert.equal(h.video.paused, false, 'drag end click does not play/pause');
+  assert.deepEqual(JSON.parse(h.sandbox.localStorage.getItem('vertex.miniPlayerPos')),
+    { x: 64, y: 148 }, 'position remembered');
+  // Clamp: dragging past the corner stays inside the window.
+  h.fire('pointerdown', { button: 0, pointerId: 3, target: h.video, clientX: 200, clientY: 200 });
+  h.fire('pointermove', { buttons: 1, pointerId: 3, target: h.video, clientX: 5000, clientY: 5000 });
+  h.fire('pointerup', { button: 0, pointerId: 3, target: h.video, clientX: 5000, clientY: 5000 });
+  assert.equal(h.root.style.left, '1080px', '1440-360');
+  assert.equal(h.root.style.top, '664px', '900-236');
+  // Exit clears inline spot; re-enter restores the remembered one.
+  h.P._exitMini();
+  assert.equal(h.root.style.left, '');
+  h.P._enterMini();
+  assert.equal(h.root.style.left, '1080px');
+  assert.equal(h.root.style.top, '664px');
+  // Mini play button + picture click toggle playback.
+  h.els['p-mini-play'].onclick();
+  assert.equal(h.video.paused, true, 'mini play button pauses');
+  tapAt(h, h.video, 1200, 700);
+  await sleep(300);
+  assert.equal(h.video.paused, false, 'picture click resumes');
+  // Double-click expands back to the full player.
+  h.fire('dblclick', { target: h.video, clientX: 1200, clientY: 700 });
+  assert.equal(h.P.mini, false, 'double-click expands');
+});
