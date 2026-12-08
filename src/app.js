@@ -814,7 +814,8 @@ function teamLogo(team, cls) {
   const letter = esc(name.trim().charAt(0).toUpperCase() || '?');
   const logo = team && team.logo;
   if (logo) {
-    return `<img class="${cls}" src="${esc(logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;${cls} logo-fallback&quot;>${letter}</span>'">`;
+    const dim = cls === 'hero-crest' ? ' width="36" height="36"' : cls === 'mc-crest' ? ' width="28" height="28"' : '';
+    return `<img class="${cls}" src="${esc(logo)}" alt=""${dim} loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;${cls} logo-fallback&quot;>${letter}</span>'">`;
   }
   return `<span class="${cls} logo-fallback">${letter}</span>`;
 }
@@ -1923,7 +1924,7 @@ function renderCustomBrowse() {
     row.className = 'custom-ch-row' + (offline ? ' is-offline' : '');
     const letter = esc((entry.name || '?').trim().charAt(0).toUpperCase());
     const logo = entry.logo
-      ? `<img class="custom-ch-logo" src="${esc(entry.logo)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;custom-ch-logo logo-fallback&quot;>${letter}</span>'">`
+      ? `<img class="custom-ch-logo" src="${esc(entry.logo)}" alt="" width="44" height="44" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;custom-ch-logo logo-fallback&quot;>${letter}</span>'">`
       : `<span class="custom-ch-logo logo-fallback">${letter}</span>`;
     const badge = reason
       ? '<span class="lat-badge inline offline" title="Source unavailable">Unavailable</span>'
@@ -3781,7 +3782,7 @@ function renderEvents() {
     const gh = document.createElement('div');
     gh.className = 'tournament-group';
     const logo = g.logo
-      ? `<img class="t-logo" src="${esc(g.logo)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`
+      ? `<img class="t-logo" src="${esc(g.logo)}" alt="" width="22" height="22" loading="lazy" decoding="async" onerror="this.remove()">`
       : '';
     gh.innerHTML = `<div class="t-head">${logo}<span class="t-name">${esc(name)}</span><span class="t-count">${g.items.length} match${g.items.length === 1 ? '' : 'es'}</span></div>`;
     const rowsEl = document.createElement('div');
@@ -4438,7 +4439,7 @@ function renderHighlights() {
     card.className = 'card hl-card';
     const letter = esc((f.title || '?').trim().charAt(0).toUpperCase());
     const thumb = f.thumb
-      ? `<img class="hl-thumb" src="${esc(f.thumb)}" alt="" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;hl-thumb logo-fallback&quot;>${letter}</span>'">`
+      ? `<img class="hl-thumb" src="${esc(f.thumb)}" alt="" width="640" height="360" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;hl-thumb logo-fallback&quot;>${letter}</span>'">`
       : `<span class="hl-thumb logo-fallback">${letter}</span>`;
     card.innerHTML = `
       ${thumb}
@@ -5526,28 +5527,44 @@ function latBadgeHtml(kind, playlistId, id, opts) {
   const feed = Array.isArray(o.feedStreams) && o.feedStreams.length
     ? o.feedStreams.map((s) => (streamAvailable(s) ? 'u' : 'f')).join('') : '';
   const cls = 'lat-badge' + (o.inline ? ' inline' : '') + (chip.cls ? ' ' + chip.cls : '');
-  return `<span class="${cls}" data-lat-badge data-lat-kind="${esc(kind)}" data-lat-playlist="${esc(playlistId || '')}" data-lat-id="${esc(id)}" data-lat-feed="${feed}" title="${esc(chip.title)}">${esc(chip.text)}</span>`;
+  return `<span class="${cls}" data-lat-badge data-lat-kind="${esc(kind)}" data-lat-playlist="${esc(playlistId || '')}" data-lat-id="${esc(id)}" data-lat-feed="${feed}" data-lat-offline="${chip.cardOffline ? '1' : '0'}" title="${esc(chip.title)}">${esc(chip.text)}</span>`;
+}
+const latCardCache = new WeakMap(); // badge el -> card el (closest() per paint was measurable at 400 badges)
+function latCardOf(el) {
+  let card = latCardCache.get(el);
+  if (card === undefined) {
+    card = el.closest ? el.closest('.card, .gs-row, .event-row, .custom-ch-row') : null;
+    latCardCache.set(el, card);
+  }
+  return card;
 }
 function paintLatBadge(el, entry) {
   const feed = el.dataset.latFeed
-    ? [...el.dataset.latFeed].map((c) => ({ has_token: c !== 'f' })) : null;
+    ? [...el.dataset.latFeed].map((c) => ({ has_token: c === 'u' })) : null;
   const chip = healthChipState(entry, feed);
   // Write only on change: streamed results repaint constantly, and
-  // a same-value textContent write still dirties layout for the
-  // next scroll frame. The badge slot is fixed-width, so a real
-  // change never shifts neighbouring content either.
+  // a same-value write still dirties style/layout for the next
+  // scroll frame. That covers classList.toggle too — toggling a
+  // class to the state it already has invalidates the card subtree,
+  // and a measure pass repaints up to 400 badges on every
+  // scroll-stop. The badge slot is fixed-width, so a real change
+  // never shifts neighbouring content either.
   if (el.textContent !== chip.text) el.textContent = chip.text;
   if (el.title !== chip.title) el.title = chip.title;
-  el.classList.toggle('fast', chip.cls === 'fast');
-  el.classList.toggle('slow', chip.cls === 'slow');
-  el.classList.toggle('offline', chip.cls === 'offline');
-  el.classList.toggle('mixed', chip.cls === 'mixed');
-  el.classList.toggle('online', chip.cls === 'online');
-  el.classList.toggle('unknown', chip.cls === 'unknown');
-  const card = el.closest ? el.closest('.card, .gs-row, .event-row, .custom-ch-row') : null;
-  if (card && card.classList
-      && card.classList.contains('is-offline') !== chip.cardOffline) {
-    card.classList.toggle('is-offline', chip.cardOffline);
+  for (const cls of ['fast', 'slow', 'offline', 'mixed', 'online', 'unknown']) {
+    const want = chip.cls === cls;
+    if (el.classList.contains(cls) !== want) el.classList.toggle(cls, want);
+  }
+  // Card muting: only walk to the card when the verdict flipped
+  // since this badge last painted (seeded at render in latBadgeHtml).
+  const offlineMark = chip.cardOffline ? '1' : '0';
+  if (el.dataset.latOffline !== offlineMark) {
+    el.dataset.latOffline = offlineMark;
+    const card = latCardOf(el);
+    if (card && card.classList
+        && card.classList.contains('is-offline') !== chip.cardOffline) {
+      card.classList.toggle('is-offline', chip.cardOffline);
+    }
   }
 }
 // Badge element index, rebuilt by each measure pass: a streamed
@@ -5729,7 +5746,14 @@ async function measureLatency(force) {
   const scanned = [];
   badges.forEach((el) => {
     if (el.closest && el.closest('.hidden')) return;
-    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    // Rect of the card, not the badge: the card is the
+    // content-visibility element, so its rect uses the intrinsic
+    // size, while a badge rect forces layout of every skipped
+    // card's contents (measured ~2.6x the scan cost at 400 cards,
+    // and it defeats the skipping the scroll relies on).
+    const card = latCardOf(el);
+    const target = card || el;
+    const r = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
     scanned.push({
       el,
       visible: !r || (r.bottom >= -200 && r.top <= vh + 200),
@@ -5742,7 +5766,10 @@ async function measureLatency(force) {
     const hit = healthEntryFor(kind, pid, id);
     if (hit && !latEntryStale(hit, now, force)) {
       // Fresh cache paints instantly (page revisit) — no probe.
-      paintLatBadge(el, hit);
+      // Visible only: offscreen chips rendered with the cached
+      // value already, and painting 400 of them on every
+      // scroll-stop invalidates card subtrees for nothing.
+      if (visible) paintLatBadge(el, hit);
       return;
     }
     if (kind === 'krira') (visible ? kriraVisible : kriraPrefetch).push(id);

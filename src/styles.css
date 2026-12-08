@@ -334,7 +334,11 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
     linear-gradient(155deg, hsla(var(--league-tint), 62%, 42%, .88), hsla(var(--league-tint), 58%, 24%, .92)),
     var(--card);
   box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 10px 28px rgba(0,0,0,.28);
-  backdrop-filter: blur(14px) saturate(1.3); -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  /* No backdrop-filter: the tint gradient is ~90% opaque over the
+     solid page background, so blurring what is behind it changes
+     nothing visible — it only forces a backdrop readback + blur
+     on every scroll frame while the hero row is on screen.
+     Glass stays on the floating layer (toast / sheets / menus). */
   transition: transform var(--fast) var(--ease), border-color var(--fast) var(--ease);
 }
 .hero-card:hover { transform: translateY(-2px); border-color: hsla(var(--league-tint), 80%, 80%, .55); }
@@ -405,7 +409,10 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   border-left: 3px solid hsla(var(--league-tint, 262), 65%, 55%, .75);
   border-radius: var(--radius); padding: 12px 6px 12px 16px; text-align: left; color: var(--text);
   width: 100%; box-shadow: var(--card-shadow);
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+  /* Border only, like .card: transitioning background repaints the
+     league gradient every frame of the fade, and rows scrolling
+     under a parked pointer retrigger hover constantly. */
+  transition: border-color var(--fast) var(--ease);
 }
 .event-row:hover { background: var(--card2); }
 .mc-crests { display: flex; flex-direction: column; gap: 4px; }
@@ -455,7 +462,6 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .card .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .card .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; }
 .play-hint { color: var(--muted); font-size: 12.5px; font-weight: 700; }
-.card 
 /* --- Design B channel card: logo left, name + sub-line, kebab
    top-right; bottom row Play pill left, latency badge in its fixed
    slot right. Fixed height per variant so every card in the grid
@@ -777,7 +783,7 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   border-radius: var(--radius); padding: 11px 14px; margin: 0;
   color: var(--text); text-align: left; cursor: pointer;
   box-shadow: var(--card-shadow);
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+  transition: border-color var(--fast) var(--ease);
 }
 .custom-ch-row:hover { background: var(--card2); }
 .custom-ch-row.is-offline { background: var(--card2); }
@@ -1611,16 +1617,24 @@ body.player-mode #multiview { top: 40px; }
 /* --- optimization: skip rendering off-screen cards/rows.
    contain-intrinsic-size keeps scroll height stable; Design B
    cards are fixed-height so their estimate is exact. `auto`
-   remembers the real size after first render for the rest. --- */
-.card { content-visibility: auto; contain-intrinsic-size: auto 150px; }
-.card-b { contain-intrinsic-size: auto 128px; }
-.card-b.has-epg { contain-intrinsic-size: auto 140px; }
-.event-row { content-visibility: auto; contain-intrinsic-size: auto 82px; }
-.score-row { content-visibility: auto; contain-intrinsic-size: auto 54px; }
-.iptv-row { content-visibility: auto; contain-intrinsic-size: auto 76px; }
-.iptv-cat { content-visibility: auto; contain-intrinsic-size: auto 54px; }
-.iptv-ep-row { content-visibility: auto; contain-intrinsic-size: auto 48px; }
-.custom-ch-row { content-visibility: auto; contain-intrinsic-size: auto 68px; }
+   remembers the real size after first render for the rest.
+   The size is a CONTENT-box size (AniFam lesson, measured
+   2026-12-09): padding + borders add on top, so each value is
+   rendered height minus padding/border. The old border-box
+   values made skipped rows 22px (event-row) to 95px (hl-card)
+   taller/shorter than rendered ones — every row crossing the
+   viewport edge resized, relayouting the grid and shifting
+   scroll height mid-scroll, which read as scroll lag. --- */
+.card { content-visibility: auto; contain-intrinsic-size: auto 88px; }
+.card-b { contain-intrinsic-size: auto 98px; }
+.card-b.has-epg { contain-intrinsic-size: auto 110px; }
+.hl-card { contain-intrinsic-size: auto 245px; }
+.event-row { content-visibility: auto; contain-intrinsic-size: auto 60px; }
+.score-row { content-visibility: auto; contain-intrinsic-size: auto 24px; }
+.iptv-row { content-visibility: auto; contain-intrinsic-size: auto 50px; }
+.iptv-cat { content-visibility: auto; contain-intrinsic-size: auto 22px; }
+.iptv-ep-row { content-visibility: auto; contain-intrinsic-size: auto 20px; }
+.custom-ch-row { content-visibility: auto; contain-intrinsic-size: auto 44px; }
 /* Long scrolling lists carry no blurred shadow (see .card): the
    border + surface step is the edge. Sidebar/settings keep theirs
    — a handful of static boxes, never a scroll repaint cost. */

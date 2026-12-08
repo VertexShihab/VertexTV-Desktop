@@ -60,7 +60,11 @@ test('greeting markup above chips, hero + glass CSS both themes', () => {
   assert.ok(home.indexOf('id="homeGreeting"') < home.indexOf('id="sportChips"'),
     'greeting above sport chips');
   assert.match(css, /\.hero-row \{[^}]*grid-template-columns: repeat\(3,/s);
-  assert.match(css, /\.hero-card \{[^}]*backdrop-filter: blur/s);
+  // No backdrop blur on hero cards (scroll perf 2026-12-09): the
+  // tint gradient is ~90% opaque over the solid page background,
+  // so the blur was invisible and only cost a backdrop readback
+  // per scroll frame. Glass stays on the floating layer.
+  assert.doesNotMatch(css, /\.hero-card \{[^}]*backdrop-filter:\s*blur/s);
   assert.match(css, /:root\[data-theme="light"\] \.hero-card/);
   assert.match(app, /homeHeroPick\(list\)/);
   assert.match(app, /orderLeagueGroups\(\[\.\.\.groups\.values\(\)\]\)/);

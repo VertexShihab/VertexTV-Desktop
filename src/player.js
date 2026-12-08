@@ -259,6 +259,7 @@
     _autoCapLevel: -1,    // level the Auto ABR is capped at while the cap is active
     _tpSamples: [],        // last 3 measured throughputs, bits/s
     _overChrome: false,
+    _clickHiddenAt: null, // { x, y } where a click hid the chrome (jitter latch)
     _leavingFullscreen: false,
     _maxTimer: null,
     _toastTimer: null,
@@ -312,6 +313,7 @@
   // playback with a mouse, and a hidden cursor over a still picture is a
   // dead end. Playing again hands the picture back to the idle timer.
   P._wake = function (hold) {
+    P._clickHiddenAt = null;
     els.root.classList.remove('idle');
     clearTimeout(P._idle);
     P._syncTopBars(); // bars return with the chrome (wake = mouse move)
@@ -322,8 +324,13 @@
     }, IDLE_MS);
   };
 
-  P._hideChrome = function () {
+  P._hideChrome = function (clickPos) {
     clearTimeout(P._idle);
+    // A click-hide latches at the click point: the natural mouse
+    // jitter right after clicking must not instantly wake the
+    // chrome it just hid (that read as "click does not hide").
+    // A deliberate move (>10px) still brings everything back.
+    P._clickHiddenAt = clickPos || null;
     els.root.classList.add('idle');
     P._syncTopBars();
   };
@@ -1936,7 +1943,12 @@
       return;
     }
     els.time.textContent = live ? 'LIVE' : fmt(v.currentTime) + ' / ' + fmt(v.duration);
-    const ratio = v.duration ? v.currentTime / v.duration : 0;
+    // Non-seekable live sits AT the live edge: thumb + progress
+    // pinned to the far right. (currentTime / Infinity is 0,
+    // which parked the thumb at the far left on live streams.)
+    // Behind-live timeshift above keeps its window position;
+    // VOD keeps currentTime / duration.
+    const ratio = live ? 1 : (v.duration ? v.currentTime / v.duration : 0);
     els.fill.style.width = (ratio * 100) + '%';
     els.thumb.style.left = (ratio * 100) + '%';
   };
@@ -1954,6 +1966,12 @@
 
   P._paintBuffer = function () {
     const v = els.video;
+    // Live at the edge: the buffered bar spans the whole track
+    // too (buffered.end / Infinity would paint 0%).
+    if ((!isFinite(v.duration) || !!(P.ctx && P.ctx.isLive)) && !P._behindLive) {
+      els.buffer.style.width = '100%';
+      return;
+    }
     if (!v.duration || !v.buffered.length) return;
     const end = v.buffered.end(v.buffered.length - 1) / v.duration;
     els.buffer.style.width = Math.min(100, end * 100) + '%';
@@ -3070,26 +3088,48 @@
     // and fires no toggle on release. Handlers live on the <video>
     // element only, so clicks on controls never reach them.
     let clickTimer = null;
-    const handleVideoClick = () => {
-      if (els.root.classList.contains('idle')) P._wake();
-      else P._hideChrome();
+    // Toggle targets: the video, the shell letterbox beside it
+    // (fullscreen aspect ratios narrower than the window leave
+    // shell showing), and the empty areas of the transparent
+    // top/bottom bars. Real controls — buttons, the volume
+    // slider, the seek track, the sheet — never toggle.
+    const isToggleTarget = (t) => {
+      if (!t) return false;
+      if (t === v || t === els.shell || t === els.root) return true;
+      if (t.closest && t.closest('button, input, select, a, #p-track, #pSheet, #pSheetPop, #playerError, .p-mini-bar')) return false;
+      return !!(t.closest && t.closest('.p-top, .p-bottom, .player-shell'));
     };
-    v.addEventListener('pointerdown', () => { P._downAt = Date.now(); });
-    v.addEventListener('click', () => {
-      clearTimeout(clickTimer);
-      clickTimer = setTimeout(() => {
-        if (Date.now() - P._downAt > 400) return; // held: not a click
-        handleVideoClick();
-      }, 220);
+    const handleVideoClick = (pos) => {
+      if (els.root.classList.contains('idle')) P._wake();
+      else P._hideChrome(pos);
+    };
+    els.root.addEventListener('pointerdown', (e) => {
+      if (e.button === 0) P._downAt = Date.now();
     });
-    v.addEventListener('dblclick', (e) => {
+    els.root.addEventListener('click', (e) => {
+      if (e.button != null && e.button !== 0) return; // left-click only
+      if (!isToggleTarget(e.target)) { P._wake(); return; } // control click keeps chrome up
+      // Hold guard measured AT the click: press duration only.
+      // (It used to be checked inside the 220 ms timer, so any
+      // press longer than ~180 ms — a normal click — counted as
+      // a hold and the chrome never hid.) A click with no recent
+      // pointerdown (synthetic/keyboard) is not a hold.
+      const pressMs = P._downAt && Date.now() - P._downAt < 2000
+        ? Date.now() - P._downAt : 0;
+      if (pressMs > 400) return; // held: not a click
+      const pos = { x: e.clientX || 0, y: e.clientY || 0 };
       clearTimeout(clickTimer);
-      // AniStation double-click: the left/right third seeks ∓10 s —
+      clickTimer = setTimeout(() => handleVideoClick(pos), 220);
+    });
+    els.root.addEventListener('dblclick', (e) => {
+      if (!isToggleTarget(e.target)) return;
+      clearTimeout(clickTimer);
+      // AniStation double-click: the left/right third seeks -/+10 s —
       // VOD only (highlights). Live has nothing to seek in, so every
       // third still means fullscreen there. The CENTRE third calls
       // toggleFullscreen() directly now — single click no longer
       // fullscreens, so the centre double-click must do it itself.
-      const r = v.getBoundingClientRect();
+      const r = els.root.getBoundingClientRect();
       const x = (e.clientX - r.left) / r.width;
       if (P.ctx && !P.ctx.isLive && isFinite(v.duration)) {
         if (x < 0.33) { P.nudge(-10); return; }
@@ -3172,12 +3212,14 @@
     // is the one case where going quiet is worse than clutter.
     els.root.addEventListener('mousemove', (e) => {
       P._overChrome = !!(e.target.closest && e.target.closest('.p-top, .p-bottom, #pSheet, #pSheetPop'));
+      // Click-hidden chrome ignores jitter around the click point;
+      // a deliberate move brings back title, LIVE, controls and
+      // seekbar together. Idle-hidden chrome wakes on any move.
+      if (P._clickHiddenAt && els.root.classList.contains('idle')
+          && Math.hypot((e.clientX || 0) - P._clickHiddenAt.x,
+                        (e.clientY || 0) - P._clickHiddenAt.y) <= 10) return;
       P._wake();
     });
-    // Any control click keeps the chrome up. The picture is not a control
-    // here — it decides for itself after its own delay, and waking on its
-    // click would cancel the hide it just asked for.
-    els.root.addEventListener('click', (e) => { if (e.target !== v) P._wake(); });
 
     // Capture phase, so the player's Escape is answered before any other
     // keydown handler on the page can swallow it.
