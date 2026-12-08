@@ -1,6 +1,6 @@
 [package]
 name = "vertextv"
-version = "0.4.11"
+version = "0.4.12"
 edition = "2021"
 description = "VertexTV for Windows/Linux — live events, channels, highlights and scores, plus your own IPTV playlists (M3U + Xtream Codes), with HLS playback through a loopback proxy. Tauri v2."
 license = "MIT"
@@ -18,7 +18,9 @@ tauri-build = { version = "2", features = [] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "system-proxy", "http2", "socks", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = [] }
+# unstable: Tauri multiwebview (Window::add_child + WebviewBuilder)
+# for the in-app Soccer site child webview — see soccer.rs.
+tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["full"] }

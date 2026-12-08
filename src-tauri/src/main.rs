@@ -226,6 +226,7 @@ fn main() {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
                         soccer::destroy_soccer_player(&app_handle);
+                        soccer::destroy_soccer_site(&app_handle);
                         app_handle.exit(0);
                     }
                 });
@@ -291,6 +292,12 @@ fn main() {
             soccer::close_soccer_player,
             soccer::focus_soccer_player,
             soccer::resolve_soccer_stream,
+            soccer::soccer_site_show,
+            soccer::soccer_site_hide,
+            soccer::soccer_site_set_bounds,
+            soccer::soccer_site_action,
+            soccer::soccer_site_open_in_browser,
+            soccer::soccer_site_close,
             send_notification,
             open_external,
         ])

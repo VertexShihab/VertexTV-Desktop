@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.11');
+      return Promise.resolve('0.4.12');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.11', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.12', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -331,6 +331,12 @@ function mockInvoke(cmd, args) {
     case 'open_soccer_player':
     case 'open_soccer_in_browser':
     case 'close_soccer_player':
+    case 'soccer_site_show':
+    case 'soccer_site_hide':
+    case 'soccer_site_set_bounds':
+    case 'soccer_site_action':
+    case 'soccer_site_open_in_browser':
+    case 'soccer_site_close':
       return Promise.resolve(null);
     case 'focus_soccer_player':
       return Promise.resolve(true);
@@ -491,6 +497,17 @@ const els = {
   btnSoccerReload: $('btnSoccerReload'),
   btnSoccerClose: $('btnSoccerClose'),
   soccerPlayerError: $('soccerPlayerError'),
+  soccerView: $('view-soccer'),
+  soccerSiteHost: $('soccerSiteHost'),
+  soccerSiteStatus: $('soccerSiteStatus'),
+  soccerSiteFallbackText: $('soccerSiteFallbackText'),
+  soccerModeSeg: $('soccerModeSeg'),
+  btnSoccerSiteBack: $('btnSoccerSiteBack'),
+  btnSoccerSiteRefresh: $('btnSoccerSiteRefresh'),
+  btnSoccerSiteHome: $('btnSoccerSiteHome'),
+  btnSoccerSiteBrowser: $('btnSoccerSiteBrowser'),
+  btnSoccerSiteFallbackBrowser: $('btnSoccerSiteFallbackBrowser'),
+  btnSoccerSiteFallbackList: $('btnSoccerSiteFallbackList'),
 };
 
 const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', soccer: 'view-soccer', settings: 'view-settings' };
@@ -535,7 +552,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.11',
+  version: '0.4.12',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
   // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
@@ -545,6 +562,8 @@ const state = {
     watching: null, // match object while playing (either path)
     watchingMode: null, // 'direct' (own player) | 'window' (embed window)
     diag: [], // player-window diagnostics trail (hosts only)
+    mode: 'site', // 'site' (website in-app, default) | 'list' (native list)
+    siteDiag: [], // site-webview diagnostics trail (hosts only)
   },
   // Bumped on every successful feed load / favourite toggle; the
   // page-return render-skip keys below read these, so returning to
@@ -2972,9 +2991,11 @@ function switchTab(tab, navEntry, seq) {
   if (tab === 'channels' && !state.loaded.channels) loadChannels(false);
   if (tab === 'highlights' && !state.loaded.highlights) loadHighlights(false);
   if (tab === 'scores') loadScores(false);
-  // The Soccer player is its own window: leaving this tab does
-  // not stop it, and the list stays usable while a match plays.
+  // Soccer: Website mode shows the in-app site webview (leaving
+  // hides + suspends it, no ghost audio); the separate player
+  // window, when used from the list, keeps playing across tabs.
   if (tab === 'soccer') {
+    showSoccerSite();
     // Cached rows paint instantly; a list older than a minute
     // refetches behind them (Rust TTL cache absorbs tab-hopping).
     if (state.loaded.soccer) renderSoccer();
@@ -2984,6 +3005,7 @@ function switchTab(tab, navEntry, seq) {
     startSoccerTimers();
   } else {
     stopSoccerTimers();
+    hideSoccerSite();
   }
   if (tab === 'iptv') {
     // No longer forced to the playlist list: the entry (or the last
@@ -3451,7 +3473,9 @@ async function ensureRowScores() {
       state.rowScoreIndex[sport] = buildScoreIndex(list);
     } catch { state.heroScores[sport] = []; }
   }));
-  if (fetched && state.tab === 'home' && state.loaded.home) renderEvents();
+  // Quiet: scores landing seconds after first paint must swap in
+  // place, not replay the group enter animation (first-open flicker).
+  if (fetched && state.tab === 'home' && state.loaded.home) renderQuiet(els.eventList, renderEvents);
 }
 
 function fmtKickoffTime(ev) {
@@ -3717,8 +3741,11 @@ async function loadEvents(force) {
     els.homeLoading.classList.add('hidden');
     buildSportChips();
     syncAutoReminders(); // followed teams' upcoming matches + refresh
-    if (cached) renderQuiet(els.eventList, renderEvents);
-    else renderEvents();
+    // Always quiet: the first-open render must not replay the
+    // staggered group enter animation on top of the skeleton swap
+    // (that two-step was the first-open flicker). Filter/search
+    // re-renders after load still animate via renderEvents().
+    renderQuiet(els.eventList, renderEvents);
     checkReminders();
     updateFeedBanner();
     const n = state.events.live.length + state.events.upcoming.length + state.events.ended.length;
@@ -6039,7 +6066,9 @@ async function loadHighlightCacheInfo() {
 }
 
 // --- Soccer Streams -----------------------------------------------------------
-// Native list parsed in Rust from the streamking.cx soccer
+// Website mode (default): the category page in a top-level child
+// webview inside the content area (see the site section below).
+// Match list mode: native list parsed in Rust from the streamking.cx soccer
 // category (get_soccer_streams: fresh fetch, short memory cache,
 // embed references pinned to the embed host). A match tries the
 // app's own player first: Rust resolve_soccer_stream reads the
@@ -6333,7 +6362,9 @@ function syncSoccerPlayerBar() {
 function soccerDiagLabel(d) {
   const host = d.host ? ` ${d.host}` : '';
   switch (d.kind) {
-    case 'opening': return `Opening player window${host}…`;
+    case 'opening':
+      if (d.detail === 'restoring page') return 'Restoring page…';
+      return host ? `Loading${host}…` : 'Loading…';
     case 'nav': return `Navigating to${host}…`;
     case 'nav-blocked': return `Navigation blocked${host ? ' to' + host : ''}`;
     case 'loading': return `Loading${host}…`;
@@ -6377,7 +6408,12 @@ function onSoccerDiag(payload) {
   if (state.soccer.diag.length > 12) {
     state.soccer.diag.splice(0, state.soccer.diag.length - 12);
   }
+  state.soccer.siteDiag.push(state.soccer.diag[state.soccer.diag.length - 1]);
+  if (state.soccer.siteDiag.length > 12) {
+    state.soccer.siteDiag.splice(0, state.soccer.siteDiag.length - 12);
+  }
   syncSoccerDiag();
+  syncSoccerSiteStatus();
 }
 
 // Last-resort playback: the embed page in the system browser
@@ -6556,6 +6592,191 @@ function onSoccerPlayerClosed() {
   }
 })();
 
+// --- Soccer website in-app (child webview) ------------------------------
+// Website mode is the default: Rust positions a top-level child
+// webview exactly over #soccerSiteHost (measured here, logical px
+// = CSS px relative to the window client area). ResizeObserver on
+// the host covers window resize, sidebar collapse/expand and
+// toolbar wrap; a window resize listener is the fallback. Leaving
+// the tab / switching to Match list / opening the app player
+// hides + suspends it in Rust (about:blank, so no ghost audio);
+// returning restores the page it was on. Match list mode keeps
+// the whole native-list path above as fallback.
+
+let soccerSiteVisible = false;
+let soccerSiteToken = 0; // latest show/hide wins on rapid tab hops
+let soccerSiteBoundsQueued = false;
+
+function soccerSiteBounds() {
+  if (!els.soccerSiteHost) return null;
+  const r = els.soccerSiteHost.getBoundingClientRect();
+  if (!r || r.width < 50 || r.height < 50) return null;
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+
+function syncSoccerSiteStatus() {
+  if (!els.soccerSiteStatus) return;
+  const trail = state.soccer.siteDiag;
+  if (!trail.length) {
+    els.soccerSiteStatus.textContent = 'Loading soccer site…';
+    return;
+  }
+  const latest = trail[trail.length - 1];
+  const hosts = [];
+  for (const d of trail) {
+    if (d.host && hosts[hosts.length - 1] !== d.host) hosts.push(d.host);
+  }
+  let text = soccerDiagLabel(latest);
+  // No-video is normal on the category list; only hint at the
+  // browser fallback once an embed page has actually loaded.
+  const onEmbed = trail.some((d) => d.host === 'beststreameast.xyz'
+    || (d.host && d.host.endsWith('.beststreameast.xyz')));
+  const noVideo = trail.some((d) => d.kind === 'player' && /no-video|video-no-source/.test(d.detail || ''));
+  const playing = trail.some((d) => d.kind === 'player' && /playing/.test(d.detail || ''));
+  if (onEmbed && noVideo && !playing) {
+    text += ' — if no video appears, use Open in browser.';
+  }
+  if (hosts.length > 1) text += ` (via ${hosts.slice(-4).join(' → ')})`;
+  else if (hosts.length === 1 && !latest.host) text += ` · ${hosts[0]}`;
+  els.soccerSiteStatus.textContent = text;
+}
+
+function soccerSiteWanted() {
+  if (state.tab !== 'soccer' || state.soccer.mode !== 'site') return false;
+  const root = $('player-root');
+  if (root && !root.hidden) return false; // app player covers content
+  return true;
+}
+
+async function showSoccerSite() {
+  if (!soccerSiteWanted()) return false;
+  const token = ++soccerSiteToken;
+  // Measure after layout settles (tab switch just unhid the view).
+  await new Promise((r) => requestAnimationFrame(r));
+  if (token !== soccerSiteToken || !soccerSiteWanted()) return false;
+  const bounds = soccerSiteBounds();
+  if (!bounds) return false;
+  try {
+    await invoke('soccer_site_show', bounds);
+  } catch (e) {
+    if (token !== soccerSiteToken) return false;
+    soccerSiteVisible = false;
+    if (els.soccerSiteStatus) {
+      els.soccerSiteStatus.textContent = 'The soccer site could not be opened inside the app — use Open in browser, or the Match list.';
+    }
+    if (els.soccerSiteFallbackText) {
+      els.soccerSiteFallbackText.textContent = 'The soccer site could not be opened inside VertexTV on this PC. Open it in your browser, or use the match list.';
+    }
+    return false;
+  }
+  if (token !== soccerSiteToken || !soccerSiteWanted()) {
+    // A hide landed while creation was in flight; Rust serialized
+    // the two, but command order is not guaranteed — hide again
+    // so a suspended page never keeps playing off-tab.
+    soccerSiteVisible = false;
+    invoke('soccer_site_hide').catch(() => {});
+    return false;
+  }
+  soccerSiteVisible = true;
+  if (MOCK && els.soccerSiteStatus) {
+    els.soccerSiteStatus.textContent = 'Demo data — in the desktop app the soccer site loads here.';
+  }
+  // The view-enter animation (first visit) shifts the host for
+  // ~260 ms; re-sync once it settles so the webview lands exact.
+  setTimeout(syncSoccerSiteBounds, 350);
+  return true;
+}
+
+function hideSoccerSite() {
+  soccerSiteToken++;
+  if (!soccerSiteVisible) return;
+  soccerSiteVisible = false;
+  invoke('soccer_site_hide').catch(() => {});
+}
+
+function syncSoccerSiteBounds() {
+  if (!soccerSiteVisible || !soccerSiteWanted()) return;
+  const bounds = soccerSiteBounds();
+  if (bounds) invoke('soccer_site_set_bounds', bounds).catch(() => {});
+}
+
+function queueSoccerSiteBounds() {
+  if (soccerSiteBoundsQueued) return;
+  soccerSiteBoundsQueued = true;
+  requestAnimationFrame(() => {
+    soccerSiteBoundsQueued = false;
+    syncSoccerSiteBounds();
+  });
+}
+
+function setSoccerMode(mode) {
+  state.soccer.mode = mode === 'list' ? 'list' : 'site';
+  if (els.soccerView) {
+    els.soccerView.classList.toggle('soccer-site-mode', state.soccer.mode === 'site');
+  }
+  if (els.soccerModeSeg) {
+    els.soccerModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.soccerMode === state.soccer.mode);
+    });
+  }
+  if (state.soccer.mode === 'site') {
+    showSoccerSite();
+  } else {
+    hideSoccerSite();
+    if (state.loaded.soccer) renderSoccer();
+    if (!state.loaded.soccer || Date.now() - state.soccer.fetchedAt * 1000 > 60000) {
+      loadSoccer(false);
+    }
+  }
+}
+
+async function soccerSiteAction(action) {
+  try {
+    await invoke('soccer_site_action', { action });
+  } catch { /* status line already shows where it stopped */ }
+}
+
+async function openSoccerSiteInBrowser() {
+  try {
+    await invoke('soccer_site_open_in_browser');
+    toast(MOCK
+      ? 'Demo data — in the desktop app the soccer site opens in your browser.'
+      : 'Soccer site opened in your browser.');
+  } catch {
+    toast('Could not open the soccer site in your browser.');
+  }
+}
+
+if (els.soccerModeSeg) {
+  els.soccerModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
+    b.addEventListener('click', () => setSoccerMode(b.dataset.soccerMode));
+  });
+}
+if (els.btnSoccerSiteBack) els.btnSoccerSiteBack.addEventListener('click', () => soccerSiteAction('back'));
+if (els.btnSoccerSiteRefresh) els.btnSoccerSiteRefresh.addEventListener('click', () => soccerSiteAction('refresh'));
+if (els.btnSoccerSiteHome) els.btnSoccerSiteHome.addEventListener('click', () => soccerSiteAction('home'));
+if (els.btnSoccerSiteBrowser) els.btnSoccerSiteBrowser.addEventListener('click', () => openSoccerSiteInBrowser());
+if (els.btnSoccerSiteFallbackBrowser) els.btnSoccerSiteFallbackBrowser.addEventListener('click', () => openSoccerSiteInBrowser());
+if (els.btnSoccerSiteFallbackList) els.btnSoccerSiteFallbackList.addEventListener('click', () => setSoccerMode('list'));
+// Host geometry changes (window resize, sidebar collapse/expand,
+// toolbar wrap) reposition the native webview over the host.
+if (typeof ResizeObserver === 'function' && els.soccerSiteHost) {
+  new ResizeObserver(queueSoccerSiteBounds).observe(els.soccerSiteHost);
+}
+window.addEventListener('resize', queueSoccerSiteBounds);
+// The app player (full or mini) floats over the content area; the
+// native child webview would cover it, so suspend the site while
+// the player is open and restore it when the player closes.
+if (typeof MutationObserver === 'function') {
+  const playerRoot = $('player-root');
+  if (playerRoot) {
+    new MutationObserver(() => {
+      if (!playerRoot.hidden) hideSoccerSite();
+      else showSoccerSite();
+    }).observe(playerRoot, { attributes: true, attributeFilter: ['hidden'] });
+  }
+}
+
 function syncSoccerSeg() {
   if (!els.soccerSeg) return;
   els.soccerSeg.querySelectorAll('.seg-btn').forEach((b) => {
@@ -6604,6 +6825,8 @@ window.VertexSoccer = {
   loadSoccer, renderSoccer, openSoccerWatch, closeSoccerWatch,
   onSoccerPlayerClosed, showSoccerPlayerError, onSoccerDiag,
   openSoccerInBrowser, soccerDiagLabel,
+  showSoccerSite, hideSoccerSite, setSoccerMode, soccerSiteAction,
+  openSoccerSiteInBrowser, syncSoccerSiteStatus,
   soccerStatusOf, soccerVisible, soccerEmbedAllowed, onSoccerDirectFailed,
   SOCCER_REFRESH_MS, state,
 };

@@ -7,6 +7,11 @@
 <!-- Theme boot: apply the saved theme before first paint so the app
      never flashes the wrong appearance. Default dark. -->
 <script>try { var t = localStorage.getItem('vertex.theme'); if (t === null) { t = localStorage.getItem('krira.theme'); if (t !== null) localStorage.setItem('vertex.theme', t); } document.documentElement.dataset.theme = t || 'dark'; } catch (e) { document.documentElement.dataset.theme = 'dark'; }</script>
+<!-- Critical first-paint background (matches --bg per theme in
+     styles.css): the canvas paints the saved theme's colour even
+     before styles.css arrives, so first open never flashes the
+     webview's default white. Keep in sync with --bg. -->
+<style>html { background: #000000; } html[data-theme="light"] { background: #F5F5F7; }</style>
 <link rel="stylesheet" href="styles.css">
 <!-- Vendor lazy loader: window.__loadVendor(kind) with kind
      'hls' | 'dash' | 'mpegts' returns a Promise for the engine
@@ -77,7 +82,7 @@ window.__loadVendor = (function () {
     </div>
     <div class="tb-spacer"></div>
     <div class="tb-right">
-      <button id="btnTheme" class="tb-btn" type="button" title="Switch to light theme" aria-label="Switch to light theme"></button>
+      <button id="btnTheme" class="tb-btn" type="button" title="Switch to light theme" aria-label="Switch to light theme"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
       <div class="win-controls tb-win" id="tbWinControls" role="group" aria-label="Window controls">
         <button id="tb-win-min" class="win-btn" type="button" title="Minimise" aria-label="Minimise" data-tauri-drag-region="false"></button>
         <button id="tb-win-max" class="win-btn" type="button" title="Maximise" aria-label="Maximise" data-tauri-drag-region="false"></button>
@@ -149,7 +154,7 @@ window.__loadVendor = (function () {
         <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg></span>
         <span class="nav-lbl">Settings</span>
       </button>
-      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.11</span></span>
+      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.12</span></span>
     </div>
   </aside>
   <div class="app-main">
@@ -162,7 +167,11 @@ window.__loadVendor = (function () {
       </div>
       <p id="homeStatus" class="status">Loading live events…</p>
       <div id="feedBanner" class="feed-banner hidden"></div>
-      <div id="homeLoading" class="skel-list" aria-label="Loading matches"></div>
+      <!-- Skeleton rows are static markup so the FIRST paint already
+           shows the loading layout; app.js showSkeletons() rewrites
+           the same 6 rows when the first fetch starts. Without this
+           the home area painted empty, then jumped to skeletons. -->
+      <div id="homeLoading" class="skel-list" aria-label="Loading matches"><div class="skel skel-row"></div><div class="skel skel-row"></div><div class="skel skel-row"></div><div class="skel skel-row"></div><div class="skel skel-row"></div><div class="skel skel-row"></div></div>
       <div id="homeError" class="error hidden"></div>
       <div id="eventList" class="event-list"></div>
       <p id="homeEmpty" class="muted empty hidden">No matches here — try another status or sport.</p>
@@ -481,15 +490,51 @@ window.__loadVendor = (function () {
       </div>
     </section>
 
-    <!-- SOCCER STREAMS: native list parsed in Rust from the
-         streamking.cx soccer category (fresh fetch, short memory
-         cache, 5-minute auto-refresh while open). A match opens
-         its embed page top-level in a dedicated player window
-         (the embed host refuses framing). Direct playback in
-         the app player is tried first; the player window
-         reports host-only diagnostics to the now-playing bar,
-         and Open in browser is the last-resort fallback. -->
-    <section id="view-soccer" class="view hidden">
+    <!-- SOCCER STREAMS: the streamking.cx soccer category page
+         opens directly inside the app content area as a top-level
+         child webview (Rust soccer_site_show, Tauri multiwebview —
+         not an iframe, so the embed host's framing refusal does
+         not apply; match clicks navigate that same webview to the
+         embed/player). The native toolbar above it carries Back /
+         Refresh / Home / Open in browser and the host-trail status
+         line. The native parsed list stays behind the Match list
+         toggle as fallback (direct playback, then the dedicated
+         player window, then Open in browser). -->
+    <section id="view-soccer" class="view hidden soccer-site-mode">
+      <div id="soccerSiteBar" class="soccer-site-bar">
+        <div class="soccer-site-tools">
+          <span class="soccer-site-only soccer-site-nav">
+            <button id="btnSoccerSiteBack" class="btn" type="button" title="Back">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+              Back
+            </button>
+            <button id="btnSoccerSiteRefresh" class="btn" type="button" title="Refresh">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              Refresh
+            </button>
+            <button id="btnSoccerSiteHome" class="btn" type="button" title="Soccer list">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>
+              Home
+            </button>
+            <button id="btnSoccerSiteBrowser" class="btn" type="button">Open in browser</button>
+          </span>
+          <div class="seg soccer-mode-seg" id="soccerModeSeg" role="tablist" aria-label="Soccer view">
+            <button class="seg-btn active" data-soccer-mode="site" type="button">Website</button>
+            <button class="seg-btn" data-soccer-mode="list" type="button">Match list</button>
+          </div>
+        </div>
+        <p id="soccerSiteStatus" class="status soccer-site-status" role="status">Loading soccer site…</p>
+      </div>
+      <div id="soccerSiteHost" class="soccer-site-host">
+        <div class="soccer-site-fallback">
+          <p class="soccer-error-title">Soccer site</p>
+          <p class="soccer-error-body" id="soccerSiteFallbackText">Loading the soccer site inside VertexTV…</p>
+          <div class="err-actions soccer-site-fallback-actions">
+            <button class="btn" id="btnSoccerSiteFallbackBrowser" type="button">Open in browser</button>
+            <button class="btn" id="btnSoccerSiteFallbackList" type="button">Use match list</button>
+          </div>
+        </div>
+      </div>
       <div id="soccerList">
         <div class="iptv-head">
           <div>
@@ -626,7 +671,7 @@ window.__loadVendor = (function () {
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.11</span></p>
+          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.12</span></p>
           <p class="muted">Live events, channels, highlights and scores, plus your own IPTV playlists, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>

@@ -10,11 +10,16 @@
 //! disk), parses the cards, and hands the frontend match name,
 //! kickoff / live-until epochs, status and the embed reference.
 //!
-//! Playback tries the app's own player first (`resolve_soccer_stream`
-//! below: embed page -> validated manifest -> loopback proxy) and
-//! falls back to the embed page loaded top-level in a dedicated
-//! Tauri webview window (`open_soccer_player`), with a system-
-//! browser open (`open_soccer_in_browser`) as the last resort.
+//! The Soccer Streams tab itself opens the category page directly
+//! inside the app content area as a top-level child webview
+//! (`soccer_site_show`, Tauri multiwebview) — match clicks navigate
+//! that same webview to the embed/player. The native parsed list
+//! stays behind a toggle as fallback: its playback tries the app's
+//! own player first (`resolve_soccer_stream` below: embed page ->
+//! validated manifest -> loopback proxy) and falls back to the
+//! embed page loaded top-level in a dedicated Tauri webview window
+//! (`open_soccer_player`), with a system-browser open
+//! (`open_soccer_in_browser`) as the last resort.
 //! The player window reports host-only diagnostics
 //! (`soccer-player:diag`) so a failed play shows exactly where it
 //! stopped. It cannot be
@@ -38,6 +43,8 @@ use tauri::{Emitter, Manager, State};
 const SOCCER_PAGE_URL: &str = "https://streamking.cx/categories/soccer/";
 /// The only host whose embed pages the player window will open.
 const EMBED_HOST: &str = "beststreameast.xyz";
+/// Host of the category page the in-app site webview opens on.
+const SITE_HOST: &str = "streamking.cx";
 /// In-memory cache lifetime. The frontend auto-refreshes every
 /// 5 minutes while the page is open; a 4-minute TTL keeps that
 /// refresh a real refetch while tab-hopping stays instant.
@@ -520,7 +527,15 @@ fn soccer_popup_decision(url: &url::Url) -> SoccerPopup {
     }
     if url.scheme() == "https" {
         if let Some(host) = url.host_str() {
-            if host == EMBED_HOST || host.ends_with(&format!(".{EMBED_HOST}")) {
+            // Embed-host continuations and site-host pages (the
+            // category list links matches with target=_blank in
+            // places) stay in the same webview/window; every other
+            // host is an ad popup.
+            if host == EMBED_HOST
+                || host.ends_with(&format!(".{EMBED_HOST}"))
+                || host == SITE_HOST
+                || host.ends_with(&format!(".{SITE_HOST}"))
+            {
                 return SoccerPopup::NavigateSameWindow;
             }
         }
@@ -856,6 +871,406 @@ pub async fn focus_soccer_player(app: tauri::AppHandle) -> bool {
     })
     .await
     .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Direct website in-app: the category page as a top-level child
+// webview over the Soccer tab's content area (Tauri multiwebview,
+// `unstable` feature). NOT an iframe: the embed host's
+// X-Frame-Options does not apply to a top-level webview, so match
+// clicks navigate this same webview to the embed/player and play
+// there. The native toolbar above it (Back / Refresh / Home /
+// Open in browser / status) lives in the main webview; the
+// frontend measures its placeholder div and passes logical-pixel
+// bounds here on show, window resize and sidebar collapse.
+//
+// Lifecycle rules (the v0.4.10/0.4.11 lesson, preserved):
+// `Window::add_child` posts creation to the main thread and BLOCKS
+// the caller waiting for it, exactly like WebviewWindowBuilder::
+// build — so every command below is async and does its work on a
+// blocking-pool thread under a lifecycle lock, never on the main
+// thread or in a synchronous command. Closing the main window
+// exits the whole app (main.rs), child included.
+//
+// Leaving the tab hides the webview AND stops ghost audio: the
+// current URL is remembered, top-frame media is paused, and the
+// webview navigates to about:blank (pause-via-eval alone cannot
+// reach a cross-origin embed iframe's video). Returning restores
+// the remembered URL with location.replace, so Back does not land
+// on the blank suspend page; a live match rejoins at the live
+// edge. The child shares the player window's data directory +
+// autoplay browser args (same WebView2 environment, cookies and
+// any Cloudflare clearance carry between site and player window),
+// runs with the native WebView2 UA (no custom UA — see
+// open_soccer_player), and gets NO IPC capability: capabilities/
+// default.json lists only the "main" window, and this webview's
+// label is not in it, so the remote page cannot invoke commands.
+
+/// Label of the in-app site child webview. Deliberately absent
+/// from every capability file (no IPC for the remote page).
+pub const SOCCER_SITE_LABEL: &str = "soccer-site";
+
+#[derive(Default)]
+struct SoccerSiteState {
+    visible: bool,
+    /// Last top-level http(s) URL seen (navigation / page-load).
+    current_url: Option<url::Url>,
+    /// URL to restore after a hide/suspend; None while showing.
+    suspended_url: Option<url::Url>,
+}
+
+fn soccer_site_state() -> &'static std::sync::Mutex<SoccerSiteState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<SoccerSiteState>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(SoccerSiteState::default()))
+}
+
+/// Serializes site-webview create / show / hide / bounds / close
+/// on blocking-pool threads, like `soccer_player_lock` (separate
+/// lock so a slow site creation never blocks the player window).
+fn soccer_site_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Validate frontend-measured bounds (logical px, relative to the
+/// main window's client area). Anything non-finite or absurd is
+/// refused rather than handed to the native webview.
+fn soccer_site_bounds(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(f64, f64, f64, f64), String> {
+    let ok = [x, y, width, height].iter().all(|v| v.is_finite())
+        && (0.0..=10000.0).contains(&x)
+        && (0.0..=10000.0).contains(&y)
+        && (50.0..=10000.0).contains(&width)
+        && (50.0..=10000.0).contains(&height);
+    if ok {
+        Ok((x, y, width, height))
+    } else {
+        Err("invalid soccer site bounds".to_string())
+    }
+}
+
+fn soccer_site_home() -> url::Url {
+    url::Url::parse(SOCCER_PAGE_URL).expect("static soccer page URL")
+}
+
+fn note_soccer_site_url(url: &url::Url) {
+    if matches!(url.scheme(), "http" | "https") {
+        soccer_site_state().lock().unwrap().current_url = Some(url.clone());
+    }
+}
+
+/// Show the site webview at the given bounds, creating it on
+/// first use (on the category page, or the suspended URL if a
+/// previous session was hidden before creation finished) and
+/// restoring the suspended page on later shows.
+#[tauri::command]
+pub async fn soccer_site_show(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let bounds = soccer_site_bounds(x, y, width, height)?;
+    tauri::async_runtime::spawn_blocking(move || soccer_site_show_blocking(app, bounds))
+        .await
+        .map_err(|_| "could not open the soccer site in the app".to_string())?
+}
+
+fn soccer_site_show_blocking(
+    app: tauri::AppHandle,
+    (x, y, width, height): (f64, f64, f64, f64),
+) -> Result<(), String> {
+    let _guard = soccer_site_lock().lock().unwrap();
+    if let Some(webview) = app.get_webview(SOCCER_SITE_LABEL) {
+        let _ = webview.set_position(tauri::LogicalPosition::new(x, y));
+        let _ = webview.set_size(tauri::LogicalSize::new(width, height));
+        let restore = soccer_site_state().lock().unwrap().suspended_url.take();
+        webview
+            .show()
+            .map_err(|_| "could not show the soccer site".to_string())?;
+        if let Some(url) = restore {
+            // location.replace keeps about:blank out of history,
+            // so the toolbar Back goes to the page before the
+            // suspended one instead of a blank page.
+            let script = format!(
+                "try{{location.replace({})}}catch(e){{}}",
+                serde_json::to_string(url.as_str()).unwrap_or_else(|_| "\"\"".to_string())
+            );
+            if webview.eval(script).is_err() {
+                let _ = webview.navigate(url.clone());
+            }
+            note_soccer_site_url(&url);
+            emit_soccer_diag(&app, "opening", &diag_host(&url), "restoring page");
+        }
+        let _ = webview.set_focus();
+        soccer_site_state().lock().unwrap().visible = true;
+        return Ok(());
+    }
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let initial = soccer_site_state()
+        .lock()
+        .unwrap()
+        .suspended_url
+        .take()
+        .unwrap_or_else(soccer_site_home);
+    emit_soccer_diag(&app, "opening", &diag_host(&initial), "loading soccer site");
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map(|d| d.join("soccer-player-profile"))
+        .ok();
+    let app_nav = app.clone();
+    let app_popup = app.clone();
+    let app_load = app.clone();
+    let app_title = app.clone();
+    let mut builder = tauri::webview::WebviewBuilder::new(
+        SOCCER_SITE_LABEL,
+        tauri::WebviewUrl::External(initial.clone()),
+    )
+    .background_color(tauri::window::Color(0, 0, 0, 255))
+    .focused(true)
+    .additional_browser_args(SOCCER_PLAYER_BROWSER_ARGS)
+    .initialization_script_for_all_frames(SOCCER_DIAG_SCRIPT)
+    .on_navigation(move |url| {
+        let allowed = soccer_navigation_allowed(url);
+        if allowed {
+            note_soccer_site_url(url);
+        }
+        // The suspend-to-about:blank on hide is our own doing;
+        // keep it out of the status trail.
+        if url.as_str() != "about:blank" {
+            emit_soccer_diag(
+                &app_nav,
+                if allowed { "nav" } else { "nav-blocked" },
+                &diag_host(url),
+                if allowed {
+                    "navigating"
+                } else {
+                    "navigation blocked by policy"
+                },
+            );
+        }
+        allowed
+    })
+    .on_new_window(move |url, _features| match soccer_popup_decision(&url) {
+        SoccerPopup::AllowBlank => {
+            emit_soccer_diag(&app_popup, "popup", "about", "blank popup allowed");
+            tauri::webview::NewWindowResponse::Allow
+        }
+        SoccerPopup::NavigateSameWindow => {
+            emit_soccer_diag(
+                &app_popup,
+                "popup",
+                &diag_host(&url),
+                "popup redirected into soccer site",
+            );
+            if let Some(webview) = app_popup.get_webview(SOCCER_SITE_LABEL) {
+                let _ = webview.navigate(url);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        }
+        SoccerPopup::Deny => {
+            emit_soccer_diag(
+                &app_popup,
+                "popup-blocked",
+                &diag_host(&url),
+                "popup blocked",
+            );
+            tauri::webview::NewWindowResponse::Deny
+        }
+    })
+    .on_page_load(move |_webview, payload| {
+        note_soccer_site_url(payload.url());
+        if payload.url().as_str() == "about:blank" {
+            return;
+        }
+        let (kind, detail) = match payload.event() {
+            tauri::webview::PageLoadEvent::Started => ("loading", "page loading"),
+            tauri::webview::PageLoadEvent::Finished => ("loaded", "page loaded"),
+        };
+        emit_soccer_diag(&app_load, kind, &diag_host(payload.url()), detail);
+    })
+    .on_document_title_changed(move |_webview, title| {
+        if let Some(detail) = title.strip_prefix("VTXDIAG:") {
+            emit_soccer_diag(&app_title, "player", "", detail.trim());
+        } else if !title.trim().is_empty() {
+            let clean: String = title
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            emit_soccer_diag(&app_title, "title", "", clean.trim());
+        }
+    })
+    .on_permission_request(|_webview, kind| {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        match kind {
+            PermissionKind::MediaKeySystemAccess | PermissionKind::PointerLock => {
+                PermissionResponse::Allow
+            }
+            _ => PermissionResponse::Deny,
+        }
+    });
+    if let Some(dir) = data_dir {
+        builder = builder.data_directory(dir);
+    }
+    // Blocks this blocking-pool thread until the main thread has
+    // created the child webview — the event loop stays free.
+    window
+        .add_child(
+            builder,
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalSize::new(width, height),
+        )
+        .map_err(|_| "could not open the soccer site in the app".to_string())?;
+    {
+        let mut state = soccer_site_state().lock().unwrap();
+        state.visible = true;
+        state.current_url = Some(initial);
+    }
+    Ok(())
+}
+
+/// Hide the site webview and stop ghost audio (see section doc):
+/// remember the current page, pause top-frame media, navigate to
+/// about:blank, then hide. A no-op when never created.
+#[tauri::command]
+pub async fn soccer_site_hide(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = soccer_site_lock().lock().unwrap();
+        soccer_site_state().lock().unwrap().visible = false;
+        if let Some(webview) = app.get_webview(SOCCER_SITE_LABEL) {
+            let current = webview
+                .url()
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .or_else(|| soccer_site_state().lock().unwrap().current_url.clone());
+            if let Some(url) = current {
+                soccer_site_state().lock().unwrap().suspended_url = Some(url);
+            }
+            let _ = webview.eval(
+                "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}})}catch(e){};try{location.replace('about:blank')}catch(e){}",
+            );
+            // Give the replace a moment; if the page is still
+            // there (error page, eval refused), force the blank
+            // navigation — silence wins over history neatness.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let blank = webview
+                .url()
+                .map(|u| u.as_str() == "about:blank")
+                .unwrap_or(false);
+            if !blank {
+                if let Ok(blank_url) = url::Url::parse("about:blank") {
+                    let _ = webview.navigate(blank_url);
+                }
+            }
+            let _ = webview.hide();
+        }
+    })
+    .await
+    .map_err(|_| "could not hide the soccer site".to_string())
+}
+
+/// Reposition/resize the site webview (window resize, sidebar
+/// collapse/expand). A no-op before creation.
+#[tauri::command]
+pub async fn soccer_site_set_bounds(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let (x, y, width, height) = soccer_site_bounds(x, y, width, height)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = soccer_site_lock().lock().unwrap();
+        if let Some(webview) = app.get_webview(SOCCER_SITE_LABEL) {
+            let _ = webview.set_position(tauri::LogicalPosition::new(x, y));
+            let _ = webview.set_size(tauri::LogicalSize::new(width, height));
+        }
+    })
+    .await
+    .map_err(|_| "could not resize the soccer site".to_string())
+}
+
+/// Toolbar actions for the site webview: "back" (history),
+/// "refresh" (reload), "home" (category page). Whitelisted —
+/// the frontend cannot navigate the child anywhere else directly.
+#[tauri::command]
+pub async fn soccer_site_action(app: tauri::AppHandle, action: String) -> Result<(), String> {
+    if !matches!(action.as_str(), "back" | "refresh" | "home") {
+        return Err("unknown soccer site action".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = soccer_site_lock().lock().unwrap();
+        if let Some(webview) = app.get_webview(SOCCER_SITE_LABEL) {
+            match action.as_str() {
+                "back" => {
+                    let _ = webview.eval("try{history.back()}catch(e){}");
+                }
+                "refresh" => {
+                    let _ = webview.reload();
+                }
+                _ => {
+                    soccer_site_state().lock().unwrap().suspended_url = None;
+                    let _ = webview.navigate(soccer_site_home());
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "could not control the soccer site".to_string())
+}
+
+/// Open the page currently in the site webview (or the suspended
+/// page, or the category page before first show) in the system
+/// browser — the skill-required fallback, always one click away.
+#[tauri::command]
+pub fn soccer_site_open_in_browser(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = {
+        let state = soccer_site_state().lock().unwrap();
+        state
+            .suspended_url
+            .clone()
+            .or_else(|| state.current_url.clone())
+    }
+    .filter(|u| matches!(u.scheme(), "http" | "https"))
+    .unwrap_or_else(soccer_site_home);
+    app.opener()
+        .open_url(url.to_string(), None::<&str>)
+        .map_err(|_| "could not open the soccer site in your browser".to_string())
+}
+
+/// Close and forget the site webview (next show recreates it on
+/// the category page). Used by the frontend error fallback.
+#[tauri::command]
+pub async fn soccer_site_close(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = soccer_site_lock().lock().unwrap();
+        if let Some(webview) = app.get_webview(SOCCER_SITE_LABEL) {
+            let _ = webview.close();
+        }
+        *soccer_site_state().lock().unwrap() = SoccerSiteState::default();
+    })
+    .await
+    .map_err(|_| "could not close the soccer site".to_string())
+}
+
+/// Lock-free teardown for app exit (main.rs close handler, main
+/// thread): close the child if it exists. The process exits right
+/// after regardless, so this is belt-and-braces, never blocking.
+pub fn destroy_soccer_site(app: &tauri::AppHandle) {
+    if let Some(webview) = app.get_webview(SOCCER_SITE_LABEL) {
+        let _ = webview.close();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,6 +1909,10 @@ mod tests {
             decide("https://player.beststreameast.xyz/embed/1"),
             SoccerPopup::NavigateSameWindow
         );
+        assert_eq!(
+            decide("https://streamking.cx/categories/soccer/"),
+            SoccerPopup::NavigateSameWindow
+        );
         assert_eq!(decide("https://ads.example.net/pop"), SoccerPopup::Deny);
         assert_eq!(
             decide("https://beststreameast.xyz.evil.com/pop"),
@@ -1503,6 +1922,17 @@ mod tests {
             decide("http://beststreameast.xyz/match/a/1/"),
             SoccerPopup::Deny
         );
+    }
+
+    #[test]
+    fn soccer_site_bounds_are_validated() {
+        assert!(soccer_site_bounds(268.0, 150.0, 900.0, 600.0).is_ok());
+        assert!(soccer_site_bounds(0.0, 54.0, 50.0, 50.0).is_ok());
+        assert!(soccer_site_bounds(-1.0, 0.0, 900.0, 600.0).is_err());
+        assert!(soccer_site_bounds(0.0, 0.0, 10.0, 600.0).is_err());
+        assert!(soccer_site_bounds(0.0, 0.0, 900.0, f64::NAN).is_err());
+        assert!(soccer_site_bounds(0.0, 0.0, f64::INFINITY, 600.0).is_err());
+        assert!(soccer_site_bounds(0.0, 0.0, 20000.0, 600.0).is_err());
     }
 
     #[test]

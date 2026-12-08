@@ -437,3 +437,52 @@ test('open in browser fallback uses the watching match', async () => {
     id: 'x', name: 'A vs B', embed_url: 'https://example.com/match/a/1/',
   }), false);
 });
+
+test('website mode is default, match list toggle swaps modes', async () => {
+  const { sandbox, nav, byId } = loadApp();
+  // index.html ships #player-root hidden; mirror that in the stub.
+  sandbox.document.getElementById('player-root').hidden = true;
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(20);
+  const S = soccer(sandbox);
+  assert.equal(S.state.soccer.mode, 'site');
+  // index.html ships the section with soccer-site-mode; the stub
+  // DOM does not parse HTML, so re-apply the mode to check wiring.
+  S.setSoccerMode('site');
+  await sleep(20);
+  assert.equal(byId['view-soccer'].classList.contains('soccer-site-mode'), true);
+  assert.match(byId.soccerSiteStatus.textContent, /Demo data/);
+  S.setSoccerMode('list');
+  assert.equal(S.state.soccer.mode, 'list');
+  assert.equal(byId['view-soccer'].classList.contains('soccer-site-mode'), false);
+  S.setSoccerMode('site');
+  await sleep(20);
+  assert.equal(S.state.soccer.mode, 'site');
+  assert.equal(byId['view-soccer'].classList.contains('soccer-site-mode'), true);
+  // Leaving and returning the tab re-shows the site (mock invoke).
+  nav.goTab('home');
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(20);
+  assert.match(byId.soccerSiteStatus.textContent, /Demo data|Loading/);
+});
+
+test('site status shows host trail, browser hint only on embed', async () => {
+  const { sandbox, nav, byId } = loadApp();
+  sandbox.document.getElementById('player-root').hidden = true;
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(20);
+  const S = soccer(sandbox);
+  S.onSoccerDiag({ kind: 'loaded', host: 'streamking.cx', detail: 'page loaded' });
+  S.onSoccerDiag({ kind: 'player', host: '', detail: 'no-video videos=0 frames=0' });
+  assert.match(byId.soccerSiteStatus.textContent, /streamking\.cx/);
+  assert.doesNotMatch(byId.soccerSiteStatus.textContent, /Open in browser/);
+  S.onSoccerDiag({ kind: 'loaded', host: 'beststreameast.xyz', detail: 'page loaded' });
+  S.onSoccerDiag({ kind: 'player', host: '', detail: 'no-video videos=0 frames=1' });
+  assert.match(byId.soccerSiteStatus.textContent, /Open in browser/);
+  assert.match(byId.soccerSiteStatus.textContent, /via streamking\.cx/);
+  S.onSoccerDiag({ kind: 'popup-blocked', host: 'ads.example.net', detail: 'popup blocked' });
+  assert.match(byId.soccerSiteStatus.textContent, /Popup blocked ads\.example\.net/);
+});

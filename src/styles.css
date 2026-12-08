@@ -201,6 +201,10 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .no-anim .tournament-group { animation: none; }
 @keyframes viewIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 .filter-row { display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; }
+/* First-open stability: reserve the chips/search row height on Home
+   before app.js builds them, so the status line and skeleton below
+   do not jump down when they appear. 38px = .page-search height. */
+#view-home .filter-row { min-height: 38px; }
 .filter-row .chips { flex: 1 1 0; min-width: 0; }
 .page-search {
   margin-left: auto; flex: 0 1 280px; min-width: 180px; height: 38px;
@@ -1587,3 +1591,36 @@ body.player-mode #multiview { top: 40px; }
   .soccer-ico { width: 34px; height: 34px; }
   .soccer-time { display: none; }
 }
+
+/* --- Soccer Streams: direct website (child webview) --------------
+   Website mode (default): the section fills the content height,
+   the native toolbar + status sit above, and the child webview is
+   positioned by Rust exactly over .soccer-site-host (frontend
+   measures it). The fallback card inside the host is what shows
+   before the webview covers it, or if creation fails. Match list
+   mode swaps back to the native list; the toolbar toggle stays. */
+#view-soccer.soccer-site-mode {
+  display: flex; flex-direction: column;
+  height: calc(100vh - 54px - 60px); min-height: 420px;
+}
+#view-soccer.soccer-site-mode #soccerList { display: none; }
+#view-soccer:not(.soccer-site-mode) .soccer-site-host,
+#view-soccer:not(.soccer-site-mode) .soccer-site-only,
+#view-soccer:not(.soccer-site-mode) .soccer-site-status { display: none; }
+.soccer-site-bar { flex: none; }
+.soccer-site-tools {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.soccer-site-nav { display: inline-flex; gap: 8px; flex-wrap: wrap; }
+.soccer-site-nav .btn { display: inline-flex; align-items: center; gap: 6px; }
+.soccer-mode-seg { margin-left: auto; }
+.soccer-site-status { margin: 8px 0 10px; overflow-wrap: anywhere; }
+.soccer-site-host {
+  flex: 1; min-height: 0; display: grid; place-items: center;
+  background: #000; border: 1px solid var(--line);
+  border-radius: var(--radius); overflow: hidden;
+}
+.soccer-site-fallback { text-align: center; padding: 30px 28px; max-width: 520px; }
+.soccer-site-fallback .soccer-error-title { color: #F5F5F7; }
+.soccer-site-fallback .soccer-error-body { color: #9A9AA0; }
+.soccer-site-fallback-actions { justify-content: center; margin-top: 20px; display: flex; gap: 10px; flex-wrap: wrap; }
