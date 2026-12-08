@@ -490,3 +490,46 @@ test('site status shows host trail, browser hint only on embed', async () => {
   S.onSoccerDiag({ kind: 'popup-blocked', host: 'ads.example.net', detail: 'popup blocked' });
   assert.match(byId.soccerSiteStatus.textContent, /Popup blocked ads\.example\.net/);
 });
+
+test('finding-stream panel shows while resolving, cancel hides it', async () => {
+  const { sandbox, nav, byId } = loadApp('?mockCapture=1');
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  const first = S.soccerVisible()[0].m;
+  const pending = S.openSoccerWatch(first); // mock capture holds it open
+  await sleep(20);
+  assert.equal(S.state.soccer.watchingMode, 'resolving');
+  assert.equal(byId.soccerCapturePanel.classList.contains('hidden'), false);
+  // Capture diagnostics mirror into the panel status.
+  S.onSoccerDiag({
+    kind: 'capture', host: 'beststreameast.xyz',
+    detail: 'finding stream: waiting for player (1 candidates, 1 rejected, last: manifest_http_403, 38s left; tap play if it shows)',
+  });
+  assert.match(byId.soccerCaptureStatus.textContent, /manifest_http_403/);
+  assert.match(byId.soccerPlayerDiag.textContent, /manifest_http_403/);
+  // Bounds measure from the host for the Rust child webview.
+  byId.soccerCaptureHost.getBoundingClientRect = () => ({
+    left: 300, top: 220, width: 760, height: 428,
+  });
+  assert.deepEqual({ ...S.soccerCaptureBounds() },
+    { x: 300, y: 220, width: 760, height: 428 });
+  // Cancel button closes the watch and hides the panel.
+  byId.btnSoccerCaptureCancel.dispatch('click');
+  await sleep(10);
+  assert.equal(S.state.soccer.watching, null);
+  assert.equal(byId.soccerCapturePanel.classList.contains('hidden'), true);
+  pending.catch(() => {});
+});
+
+test('panel hides after fallback to the player window', async () => {
+  const { sandbox, nav, byId } = loadApp();
+  await sleep(10);
+  nav.goTab('soccer');
+  await sleep(10);
+  const S = soccer(sandbox);
+  await S.openSoccerWatch(S.soccerVisible()[0].m);
+  assert.equal(S.state.soccer.watchingMode, 'window');
+  assert.equal(byId.soccerCapturePanel.classList.contains('hidden'), true);
+});

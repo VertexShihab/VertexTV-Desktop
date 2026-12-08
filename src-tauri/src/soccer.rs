@@ -1368,9 +1368,13 @@ fn weak_stream_kind_of(url: &str) -> Option<crate::hls::StreamKind> {
         parsed.path().to_ascii_lowercase(),
         parsed.query().unwrap_or("").to_ascii_lowercase()
     );
+    // .m3u8/.mpd anywhere in path or query (tokenized endpoints
+    // like /live/<id>.m3u8/playlist, /hls.m3u8.js, ?file=x.mpd),
+    // plus the marker-only shapes. The manifest sniff still has
+    // the final word, so a false positive costs one fetch.
     if hay.contains("m3u8") {
         Some(crate::hls::StreamKind::Hls)
-    } else if hay.contains(".mpd") || hay.contains("/mpd") {
+    } else if hay.contains("mpd") {
         Some(crate::hls::StreamKind::Dash)
     } else {
         None
@@ -1569,14 +1573,33 @@ pub fn extract_iframe_sources(html: &str, page_url: &str) -> Vec<String> {
 /// sub-resource (segments/keys inherit them, see hls.rs).
 fn stream_headers(page_url: &str) -> std::collections::HashMap<String, String> {
     let mut headers = std::collections::HashMap::new();
-    headers.insert("Referer".to_string(), page_url.to_string());
-    if let Ok(u) = url::Url::parse(page_url) {
-        headers.insert("Origin".to_string(), u.origin().ascii_serialization());
+    if !page_url.is_empty() {
+        headers.insert("Referer".to_string(), page_url.to_string());
+        if let Ok(u) = url::Url::parse(page_url) {
+            headers.insert("Origin".to_string(), u.origin().ascii_serialization());
+        }
     }
     headers.insert(
         "User-Agent".to_string(),
         crate::feeds::CHROME_UA.to_string(),
     );
+    // The rest of the header set a real player fetch sends.
+    // v0.4.13 sniffed with Referer/Origin/UA only, which some
+    // CDNs answer 403 to even though the browser (same URL,
+    // full headers) plays fine. The loopback proxy applies
+    // these to the manifest and every sub-resource (segments/
+    // keys inherit them, see hls.rs).
+    headers.insert("Accept".to_string(), "*/*".to_string());
+    headers.insert("Accept-Language".to_string(), "en-US,en;q=0.9".to_string());
+    headers.insert("Sec-Fetch-Dest".to_string(), "empty".to_string());
+    headers.insert("Sec-Fetch-Mode".to_string(), "cors".to_string());
+    headers.insert("Sec-Fetch-Site".to_string(), "cross-site".to_string());
+    headers.insert(
+        "sec-ch-ua".to_string(),
+        "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"".to_string(),
+    );
+    headers.insert("sec-ch-ua-mobile".to_string(), "?0".to_string());
+    headers.insert("sec-ch-ua-platform".to_string(), "\"Windows\"".to_string());
     headers
 }
 
@@ -1627,8 +1650,67 @@ async fn fetch_embed_page(
     Ok(body)
 }
 
-/// Fetch a candidate manifest with the playback headers and sniff
-/// it. True only on HTTP success + the expected manifest shape.
+/// Classify a manifest fetch outcome into a reason class for
+/// diagnostics (no URL, no body): Ok on HTTP success + the
+/// expected manifest shape. Pure; fixture-tested.
+fn classify_manifest_response(
+    status: u16,
+    body: &str,
+    kind: &crate::hls::StreamKind,
+) -> Result<(), String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("manifest_http_{status}"));
+    }
+    let head = body.trim_start_matches('\u{feff}').trim_start();
+    let ok = match kind {
+        crate::hls::StreamKind::Hls => head.starts_with("#EXTM3U"),
+        crate::hls::StreamKind::Dash => head.contains("<MPD"),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("manifest_not_manifest".to_string())
+    }
+}
+
+/// Fetch a candidate manifest with the playback headers and
+/// sniff it, returning the rejection reason class on failure
+/// (manifest_http_<code> / manifest_not_manifest /
+/// manifest_timeout / manifest_network / manifest_read_error)
+/// so the status bar can say why a candidate was refused.
+async fn manifest_check(
+    client: &reqwest::Client,
+    stream_url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    kind: &crate::hls::StreamKind,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let mut req = client
+        .get(stream_url)
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            "manifest_timeout".to_string()
+        } else {
+            "manifest_network".to_string()
+        }
+    })?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(format!("manifest_http_{status}"));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|_| "manifest_read_error".to_string())?;
+    classify_manifest_response(status, &body, kind)
+}
+
+/// Boolean wrapper for the direct resolver.
 async fn manifest_ok(
     client: &reqwest::Client,
     stream_url: &str,
@@ -1636,27 +1718,9 @@ async fn manifest_ok(
     kind: &crate::hls::StreamKind,
     timeout_secs: u64,
 ) -> bool {
-    let mut req = client
-        .get(stream_url)
-        .timeout(std::time::Duration::from_secs(timeout_secs));
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let Ok(resp) = req.send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
-    }
-    let Ok(body) = resp.text().await else {
-        return false;
-    };
-    let head = body.trim_start_matches('\u{feff}').trim_start();
-    match kind {
-        crate::hls::StreamKind::Hls => head.starts_with("#EXTM3U"),
-        crate::hls::StreamKind::Dash => head.contains("<MPD"),
-        _ => false,
-    }
+    manifest_check(client, stream_url, headers, kind, timeout_secs)
+        .await
+        .is_ok()
 }
 
 /// Resolve one embed page (recursing into nested player iframes)
@@ -1705,34 +1769,54 @@ async fn resolve_embed_page(
 }
 
 // ---------------------------------------------------------------------------
-// Runtime capture (second own-player path, v0.4.13).
+// Runtime capture (second own-player path, v0.4.13; visible
+// panel + ACK/resend + retries in v0.4.14).
 //
 // The direct resolver above reads the embed page over plain HTTP,
 // which the embed host refuses from some networks (403 on this VM;
 // the user's PC loads the same page fine in a browser). So when
-// direct resolution fails, a hidden offscreen helper webview loads
-// the embed top-level on the user's own machine — same profile,
-// browser args, popup/navigation/permission policy as the player
-// window, and likewise NO Tauri IPC capability — with
-// src/soccer-capture.js injected into every frame. The script
-// watches for the manifest the embed player itself requests
-// (fetch/XHR, media src, performance entries, DOM/scripts) and
-// reports candidates through document.title (VTXCAP: + base64
-// JSON), the channel that grants the page nothing. Rust validates
-// each candidate exactly like a direct one (HTTPS, public host,
-// no credentials, manifest sniff with the reporting page as
-// Referer, then the embed as Referer) and registers the winner
-// with the loopback proxy for the app's own player. The helper is
-// destroyed (about:blank first, so no ghost audio) on capture,
-// timeout (~25 s), supersede (another match clicked / Close) or
-// app exit; failure falls back to the player window, then Open
-// in browser. Candidate URLs live only in this session state and
-// the proxy registry — never frontend, disk, logs or errors;
-// diagnostics carry hosts and stage names only.
+// direct resolution fails, a helper webview loads the embed
+// top-level on the user's own machine — same profile, browser
+// args, popup/navigation/permission policy as the player window,
+// and likewise NO Tauri IPC capability — with
+// src/soccer-capture.js injected into every frame.
+//
+// v0.4.13 ran that helper offscreen at (-10000,-10000), unfocused,
+// and on the user's PC capture evidently never fired (popup
+// fallback opened instead). Code-review causes, all addressed
+// here: an occluded/unfocused webview is what many players refuse
+// to start in (visibility/intersection checks, throttled rAF, no
+// user activation) and the user could not click play either; the
+// nudge clicked each play control once, unmuted, after 3 s (ad
+// overlays eat first clicks; audible autoplay is blocked far
+// more often than muted); candidates were reported through
+// document.title exactly once (title changes coalesce/overwrite,
+// so one lost title lost the stream); each candidate was sniffed
+// exactly once, immediately, with Referer/Origin/UA only and no
+// session cookies; nested cross-origin player frames and worker
+// loaders were invisible; and 25 s was shorter than common ad
+// countdowns. Now: the helper is VISIBLE as a small panel inside
+// the Soccer tab (frontend-measured bounds, like the site
+// webview; a small window when no bounds are available), muted
+// and clickable, for up to 45 s with stage diagnostics; reports
+// are ACKed and resent until ACKed; candidates are retried with
+// full browser headers, referer variants and host-matched
+// session cookies; nested frame/worker pages are reported and
+// resolved directly; rejection reason classes reach the status
+// bar. The helper is destroyed (about:blank first, so no ghost
+// audio) on capture, timeout, supersede (another match clicked /
+// Close) or app exit; failure falls back to the player window,
+// then Open in browser. Candidate URLs and cookies live only in
+// this session state and the proxy registry — never frontend,
+// disk, logs or errors; diagnostics carry hosts, counts, stage
+// names and reason classes only.
 // ---------------------------------------------------------------------------
 
 pub const SOCCER_CAPTURE_LABEL: &str = "soccer-capture";
-const CAPTURE_TIMEOUT_SECS: u64 = 25;
+const CAPTURE_TIMEOUT_SECS: u64 = 45;
+/// Sniff attempts per candidate (spaced; tokens/CDNs can lag
+/// the player's first request by a few seconds).
+const CAPTURE_CANDIDATE_ATTEMPTS: u32 = 3;
 const CAPTURE_SCRIPT: &str = include_str!("../../src/soccer-capture.js");
 
 #[derive(Default)]
@@ -1742,6 +1826,12 @@ struct CaptureSession {
     helper_closed: bool,
     /// (candidate stream URL, reporting page URL) in arrival order.
     candidates: Vec<(String, String)>,
+    /// Nested player frame / worker script pages to resolve
+    /// directly (hooks may not reach inside them).
+    frames: Vec<String>,
+    /// (origin host, document.cookie) from helper frames; used
+    /// host-matched for the manifest sniff/playback headers.
+    cookies: Vec<(String, String)>,
 }
 
 fn capture_session() -> &'static std::sync::Mutex<CaptureSession> {
@@ -1750,8 +1840,8 @@ fn capture_session() -> &'static std::sync::Mutex<CaptureSession> {
     SESSION.get_or_init(|| std::sync::Mutex::new(CaptureSession::default()))
 }
 
-/// Serializes helper-window create/reuse/destroy on blocking
-/// threads, like the player/site locks (never the main thread).
+/// Serializes helper create/reuse/destroy on blocking threads,
+/// like the player/site locks (never the main thread).
 fn soccer_capture_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -1760,10 +1850,47 @@ fn soccer_capture_lock() -> &'static std::sync::Mutex<()> {
 static SOCCER_CAPTURE_CLOSING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Decode + validate one VTXCAP title report. Pure; fixture-tested.
-/// Returns (candidate, reporting page); both HTTPS, public host,
-/// no embedded credentials, candidate manifest-shaped.
-fn decode_capture_title(title: &str) -> Option<(String, String)> {
+/// One decoded VTXCAP title report from the capture script.
+#[derive(Debug, PartialEq)]
+enum CaptureReport {
+    Candidate {
+        id: u64,
+        url: String,
+        page: String,
+    },
+    Frame {
+        id: u64,
+        url: String,
+        page: String,
+    },
+    Cookie {
+        id: u64,
+        host: String,
+        cookie: String,
+    },
+    State {
+        detail: String,
+    },
+}
+
+fn capture_page_ok(page: &str) -> bool {
+    match url::Url::parse(page) {
+        Ok(u) => {
+            matches!(u.scheme(), "https" | "http")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && public_host(&u)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Decode + validate one VTXCAP title report. Pure;
+/// fixture-tested. Candidates: HTTPS (http upgraded), public
+/// host, no embedded credentials, manifest-shaped. Frames:
+/// http(s) public host. Cookies: bounded, no control chars,
+/// keyed by the reporting origin's host.
+fn decode_capture_report(title: &str) -> Option<CaptureReport> {
     use base64::Engine as _;
     let payload = title.strip_prefix("VTXCAP:")?;
     if payload.is_empty() || payload.len() > 8192 {
@@ -1773,23 +1900,83 @@ fn decode_capture_title(title: &str) -> Option<(String, String)> {
         .decode(payload.as_bytes())
         .ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let candidate = value.get("u")?.as_str()?;
+    let kind = value.get("t").and_then(|v| v.as_str()).unwrap_or("c");
+    let id = value.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let url = value.get("u")?.as_str()?;
     let page = value.get("p")?.as_str()?;
-    if candidate.len() > 4096 || page.len() > 4096 {
+    if url.len() > 4096 || page.len() > 4096 || !capture_page_ok(page) {
         return None;
     }
-    if stream_kind_of(candidate).is_none() && weak_stream_kind_of(candidate).is_none() {
-        return None;
+    match kind {
+        "s" => {
+            let detail = value.get("d")?.as_str()?;
+            let clean: String = detail
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(160)
+                .collect();
+            Some(CaptureReport::State { detail: clean })
+        }
+        "k" => {
+            let cookie = value.get("c")?.as_str()?;
+            if cookie.is_empty() || cookie.len() > 2048 || cookie.chars().any(|c| c.is_control()) {
+                return None;
+            }
+            let host = url::Url::parse(page).ok()?.host_str()?.to_string();
+            Some(CaptureReport::Cookie {
+                id,
+                host,
+                cookie: cookie.to_string(),
+            })
+        }
+        "f" => {
+            if !capture_page_ok(url) {
+                return None;
+            }
+            Some(CaptureReport::Frame {
+                id,
+                url: url.to_string(),
+                page: page.to_string(),
+            })
+        }
+        _ => {
+            // Upgrade http candidates; Rust only fetches HTTPS.
+            let candidate = if let Some(rest) = url.strip_prefix("http://") {
+                format!("https://{rest}")
+            } else {
+                url.to_string()
+            };
+            if stream_kind_of(&candidate).is_none() && weak_stream_kind_of(&candidate).is_none() {
+                return None;
+            }
+            Some(CaptureReport::Candidate {
+                id,
+                url: candidate,
+                page: page.to_string(),
+            })
+        }
     }
-    let parsed_page = url::Url::parse(page).ok()?;
-    if parsed_page.scheme() != "https"
-        || !parsed_page.username().is_empty()
-        || parsed_page.password().is_some()
-        || !public_host(&parsed_page)
-    {
-        return None;
+}
+
+/// Back-compat candidate-only decode (fixture-tested shape).
+#[cfg(test)]
+fn decode_capture_title(title: &str) -> Option<(String, String)> {
+    match decode_capture_report(title) {
+        Some(CaptureReport::Candidate { url, page, .. }) => Some((url, page)),
+        _ => None,
     }
-    Some((candidate.to_string(), page.to_string()))
+}
+
+/// Cookie header value for a candidate host from helper-session
+/// cookies: exact host, or a parent-domain cookie origin (a
+/// cookie set for example.net may apply to cdn.example.net).
+/// Never the reverse. Pure; fixture-tested.
+fn cookie_for_host(cookies: &[(String, String)], candidate: &str) -> Option<String> {
+    let host = url::Url::parse(candidate).ok()?.host_str()?.to_string();
+    cookies
+        .iter()
+        .find(|(origin, _)| host == *origin || host.ends_with(&format!(".{origin}")))
+        .map(|(_, cookie)| cookie.clone())
 }
 
 /// Record a candidate from the helper (title handler). Only while
@@ -1797,13 +1984,34 @@ fn decode_capture_title(title: &str) -> Option<(String, String)> {
 fn note_capture_candidate(candidate: String, page: String) -> bool {
     let mut session = capture_session().lock().unwrap();
     if !session.active
-        || session.candidates.len() >= 24
+        || session.candidates.len() >= 48
         || session.candidates.iter().any(|(u, _)| u == &candidate)
     {
         return false;
     }
     session.candidates.push((candidate, page));
     true
+}
+
+fn note_capture_frame(frame: String) -> bool {
+    let mut session = capture_session().lock().unwrap();
+    if !session.active || session.frames.len() >= 12 || session.frames.iter().any(|u| u == &frame) {
+        return false;
+    }
+    session.frames.push(frame);
+    true
+}
+
+fn note_capture_cookie(host: String, cookie: String) {
+    let mut session = capture_session().lock().unwrap();
+    if !session.active {
+        return;
+    }
+    if let Some(slot) = session.cookies.iter_mut().find(|(h, _)| *h == host) {
+        slot.1 = cookie;
+    } else if session.cookies.len() < 12 {
+        session.cookies.push((host, cookie));
+    }
 }
 
 /// Begin a capture session, superseding any in-flight one (its
@@ -1815,6 +2023,8 @@ fn begin_capture() -> u64 {
     session.active = true;
     session.helper_closed = false;
     session.candidates.clear();
+    session.frames.clear();
+    session.cookies.clear();
     session.generation
 }
 
@@ -1829,12 +2039,15 @@ fn end_capture(generation: u64) {
     if session.generation == generation {
         session.active = false;
         session.candidates.clear();
+        session.frames.clear();
+        session.cookies.clear();
     }
 }
 
-/// Destroy the helper window (stops any ghost audio with it).
-/// Lock-free and non-blocking — safe from the main thread during
-/// app exit, like destroy_soccer_player.
+/// Destroy the helper (child panel webview or fallback window;
+/// stops any ghost audio with it). Lock-free and non-blocking —
+/// safe from the main thread during app exit, like
+/// destroy_soccer_player.
 pub fn destroy_soccer_capture(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window(SOCCER_CAPTURE_LABEL) {
         SOCCER_CAPTURE_CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1842,6 +2055,15 @@ pub fn destroy_soccer_capture(app: &tauri::AppHandle) {
             let _ = window.navigate(blank);
         }
         let _ = window.destroy();
+    } else if let Some(webview) = app.get_webview(SOCCER_CAPTURE_LABEL) {
+        // Child panel: blank first (silence), then close.
+        let _ = webview.eval(
+            "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.muted=true}catch(e){}})}catch(e){};try{location.replace('about:blank')}catch(e){}",
+        );
+        if let Ok(blank) = url::Url::parse("about:blank") {
+            let _ = webview.navigate(blank);
+        }
+        let _ = webview.close();
     }
 }
 
@@ -1854,46 +2076,236 @@ pub fn cancel_soccer_capture(app: &tauri::AppHandle) {
         session.generation += 1;
         session.active = false;
         session.candidates.clear();
+        session.frames.clear();
+        session.cookies.clear();
     }
     destroy_soccer_capture(app);
 }
 
-/// Create (or reuse + navigate) the offscreen helper on the embed
-/// page. Blocking-thread only, under the capture lock — window
-/// creation must never run on the main thread (wry#583 lesson).
-fn open_capture_helper_blocking(app: tauri::AppHandle, url: url::Url) -> Result<(), String> {
+/// Handle one helper title report: record it, ACK it (so the
+/// script stops resending), and surface stage diagnostics with
+/// hosts/counts/reason classes only — never URLs or cookies.
+fn handle_capture_title(app: &tauri::AppHandle, title: &str, eval: impl Fn(String)) {
+    let Some(report) = decode_capture_report(title) else {
+        return;
+    };
+    let ack = |id: u64| {
+        if id > 0 {
+            eval(format!(
+                "try{{window.__vtxAck&&window.__vtxAck({id})}}catch(e){{}}"
+            ));
+        }
+    };
+    match report {
+        CaptureReport::Candidate { id, url, page } => {
+            let host = url::Url::parse(&url)
+                .map(|u| diag_host(&u))
+                .unwrap_or_default();
+            if note_capture_candidate(url, page) {
+                let count = capture_session().lock().unwrap().candidates.len();
+                emit_soccer_diag(
+                    app,
+                    "capture",
+                    &host,
+                    &format!("stream candidate {count} found, checking it"),
+                );
+            }
+            ack(id);
+        }
+        CaptureReport::Frame { id, url, .. } => {
+            let host = url::Url::parse(&url)
+                .map(|u| diag_host(&u))
+                .unwrap_or_default();
+            if note_capture_frame(url) {
+                emit_soccer_diag(
+                    app,
+                    "capture",
+                    &host,
+                    "nested player frame found, checking it",
+                );
+            }
+            ack(id);
+        }
+        CaptureReport::Cookie { id, host, cookie } => {
+            note_capture_cookie(host, cookie);
+            ack(id);
+        }
+        CaptureReport::State { detail } => {
+            emit_soccer_diag(app, "capture", "", &format!("player state: {detail}"));
+        }
+    }
+    // Restore the fallback window's title the script borrowed
+    // (the child panel has no title to restore).
+    if let Some(window) = app.get_webview_window(SOCCER_CAPTURE_LABEL) {
+        let _ = window.set_title("Finding stream - VertexTV");
+    }
+}
+
+/// Wait (bounded) for a destroyed helper to disappear so its
+/// label can be rebuilt in the other shape (panel <-> window).
+fn wait_capture_gone(app: &tauri::AppHandle) {
+    for _ in 0..60 {
+        if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_none()
+            && app.get_webview(SOCCER_CAPTURE_LABEL).is_none()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    SOCCER_CAPTURE_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Create (or reuse + navigate) the VISIBLE helper on the embed
+/// page: a child webview over the frontend's "Finding stream"
+/// panel when bounds are given, else a small visible window the
+/// user can click. Blocking-thread only, under the capture lock
+/// — window/webview creation must never run on the main thread
+/// (wry#583 lesson). Visibility is the point: v0.4.13's
+/// offscreen helper evidently never started the player.
+fn open_capture_helper_blocking(
+    app: tauri::AppHandle,
+    url: url::Url,
+    bounds: Option<(f64, f64, f64, f64)>,
+) -> Result<(), String> {
     let _guard = soccer_capture_lock().lock().unwrap();
     if SOCCER_CAPTURE_CLOSING.load(std::sync::atomic::Ordering::SeqCst) {
-        for _ in 0..60 {
-            if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_some() {
-            destroy_soccer_capture(&app);
-            for _ in 0..20 {
-                if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_none() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-        SOCCER_CAPTURE_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
+        wait_capture_gone(&app);
     }
-    if let Some(window) = app.get_webview_window(SOCCER_CAPTURE_LABEL) {
-        window
-            .navigate(url)
-            .map_err(|_| "could not load the match for stream capture".to_string())?;
-        // Keep it offscreen and unfocused on reuse too.
-        let _ = window.set_position(tauri::LogicalPosition::new(-10000.0, -10000.0));
-        return Ok(());
+    // Reuse the existing helper when it already has the wanted
+    // shape; rebuild when switching panel <-> window.
+    let existing_window = app.get_webview_window(SOCCER_CAPTURE_LABEL);
+    let existing_child = if existing_window.is_none() {
+        app.get_webview(SOCCER_CAPTURE_LABEL)
+    } else {
+        None
+    };
+    match (bounds, &existing_window, &existing_child) {
+        (Some((x, y, width, height)), None, Some(webview)) => {
+            let _ = webview.set_position(tauri::LogicalPosition::new(x, y));
+            let _ = webview.set_size(tauri::LogicalSize::new(width, height));
+            webview
+                .navigate(url)
+                .map_err(|_| "could not load the match for stream capture".to_string())?;
+            let _ = webview.show();
+            let _ = webview.set_focus();
+            return Ok(());
+        }
+        (None, Some(window), _) => {
+            window
+                .navigate(url)
+                .map_err(|_| "could not load the match for stream capture".to_string())?;
+            let _ = window.show();
+            return Ok(());
+        }
+        _ => {}
+    }
+    if existing_window.is_some() || existing_child.is_some() {
+        destroy_soccer_capture(&app);
+        wait_capture_gone(&app);
     }
     let data_dir = app
         .path()
         .app_data_dir()
         .map(|d| d.join("soccer-player-profile"))
         .ok();
+    if let Some((x, y, width, height)) = bounds {
+        let window = app
+            .get_window("main")
+            .ok_or_else(|| "main window not found".to_string())?;
+        let app_nav = app.clone();
+        let app_popup = app.clone();
+        let app_load = app.clone();
+        let app_title = app.clone();
+        let mut builder = tauri::webview::WebviewBuilder::new(
+            SOCCER_CAPTURE_LABEL,
+            tauri::WebviewUrl::External(url),
+        )
+        .background_color(tauri::window::Color(0, 0, 0, 255))
+        .focused(true)
+        .additional_browser_args(SOCCER_PLAYER_BROWSER_ARGS)
+        .initialization_script_for_all_frames(CAPTURE_SCRIPT)
+        .on_navigation(move |url| {
+            let allowed = soccer_navigation_allowed(url);
+            if url.as_str() != "about:blank" {
+                emit_soccer_diag(
+                    &app_nav,
+                    "capture",
+                    &diag_host(url),
+                    if allowed {
+                        "loading match page"
+                    } else {
+                        "navigation blocked by policy"
+                    },
+                );
+            }
+            allowed
+        })
+        .on_new_window(move |url, _features| match soccer_popup_decision(&url) {
+            SoccerPopup::AllowBlank => {
+                emit_soccer_diag(&app_popup, "capture", "about", "blank popup allowed");
+                tauri::webview::NewWindowResponse::Allow
+            }
+            SoccerPopup::NavigateSameWindow => {
+                emit_soccer_diag(
+                    &app_popup,
+                    "capture",
+                    &diag_host(&url),
+                    "popup redirected into capture panel",
+                );
+                if let Some(webview) = app_popup.get_webview(SOCCER_CAPTURE_LABEL) {
+                    let _ = webview.navigate(url);
+                }
+                tauri::webview::NewWindowResponse::Deny
+            }
+            SoccerPopup::Deny => {
+                emit_soccer_diag(&app_popup, "capture", &diag_host(&url), "popup blocked");
+                tauri::webview::NewWindowResponse::Deny
+            }
+        })
+        .on_page_load(move |_webview, payload| {
+            if payload.url().as_str() == "about:blank" {
+                return;
+            }
+            let detail = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => "loading match page",
+                tauri::webview::PageLoadEvent::Finished => {
+                    "match page loaded, waiting for stream (tap play if it shows)"
+                }
+            };
+            emit_soccer_diag(&app_load, "capture", &diag_host(payload.url()), detail);
+        })
+        .on_document_title_changed(move |webview, title| {
+            handle_capture_title(&app_title, &title, |script| {
+                let _ = webview.eval(script);
+            });
+        })
+        .on_permission_request(|_webview, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            match kind {
+                PermissionKind::MediaKeySystemAccess | PermissionKind::PointerLock => {
+                    PermissionResponse::Allow
+                }
+                _ => PermissionResponse::Deny,
+            }
+        });
+        if let Some(dir) = data_dir {
+            builder = builder.data_directory(dir);
+        }
+        // Blocks this blocking-pool thread until the main thread
+        // has created the child webview — the event loop (and
+        // main-window close) stays free.
+        window
+            .add_child(
+                builder,
+                tauri::LogicalPosition::new(x, y),
+                tauri::LogicalSize::new(width, height),
+            )
+            .map_err(|_| "could not open the stream capture panel".to_string())?;
+        return Ok(());
+    }
+    // No panel bounds (e.g. player recovery re-resolve without a
+    // measurable panel): a small VISIBLE window, closable by the
+    // user (close cancels the capture), never offscreen.
     let app_nav = app.clone();
     let app_popup = app.clone();
     let app_load = app.clone();
@@ -1903,36 +2315,42 @@ fn open_capture_helper_blocking(app: tauri::AppHandle, url: url::Url) -> Result<
         SOCCER_CAPTURE_LABEL,
         tauri::WebviewUrl::External(url),
     )
-    .title("VertexTV stream capture")
-    .inner_size(1024.0, 576.0)
-    // Offscreen but "visible": a truly hidden/minimized window
-    // reports document.hidden and many players never start;
-    // offscreen keeps visibilityState visible so the embed
-    // behaves as it does for a viewer, without ever painting
-    // over the app. No decorations, no taskbar entry, no focus.
-    .position(-10000.0, -10000.0)
-    .decorations(false)
-    .skip_taskbar(true)
+    .title("Finding stream - VertexTV")
+    .inner_size(854.0, 480.0)
+    .min_inner_size(480.0, 270.0)
+    .center()
     .focused(false)
-    .resizable(false)
     .background_color(tauri::window::Color(0, 0, 0, 255))
     .additional_browser_args(SOCCER_PLAYER_BROWSER_ARGS)
     .initialization_script_for_all_frames(CAPTURE_SCRIPT)
     .on_navigation(move |url| {
         let allowed = soccer_navigation_allowed(url);
-        if !allowed {
+        if url.as_str() != "about:blank" {
             emit_soccer_diag(
                 &app_nav,
                 "capture",
                 &diag_host(url),
-                "navigation blocked by policy",
+                if allowed {
+                    "loading match page"
+                } else {
+                    "navigation blocked by policy"
+                },
             );
         }
         allowed
     })
     .on_new_window(move |url, _features| match soccer_popup_decision(&url) {
-        SoccerPopup::AllowBlank => tauri::webview::NewWindowResponse::Allow,
+        SoccerPopup::AllowBlank => {
+            emit_soccer_diag(&app_popup, "capture", "about", "blank popup allowed");
+            tauri::webview::NewWindowResponse::Allow
+        }
         SoccerPopup::NavigateSameWindow => {
+            emit_soccer_diag(
+                &app_popup,
+                "capture",
+                &diag_host(&url),
+                "popup redirected into capture window",
+            );
             if let Some(window) = app_popup.get_webview_window(SOCCER_CAPTURE_LABEL) {
                 let _ = window.navigate(url);
             }
@@ -1949,28 +2367,16 @@ fn open_capture_helper_blocking(app: tauri::AppHandle, url: url::Url) -> Result<
         }
         let detail = match payload.event() {
             tauri::webview::PageLoadEvent::Started => "loading match page",
-            tauri::webview::PageLoadEvent::Finished => "match page loaded, waiting for stream",
+            tauri::webview::PageLoadEvent::Finished => {
+                "match page loaded, waiting for stream (tap play if it shows)"
+            }
         };
         emit_soccer_diag(&app_load, "capture", &diag_host(payload.url()), detail);
     })
     .on_document_title_changed(move |webview, title| {
-        if let Some((candidate, page)) = decode_capture_title(&title) {
-            let host = url::Url::parse(&candidate)
-                .map(|u| diag_host(&u))
-                .unwrap_or_default();
-            if note_capture_candidate(candidate, page) {
-                emit_soccer_diag(
-                    &app_title,
-                    "capture",
-                    &host,
-                    "stream candidate found, checking it",
-                );
-            }
-            // Restore the helper title the script borrowed.
-            let _ = webview.set_title("VertexTV stream capture");
-        }
-        // Any other title (the page's own) is ignored: the helper
-        // is never shown, and page titles are not diagnostics here.
+        handle_capture_title(&app_title, &title, |script| {
+            let _ = webview.eval(script);
+        });
     })
     .on_permission_request(|_webview, kind| {
         use tauri::webview::{PermissionKind, PermissionResponse};
@@ -1991,6 +2397,7 @@ fn open_capture_helper_blocking(app: tauri::AppHandle, url: url::Url) -> Result<
     window.on_window_event(move |event| match event {
         tauri::WindowEvent::CloseRequested { .. } => {
             SOCCER_CAPTURE_CLOSING.store(true, std::sync::atomic::Ordering::SeqCst);
+            capture_session().lock().unwrap().helper_closed = true;
         }
         tauri::WindowEvent::Destroyed => {
             SOCCER_CAPTURE_CLOSING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2001,13 +2408,44 @@ fn open_capture_helper_blocking(app: tauri::AppHandle, url: url::Url) -> Result<
     Ok(())
 }
 
-/// Run one capture: helper loads the embed, candidates are
-/// validated as they arrive, first good manifest wins. Bounded
-/// by CAPTURE_TIMEOUT_SECS; supersede/close bail out fast.
+/// Reposition/resize the capture panel (window resize, sidebar
+/// collapse). A no-op when the helper is the fallback window or
+/// not created yet.
+#[tauri::command]
+pub async fn soccer_capture_set_bounds(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let (x, y, width, height) = soccer_site_bounds(x, y, width, height)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = soccer_capture_lock().lock().unwrap();
+        if app.get_webview_window(SOCCER_CAPTURE_LABEL).is_none() {
+            if let Some(webview) = app.get_webview(SOCCER_CAPTURE_LABEL) {
+                let _ = webview.set_position(tauri::LogicalPosition::new(x, y));
+                let _ = webview.set_size(tauri::LogicalSize::new(width, height));
+            }
+        }
+    })
+    .await
+    .map_err(|_| "could not resize the stream capture panel".to_string())
+}
+
+/// Run one capture: the visible helper loads the embed,
+/// candidates are validated as they arrive (retried, with
+/// referer variants, full browser headers and host-matched
+/// session cookies), nested frame/worker pages are resolved
+/// directly, first good manifest wins. Bounded by
+/// CAPTURE_TIMEOUT_SECS; supersede/close bail out fast. Stage
+/// diagnostics carry candidate/rejected counts and the last
+/// rejection reason class — never URLs.
 async fn capture_soccer_stream(
     app: &tauri::AppHandle,
     client: &reqwest::Client,
     embed: &url::Url,
+    bounds: Option<(f64, f64, f64, f64)>,
 ) -> Result<
     (
         String,
@@ -2017,11 +2455,16 @@ async fn capture_soccer_stream(
     String,
 > {
     let generation = begin_capture();
-    emit_soccer_diag(app, "capture", &diag_host(embed), "opening stream capture");
+    emit_soccer_diag(
+        app,
+        "capture",
+        &diag_host(embed),
+        "opening stream capture (finding stream, up to 45s)",
+    );
     let app_open = app.clone();
     let embed_open = embed.clone();
     let opened = tauri::async_runtime::spawn_blocking(move || {
-        open_capture_helper_blocking(app_open, embed_open)
+        open_capture_helper_blocking(app_open, embed_open, bounds)
     })
     .await
     .map_err(|_| "could not open the stream capture helper".to_string())
@@ -2031,32 +2474,65 @@ async fn capture_soccer_stream(
         return Err(e);
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CAPTURE_TIMEOUT_SECS);
-    let mut tried: HashSet<String> = HashSet::new();
+    // candidate -> (attempts, next attempt time)
+    let mut attempts: std::collections::HashMap<String, (u32, std::time::Instant)> =
+        std::collections::HashMap::new();
+    let mut tried_frames: HashSet<String> = HashSet::new();
+    let mut rejected = 0usize;
+    let mut last_reason = String::new();
+    let mut last_stage = std::time::Instant::now();
     let result = loop {
         if !capture_is_current(generation) {
             break Err("stream capture was superseded".to_string());
         }
-        let (candidates, helper_closed) = {
+        let (candidates, frames, cookies, helper_closed) = {
             let session = capture_session().lock().unwrap();
-            (session.candidates.clone(), session.helper_closed)
+            (
+                session.candidates.clone(),
+                session.frames.clone(),
+                session.cookies.clone(),
+                session.helper_closed,
+            )
         };
+        // Strict manifest shapes before weak ones, arrival order
+        // within each class.
+        let mut ordered = candidates.clone();
+        ordered.sort_by_key(|(u, _)| u8::from(stream_kind_of(u).is_none()));
         let mut found = None;
-        for (candidate, page) in candidates {
-            if tried.contains(&candidate) {
+        for (candidate, page) in &ordered {
+            let (count, next_at) = attempts
+                .get(candidate)
+                .copied()
+                .unwrap_or((0, std::time::Instant::now()));
+            if count >= CAPTURE_CANDIDATE_ATTEMPTS || std::time::Instant::now() < next_at {
                 continue;
             }
-            tried.insert(candidate.clone());
-            let Some(kind) = stream_kind_of(&candidate).or_else(|| weak_stream_kind_of(&candidate))
+            let Some(kind) = stream_kind_of(candidate).or_else(|| weak_stream_kind_of(candidate))
             else {
                 continue;
             };
+            attempts.insert(
+                candidate.clone(),
+                (
+                    count + 1,
+                    std::time::Instant::now() + std::time::Duration::from_secs(4),
+                ),
+            );
             // Referer variants: the frame that requested the
-            // manifest first, then the embed page itself.
-            for referer in [page.as_str(), embed.as_str()] {
-                let headers = stream_headers(referer);
-                if manifest_ok(client, &candidate, &headers, &kind, 6).await {
-                    found = Some((candidate.clone(), headers, kind.clone()));
-                    break;
+            // manifest, then the embed page, then none (some
+            // CDNs refuse a foreign referer outright).
+            let mut reason = String::new();
+            for referer in [page.as_str(), embed.as_str(), ""] {
+                let mut headers = stream_headers(referer);
+                if let Some(cookie) = cookie_for_host(&cookies, candidate) {
+                    headers.insert("Cookie".to_string(), cookie);
+                }
+                match manifest_check(client, candidate, &headers, &kind, 6).await {
+                    Ok(()) => {
+                        found = Some((candidate.clone(), headers, kind.clone()));
+                        break;
+                    }
+                    Err(r) => reason = r,
                 }
                 if !capture_is_current(generation) {
                     break;
@@ -2064,6 +2540,23 @@ async fn capture_soccer_stream(
             }
             if found.is_some() {
                 break;
+            }
+            if count + 1 >= CAPTURE_CANDIDATE_ATTEMPTS {
+                rejected += 1;
+                last_reason = reason.clone();
+                emit_soccer_diag(
+                    app,
+                    "capture",
+                    &url::Url::parse(candidate)
+                        .map(|u| diag_host(&u))
+                        .unwrap_or_default(),
+                    &format!(
+                        "candidate rejected ({reason}); {} found, {rejected} rejected",
+                        candidates.len()
+                    ),
+                );
+            } else if !reason.is_empty() {
+                last_reason = reason;
             }
         }
         if let Some(found) = found {
@@ -2077,12 +2570,72 @@ async fn capture_soccer_stream(
             );
             break Ok(found);
         }
+        // Nested player frame / worker page: resolve it directly
+        // (one per pass, bounded) — hooks may not reach inside a
+        // cross-origin frame, and a worker's manifest fetch is
+        // invisible to main-thread hooks.
+        if let Some(frame) = frames.iter().find(|f| !tried_frames.contains(*f)) {
+            let frame = frame.clone();
+            tried_frames.insert(frame.clone());
+            let resolved = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                resolve_embed_page(client, &frame, embed.as_str(), 1),
+            )
+            .await;
+            if let Ok(Ok(found)) = resolved {
+                emit_soccer_diag(
+                    app,
+                    "capture",
+                    &url::Url::parse(&found.0)
+                        .map(|u| diag_host(&u))
+                        .unwrap_or_default(),
+                    "stream captured from nested player frame",
+                );
+                break Ok(found);
+            }
+            if !capture_is_current(generation) {
+                break Err("stream capture was superseded".to_string());
+            }
+        }
         if helper_closed {
             break Err("the stream capture helper was closed".to_string());
         }
         if std::time::Instant::now() >= deadline {
-            emit_soccer_diag(app, "capture", &diag_host(embed), "no stream found in time");
+            emit_soccer_diag(
+                app,
+                "capture",
+                &diag_host(embed),
+                &format!(
+                    "no stream found in 45s ({} candidates, {rejected} rejected{})",
+                    candidates.len(),
+                    if last_reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", last: {last_reason}")
+                    }
+                ),
+            );
             break Err("no stream could be captured from the match embed".to_string());
+        }
+        if last_stage.elapsed() >= std::time::Duration::from_secs(5) {
+            last_stage = std::time::Instant::now();
+            let left = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs();
+            emit_soccer_diag(
+                app,
+                "capture",
+                &diag_host(embed),
+                &format!(
+                    "finding stream: waiting for player ({} candidates, {rejected} rejected{}, {left}s left; tap play if it shows)",
+                    candidates.len(),
+                    if last_reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", last: {last_reason}")
+                    }
+                ),
+            );
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     };
@@ -2098,23 +2651,36 @@ async fn capture_soccer_stream(
 /// Play in the app's own player: resolve the match embed to a
 /// stream and register it with the loopback proxy. Path 1 is the
 /// direct resolver (bounded, so a slow embed cannot stall the
-/// click); path 2 is runtime capture in the offscreen helper.
-/// Fresh on every call (the player re-resolves through here too);
-/// on total failure the frontend falls back to the player window.
-/// A new call supersedes any capture still running.
+/// click); path 2 is runtime capture in the visible helper
+/// panel (bounds measured by the frontend; a small visible
+/// window when absent). Fresh on every call (the player
+/// re-resolves through here too); on total failure the frontend
+/// falls back to the player window. A new call supersedes any
+/// capture still running.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_soccer_stream(
     app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     embed_url: String,
     title: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
 ) -> Result<crate::resolve::ResolveResult, String> {
     let url = validated_embed_url(&embed_url)?;
     cancel_soccer_capture(&app);
+    let bounds = match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) => {
+            soccer_site_bounds(x, y, width, height).ok()
+        }
+        _ => None,
+    };
     let client = state.proxy.client();
     emit_soccer_diag(&app, "capture", &diag_host(&url), "checking direct stream");
     let direct = tokio::time::timeout(
-        std::time::Duration::from_secs(12),
+        std::time::Duration::from_secs(6),
         resolve_embed_page(&client, url.as_str(), SOCCER_PAGE_URL, 0),
     )
     .await;
@@ -2127,7 +2693,7 @@ pub async fn resolve_soccer_stream(
                 &diag_host(&url),
                 "direct stream unavailable, capturing from match page",
             );
-            capture_soccer_stream(&app, &client, &url).await?
+            capture_soccer_stream(&app, &client, &url, bounds).await?
         }
     };
     let (proxy_url, _token) =
@@ -2453,13 +3019,17 @@ mod tests {
             "https://beststreameast.xyz/match/a/1/",
         ))
         .is_some());
-        // Rejected: http, private host, credentials, non-manifest,
+        // http candidates upgrade to HTTPS; http reporting pages
+        // are accepted as referer.
+        let (upgraded, _) = decode_capture_title(&encode(
+            "http://cdn.example.net/a.m3u8",
+            "http://player.example.net/",
+        ))
+        .expect("http candidate upgrades");
+        assert_eq!(upgraded, "https://cdn.example.net/a.m3u8");
+        // Rejected: private host, credentials, non-manifest,
         // bad page, garbage payload, missing prefix, oversized.
         for bad in [
-            encode(
-                "http://cdn.example.net/a.m3u8",
-                "https://player.example.net/",
-            ),
             encode("https://127.0.0.1/a.m3u8", "https://player.example.net/"),
             encode(
                 "https://user:pass@cdn.example.net/a.m3u8",
@@ -2468,10 +3038,6 @@ mod tests {
             encode(
                 "https://cdn.example.net/a.mp4",
                 "https://player.example.net/",
-            ),
-            encode(
-                "https://cdn.example.net/a.m3u8",
-                "http://player.example.net/",
             ),
             encode("https://cdn.example.net/a.m3u8", "https://localhost/"),
             "VTXCAP:not-base64!!".to_string(),
@@ -2513,5 +3079,106 @@ mod tests {
         assert!(capture_session().lock().unwrap().candidates.is_empty());
         end_capture(gen2);
         assert!(!capture_is_current(gen2));
+    }
+    #[test]
+    fn capture_report_frame_cookie_state_and_cookie_matching() {
+        use base64::Engine as _;
+        let encode = |v: serde_json::Value| {
+            format!(
+                "VTXCAP:{}",
+                base64::engine::general_purpose::STANDARD.encode(v.to_string().as_bytes())
+            )
+        };
+        // Nested frame + worker pages.
+        match decode_capture_report(&encode(serde_json::json!({
+            "t": "f", "id": 7,
+            "u": "https://player.example.net/embed/9",
+            "p": "https://beststreameast.xyz/match/a/1/",
+        }))) {
+            Some(CaptureReport::Frame { id, url, .. }) => {
+                assert_eq!(id, 7);
+                assert!(url.contains("player.example.net"));
+            }
+            other => panic!("frame report: {other:?}"),
+        }
+        assert!(decode_capture_report(&encode(serde_json::json!({
+            "t": "f", "id": 7, "u": "https://127.0.0.1/embed",
+            "p": "https://beststreameast.xyz/match/a/1/",
+        })))
+        .is_none());
+        // Cookie keyed by reporting host; control chars refused.
+        match decode_capture_report(&encode(serde_json::json!({
+            "t": "k", "id": 8, "u": "https://player.example.net/embed/9",
+            "p": "https://player.example.net/embed/9", "c": "session=abc",
+        }))) {
+            Some(CaptureReport::Cookie { host, cookie, .. }) => {
+                assert_eq!(host, "player.example.net");
+                assert_eq!(cookie, "session=abc");
+            }
+            other => panic!("cookie report: {other:?}"),
+        }
+        assert!(decode_capture_report(&encode(serde_json::json!({
+            "t": "k", "id": 8, "u": "https://player.example.net/",
+            "p": "https://player.example.net/", "c": "a=b\r\nInjected: x",
+        })))
+        .is_none());
+        // State detail sanitized.
+        match decode_capture_report(&encode(serde_json::json!({
+            "t": "s", "id": 0, "u": "https://player.example.net/",
+            "p": "https://player.example.net/",
+            "d": "playing videos=1\nframes=2",
+        }))) {
+            Some(CaptureReport::State { detail }) => {
+                assert_eq!(detail, "playing videos=1 frames=2");
+            }
+            other => panic!("state report: {other:?}"),
+        }
+        // Cookie applies exact-host and parent-domain only.
+        let cookies = vec![("example.net".to_string(), "session=abc".to_string())];
+        assert_eq!(
+            cookie_for_host(&cookies, "https://example.net/a.m3u8").as_deref(),
+            Some("session=abc")
+        );
+        assert_eq!(
+            cookie_for_host(&cookies, "https://cdn.example.net/a.m3u8").as_deref(),
+            Some("session=abc")
+        );
+        assert!(cookie_for_host(&cookies, "https://example.net.evil.com/a.m3u8").is_none());
+        assert!(cookie_for_host(&cookies, "https://other.net/a.m3u8").is_none());
+        let sub = vec![("cdn.example.net".to_string(), "s=1".to_string())];
+        assert!(cookie_for_host(&sub, "https://example.net/a.m3u8").is_none());
+    }
+
+    #[test]
+    fn manifest_rejection_reason_classes() {
+        use crate::hls::StreamKind;
+        assert!(
+            classify_manifest_response(200, "#EXTM3U\n#EXT-X-VERSION:3", &StreamKind::Hls).is_ok()
+        );
+        assert!(classify_manifest_response(200, "\u{feff}  #EXTM3U", &StreamKind::Hls).is_ok());
+        assert_eq!(
+            classify_manifest_response(403, "forbidden", &StreamKind::Hls).unwrap_err(),
+            "manifest_http_403"
+        );
+        assert_eq!(
+            classify_manifest_response(404, "", &StreamKind::Hls).unwrap_err(),
+            "manifest_http_404"
+        );
+        assert_eq!(
+            classify_manifest_response(200, "<html>player</html>", &StreamKind::Hls).unwrap_err(),
+            "manifest_not_manifest"
+        );
+        assert!(classify_manifest_response(200, "<MPD></MPD>", &StreamKind::Dash).is_ok());
+        assert_eq!(
+            classify_manifest_response(200, "#EXTM3U", &StreamKind::Dash).unwrap_err(),
+            "manifest_not_manifest"
+        );
+        // Weak shapes: marker anywhere in path/query.
+        assert!(
+            weak_stream_kind_of("https://cdn.example.net/live/a.m3u8/playlist?tok=1").is_some()
+        );
+        assert!(weak_stream_kind_of("https://cdn.example.net/hls.m3u8.js").is_some());
+        assert!(weak_stream_kind_of("https://cdn.example.net/play?file=x.mpd").is_some());
+        assert!(weak_stream_kind_of("https://cdn.example.net/poster.jpg").is_none());
     }
 }

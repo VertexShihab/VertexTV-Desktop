@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.13');
+      return Promise.resolve('0.4.14');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.13', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.14', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -324,6 +324,11 @@ function mockInvoke(cmd, args) {
       });
     }
     case 'resolve_soccer_stream': {
+      // ?mockCapture=1 holds the finding-stream panel open so
+      // the capture state is screenshot-able headlessly.
+      if (new URLSearchParams(location.search).get('mockCapture') === '1') {
+        return new Promise(() => {});
+      }
       const u = new URLSearchParams(location.search).get('mockStream');
       if (u) return Promise.resolve({ proxy_url: u, title: (args && args.title) || 'Match', stream_type: 'soccer', kind: 'hls' });
       return Promise.reject(new Error('mock: no direct stream in demo'));
@@ -337,6 +342,7 @@ function mockInvoke(cmd, args) {
     case 'soccer_site_action':
     case 'soccer_site_open_in_browser':
     case 'soccer_site_close':
+    case 'soccer_capture_set_bounds':
       return Promise.resolve(null);
     case 'focus_soccer_player':
       return Promise.resolve(true);
@@ -497,6 +503,10 @@ const els = {
   btnSoccerReload: $('btnSoccerReload'),
   btnSoccerClose: $('btnSoccerClose'),
   soccerPlayerError: $('soccerPlayerError'),
+  soccerCapturePanel: $('soccerCapturePanel'),
+  soccerCaptureHost: $('soccerCaptureHost'),
+  soccerCaptureStatus: $('soccerCaptureStatus'),
+  btnSoccerCaptureCancel: $('btnSoccerCaptureCancel'),
   soccerView: $('view-soccer'),
   soccerSiteHost: $('soccerSiteHost'),
   soccerSiteStatus: $('soccerSiteStatus'),
@@ -552,7 +562,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.13',
+  version: '0.4.14',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
   // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
@@ -3007,6 +3017,10 @@ function switchTab(tab, navEntry, seq) {
   } else {
     stopSoccerTimers();
     hideSoccerSite();
+    // Leaving the tab cancels a finding-stream capture: its
+    // visible panel webview must not paint over another tab,
+    // and a hidden helper is what failed in v0.4.13.
+    if (state.soccer.watchingMode === 'resolving') closeSoccerWatch();
   }
   if (tab === 'iptv') {
     // No longer forced to the playlist list: the entry (or the last
@@ -6420,7 +6434,67 @@ function onSoccerDiag(payload) {
     state.soccer.siteDiag.splice(0, state.soccer.siteDiag.length - 12);
   }
   syncSoccerDiag();
+  syncSoccerCaptureStatus();
   syncSoccerSiteStatus();
+}
+
+// Finding-stream panel: shown while resolve_soccer_stream runs
+// (direct check, then visible-helper capture up to 45 s). The
+// frontend measures the host and passes bounds to Rust, which
+// positions the child webview exactly over it (same pattern as
+// the soccer site webview); ResizeObserver keeps it glued on
+// window resize / sidebar collapse. The page inside is muted
+// and clickable — if a play button shows, the user can tap it.
+let soccerCaptureVisible = false;
+function soccerCaptureBounds() {
+  if (!els.soccerCaptureHost) return null;
+  const r = els.soccerCaptureHost.getBoundingClientRect();
+  if (!r || !(r.width >= 50) || !(r.height >= 50)
+      || !Number.isFinite(r.left) || !Number.isFinite(r.top)) return null;
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+// Bounds for a resolve call: the panel host normally; centred
+// over the app player during recovery re-resolve (the panel
+// itself is behind the player then, but the helper webview
+// paints above it and must stay visible/clickable).
+function soccerCaptureResolveBounds() {
+  const root = $('player-root');
+  if (root && !root.hidden && window.innerWidth >= 200 && window.innerHeight >= 200) {
+    const width = Math.min(854, window.innerWidth - 48);
+    const height = Math.min(480, Math.round(width * 9 / 16), window.innerHeight - 96);
+    if (width >= 50 && height >= 50) {
+      return {
+        x: Math.round((window.innerWidth - width) / 2),
+        y: Math.round((window.innerHeight - height) / 2),
+        width, height,
+      };
+    }
+  }
+  return soccerCaptureBounds();
+}
+function showSoccerCapturePanel() {
+  soccerCaptureVisible = true;
+  if (els.soccerCapturePanel) {
+    els.soccerCapturePanel.classList.remove('hidden');
+    // Keep the panel (and its measured bounds) on screen even
+    // when Watch was clicked on a row far down the list.
+    if (els.soccerCapturePanel.scrollIntoView) {
+      els.soccerCapturePanel.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  if (els.soccerCaptureStatus) {
+    els.soccerCaptureStatus.textContent = 'Checking direct stream…';
+  }
+}
+function hideSoccerCapturePanel() {
+  soccerCaptureVisible = false;
+  if (els.soccerCapturePanel) els.soccerCapturePanel.classList.add('hidden');
+}
+function syncSoccerCaptureStatus() {
+  if (!soccerCaptureVisible || !els.soccerCaptureStatus) return;
+  const trail = state.soccer.diag;
+  if (!trail.length) return;
+  els.soccerCaptureStatus.textContent = soccerDiagLabel(trail[trail.length - 1]);
 }
 
 // Last-resort playback: the embed page in the system browser
@@ -6494,11 +6568,19 @@ async function openSoccerWatch(m) {
   state.soccer.watchingMode = 'resolving';
   soccerDirectKey = null;
   syncSoccerPlayerBar();
+  showSoccerCapturePanel();
   renderSoccer();
+  // Measure after layout settles so Rust can place the visible
+  // capture panel exactly over the host.
+  await new Promise((r) => requestAnimationFrame(r));
+  if (token !== soccerOpenToken) { hideSoccerCapturePanel(); return false; }
   let resolved = null;
   try {
-    resolved = await invoke('resolve_soccer_stream', { embedUrl: m.embed_url, title: m.name });
+    resolved = await invoke('resolve_soccer_stream', {
+      embedUrl: m.embed_url, title: m.name, ...(soccerCaptureResolveBounds() || {}),
+    });
   } catch { resolved = null; }
+  hideSoccerCapturePanel();
   if (token !== soccerOpenToken) return false;
   if (resolved && (resolved.proxy_url || resolved.url)) {
     hideSoccerPlayerError();
@@ -6512,9 +6594,17 @@ async function openSoccerWatch(m) {
     playStreams(m.name, 'Soccer Streams', soccerStatusOf(m) === 'live',
       [{
         label: 'Soccer Streams',
-        resolve: () => {
-          if (first) { const r = first; first = null; return Promise.resolve(r); }
-          return invoke('resolve_soccer_stream', { embedUrl: m.embed_url, title: m.name });
+        resolve: async () => {
+          if (first) { const r = first; first = null; return r; }
+          // Player recovery re-resolve: show the panel again so
+          // the capture helper is visible/clickable, not hidden
+          // behind the player.
+          showSoccerCapturePanel();
+          try {
+            return await invoke('resolve_soccer_stream', {
+              embedUrl: m.embed_url, title: m.name, ...(soccerCaptureResolveBounds() || {}),
+            });
+          } finally { hideSoccerCapturePanel(); }
         },
       }], 0, { key: soccerDirectKey, reconnect: true });
     return true;
@@ -6569,6 +6659,7 @@ if (window.VertexPlayer) window.VertexPlayer.onError = onSoccerDirectFailed;
 
 async function closeSoccerWatch() {
   soccerOpenToken++;
+  hideSoccerCapturePanel();
   const wasWatching = !!state.soccer.watching;
   const wasDirect = state.soccer.watchingMode === 'direct';
   state.soccer.watching = null;
@@ -6834,6 +6925,16 @@ if (els.btnSoccerClose) {
 if (els.btnSoccerBrowser) {
   els.btnSoccerBrowser.addEventListener('click', () => openSoccerInBrowser());
 }
+if (els.btnSoccerCaptureCancel) {
+  els.btnSoccerCaptureCancel.addEventListener('click', () => closeSoccerWatch());
+}
+if (typeof ResizeObserver === 'function' && els.soccerCaptureHost) {
+  new ResizeObserver(() => {
+    if (!soccerCaptureVisible) return;
+    const bounds = soccerCaptureBounds();
+    if (bounds) invoke('soccer_capture_set_bounds', bounds).catch(() => {});
+  }).observe(els.soccerCaptureHost);
+}
 
 // Test / integrator hook (tests/soccer.test.js).
 window.VertexSoccer = {
@@ -6843,6 +6944,7 @@ window.VertexSoccer = {
   showSoccerSite, hideSoccerSite, setSoccerMode, soccerSiteAction,
   openSoccerSiteInBrowser, syncSoccerSiteStatus,
   soccerStatusOf, soccerVisible, soccerEmbedAllowed, onSoccerDirectFailed,
+  soccerCaptureBounds, showSoccerCapturePanel, hideSoccerCapturePanel,
   SOCCER_REFRESH_MS, state,
 };
 
@@ -7336,6 +7438,14 @@ $('btnXtreamSave').addEventListener('click', async () => {
         loadSoccer(false).then(async () => {
           const first = soccerVisible()[0];
           if (!first) return;
+          if (q.get('mockCapture') === '1') {
+            openSoccerWatch(first.m);
+            await new Promise((r) => setTimeout(r, 60));
+            onSoccerDiag({ kind: 'capture', host: 'beststreameast.xyz', detail: 'match page loaded, waiting for stream (tap play if it shows)' });
+            onSoccerDiag({ kind: 'capture', host: '', detail: 'player state: video-paused videos=1 frames=1 candidates=0 visibility=visible' });
+            onSoccerDiag({ kind: 'capture', host: 'beststreameast.xyz', detail: 'finding stream: waiting for player (0 candidates, 0 rejected, 38s left; tap play if it shows)' });
+            return;
+          }
           await openSoccerWatch(first.m);
           // ?mockDiag=1 feeds sample player-window diagnostics
           // so the bar state is screenshot-able headlessly.

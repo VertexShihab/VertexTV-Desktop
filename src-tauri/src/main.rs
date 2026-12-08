@@ -293,6 +293,7 @@ fn main() {
             soccer::close_soccer_player,
             soccer::focus_soccer_player,
             soccer::resolve_soccer_stream,
+            soccer::soccer_capture_set_bounds,
             soccer::soccer_site_show,
             soccer::soccer_site_hide,
             soccer::soccer_site_set_bounds,

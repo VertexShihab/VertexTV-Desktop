@@ -1586,6 +1586,28 @@ body.player-mode #multiview { top: 40px; }
 .soccer-diag.hidden { display: none; }
 .soccer-player-actions { flex-wrap: wrap; }
 #soccerPlayerError { margin-top: 0; }
+.soccer-capture-panel {
+  background: var(--card); border: 1px solid var(--text);
+  border-radius: var(--radius); padding: 12px 16px 14px; margin: 0 0 14px;
+  box-shadow: var(--card-shadow);
+}
+.soccer-capture-panel.hidden { display: none; }
+.soccer-capture-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+.soccer-capture-dot {
+  width: 10px; height: 10px; border-radius: 50%; flex: none; margin-top: 6px;
+  background: var(--text); animation: soccer-capture-pulse 1.2s ease-in-out infinite;
+}
+@keyframes soccer-capture-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+.soccer-capture-host {
+  display: grid; place-items: center; background: #000;
+  border: 1px solid var(--line); border-radius: calc(var(--radius) - 4px);
+  overflow: hidden; aspect-ratio: 16 / 9; max-height: min(420px, 44vh); width: 100%;
+  margin: 0 auto;
+}
+.soccer-capture-placeholder { text-align: center; padding: 24px 28px; max-width: 520px; }
+.soccer-capture-placeholder .soccer-error-title { color: #F5F5F7; }
+.soccer-capture-placeholder .soccer-error-body { color: #9A9AA0; }
+.soccer-capture-hint { margin: 10px 0 0; }
 @media (max-width: 900px) {
   .soccer-row { grid-template-columns: 34px minmax(0, 1fr) auto; gap: 10px; padding: 11px 13px; }
   .soccer-ico { width: 34px; height: 34px; }
