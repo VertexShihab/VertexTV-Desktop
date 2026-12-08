@@ -3,12 +3,14 @@
    segmented / primary buttons are the inverted pill, the sidebar
    active row is a quiet raised card. Semantic colour only — red
    (#FF2D55) for LIVE / focus / progress, green for airing scores,
-   amber for the favourite star. 54px flat titlebar (hamburger,
-   brand, back / forward / refresh, theme switch,
-   window controls) over a 248px sidebar + content; the hamburger
-   collapses the sidebar to the 76px icon rail. Glass lives only on
-   the floating functional layer (player settings sheet, toast) —
-   content surfaces are opaque, player bars fully transparent.
+   amber for the favourite star. 54px glass titlebar, design B
+   (user pick 2026-12-08: hamburger, brand, back / forward /
+   refresh cluster, centred search pill, theme switch, window
+   controls) over a 248px sidebar + content; the hamburger
+   collapses the sidebar to the 76px icon rail. Glass also lives
+   on the floating functional layer (player settings sheet,
+   toast) — content surfaces are opaque, player bars fully
+   transparent.
    No emoji. Scrollbars stay hidden app-wide (user order v0.3.3 —
    an intentional deviation from AniStation's thin visible ones). */
 
@@ -25,6 +27,15 @@
   --card-shadow: none;
   --glass-fill: rgba(20,20,22,.72);
   --glass-fill-strong: rgba(20,20,22,.85);
+  /* Title bar design B glass: translucent grey over the black
+     canvas (mockup B bar reads lighter than the page), darker
+     search pill sunk into it, quiet cluster behind nav. */
+  --tb-glass: rgba(44,44,48,.58);
+  --tb-sheen: rgba(255,255,255,.07);
+  --tb-highlight: rgba(255,255,255,.08);
+  --tb-search-bg: rgba(10,10,12,.66);
+  --tb-cluster: rgba(255,255,255,.05);
+  --tb-hover: rgba(255,255,255,.10);
   /* VertexTV aliases onto the AniStation tokens above. */
   --surface2: var(--card2);
   --border: var(--line); --border-soft: var(--line);
@@ -34,6 +45,10 @@
   --ease: cubic-bezier(0.22, 0.9, 0.3, 1);
   --fast: 140ms;
   --slow: 260ms;
+  /* Layout anchors: title-bar nav cluster sits above the All
+     sports chips, so it tracks sidebar width + main padding. */
+  --sidebar-w: 248px;
+  --main-pad-x: 20px;
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -48,6 +63,12 @@
   --card-shadow: 0 1px 2px rgba(0,0,0,.05), 0 4px 14px rgba(0,0,0,.05);
   --glass-fill: rgba(255,255,255,.72);
   --glass-fill-strong: rgba(255,255,255,.86);
+  --tb-glass: rgba(255,255,255,.62);
+  --tb-sheen: rgba(255,255,255,.55);
+  --tb-highlight: rgba(255,255,255,.75);
+  --tb-search-bg: rgba(232,232,237,.82);
+  --tb-cluster: rgba(0,0,0,.04);
+  --tb-hover: rgba(0,0,0,.06);
   --accent-dim: rgba(0,0,0,.06);
 }
 * { box-sizing: border-box; }
@@ -78,18 +99,30 @@ a { color: var(--text); }
 .muted { color: var(--muted); }
 .grow { flex: 1; }
 
-/* --- titlebar (AniStation): 54px flat surface (scaled from 64px,
-   ratio 54/64, user order 2026-12-04), hamburger / brand /
-   back / forward / refresh / spacer / theme /
-   window controls. Inter is named first like AniStation's bar but
-   is not bundled in VertexTV, so Segoe UI renders where Inter is
-   not installed. Drag is JS-only (app.js pointerdown); interactive
-   children are buttons/inputs, which the drag handler excludes. --- */
+/* --- titlebar design B (user pick 2026-12-08, mockup row B):
+   54px glass bar — translucent fill + backdrop blur + top sheen,
+   sidebar icon / logo / name on the left, back / forward /
+   refresh in the bar above the All sports chips (user
+   correction 2026-12-09), search pill centred, then theme /
+   window controls. The bar sits above the content
+   (not over it), so the glass reads as material over the canvas
+   colour; player mode keeps the same glass at 40px. Inter is
+   named first like AniStation's bar but is not bundled in
+   VertexTV, so Segoe UI renders where Inter is not installed.
+   Drag is JS-only (app.js pointerdown, move > 4px, double-click
+   maximises); interactive children carry
+   data-tauri-drag-region="false" + -webkit-app-region: no-drag,
+   which both drag paths exclude, so buttons and the search pill
+   always take their clicks. --- */
 #topbar {
+  position: relative;
   flex: 0 0 54px; height: 54px; min-height: 54px; max-height: 54px;
   box-sizing: border-box; display: flex; align-items: center; gap: 0;
   font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-  background: var(--surface);
+  background: linear-gradient(180deg, var(--tb-sheen), transparent 58%), var(--tb-glass);
+  -webkit-backdrop-filter: blur(22px) saturate(1.5);
+  backdrop-filter: blur(22px) saturate(1.5);
+  box-shadow: inset 0 1px 0 var(--tb-highlight);
   border-bottom: 1px solid var(--line); user-select: none; -webkit-user-select: none;
   z-index: 100; padding: 0 0 0 17px;
 }
@@ -97,14 +130,15 @@ a { color: var(--text); }
   width: 30px; height: 30px; border: none; border-radius: 50%;
   background: transparent; color: var(--muted); padding: 0;
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  -webkit-app-region: no-drag;
 }
-.tb-btn:hover { background: rgba(255,255,255,.10); color: var(--text); }
-:root[data-theme="light"] .tb-btn:hover { background: rgba(0,0,0,.06); color: var(--text); }
+.tb-btn:hover { background: var(--tb-hover); color: var(--text); }
 .tb-btn:disabled { opacity: .28; cursor: default; }
 .tb-btn:disabled:hover { background: transparent; }
 #btnSidebarToggle { margin-right: 8px; }
 #btnSidebarToggle svg { width: 14px; height: 10px; }
-.tb-brand { display: flex; align-items: center; gap: 8px; padding: 0; margin-right: 64px; flex: 0 0 auto; }
+/* Left side only: sidebar icon, logo, name (2026-12-09). */
+.tb-brand { display: flex; align-items: center; gap: 8px; padding: 0; margin-right: 0; flex: 0 0 auto; }
 .brand-mark { display: flex; }
 .brand-logo { display: block; -webkit-user-drag: none; width: 27px; height: 27px; border-radius: 6px; }
 /* Brand logo per theme: dark (the default) shows logo-dark.svg
@@ -117,10 +151,26 @@ a { color: var(--text); }
 :root[data-theme="light"] .brand-logo-light { display: block; }
 :root[data-theme="light"] .brand-logo-dark { display: none; }
 .brand-name { font-size: 14px; font-weight: 800; letter-spacing: 0; color: var(--text); }
-.tb-nav { display: flex; align-items: center; flex: none; }
-#btnBack, #btnForward { margin-right: 3px; }
+/* Back / forward / refresh IN the title bar (user correction
+   2026-12-09), horizontally above the All sports chips:
+   left = sidebar width + main left padding + centring offset
+   of the 1180px #main column — the chips' exact left edge,
+   tracking sidebar collapse. Min 190px keeps it clear of the
+   brand when the rail is collapsed at narrow widths. */
+.tb-center {
+  position: absolute; left: max(50%, 575px); top: 50%; transform: translate(-50%, -50%);
+  display: flex; align-items: center; gap: 10px;
+}
+.tb-nav {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  left: max(190px, calc(var(--sidebar-w) + var(--main-pad-x) + max(0px, (100vw - var(--sidebar-w) - 1180px) / 2)));
+  display: flex; align-items: center; gap: 2px; flex: none; margin-right: 0;
+  padding: 3px; border-radius: 999px;
+  background: var(--tb-cluster); border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 var(--tb-highlight);
+  -webkit-app-region: no-drag;
+}
 #btnBack svg, #btnForward svg { width: 20px; height: 20px; }
-#btnRefresh { margin-right: 14px; }
 #btnRefresh svg { width: 14px; height: 14px; }
 #btnRefresh.spinning svg { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -179,6 +229,7 @@ a { color: var(--text); }
 .side-ver { color: var(--muted); font-size: 12px; padding: 0 6px; }
 /* Collapsed rail (AniStation): 76px, labels / section / counts /
    version hidden, rows centred on the fixed 22px icon box. */
+body.sidebar-collapsed { --sidebar-w: 76px; }
 body.sidebar-collapsed #sidebar { width: 76px; flex: 0 0 76px; padding: 18px 10px; align-items: stretch; }
 body.sidebar-collapsed .side-item .nav-lbl,
 body.sidebar-collapsed .side-match .nav-lbl,
@@ -265,6 +316,63 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   50% { opacity: .45; transform: scale(.78); }
 }
 
+/* --- Home design G+F (user pick 2026-12-09): greeting head,
+   live glass colour hero cards, league sections top-first.
+   Card colour is a per-league hue (--league-tint set in app.js);
+   glass = translucent tint + blur + sheen, text stays on the
+   theme tokens so light/dark both read cleanly. --- */
+.home-greet { margin: 2px 0 14px; }
+.home-greet h1 { margin: 0; font-size: 30px; font-weight: 800; letter-spacing: -0.4px; }
+.home-greet-sub { margin: 3px 0 0; color: var(--muted); font-size: 14.5px; font-weight: 600; min-height: 20px; }
+.hero-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.hero-card {
+  --league-tint: 262;
+  display: flex; flex-direction: column; gap: 14px; text-align: left;
+  padding: 20px 22px; border-radius: 20px; color: #fff; width: 100%;
+  border: 1px solid hsla(var(--league-tint), 70%, 72%, .35);
+  background:
+    linear-gradient(155deg, hsla(var(--league-tint), 62%, 42%, .88), hsla(var(--league-tint), 58%, 24%, .92)),
+    var(--card);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 10px 28px rgba(0,0,0,.28);
+  backdrop-filter: blur(14px) saturate(1.3); -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  transition: transform var(--fast) var(--ease), border-color var(--fast) var(--ease);
+}
+.hero-card:hover { transform: translateY(-2px); border-color: hsla(var(--league-tint), 80%, 80%, .55); }
+.hero-card.is-offline { filter: saturate(.35); }
+.hero-top { display: flex; align-items: center; gap: 10px; }
+.hero-top .card-kebab-slot { margin-left: auto; }
+.hero-top .mc-live { color: #FF8FA8; }
+.hero-top .live-dot { background: #FF8FA8; }
+.hero-clock { color: rgba(255,255,255,.85); font-weight: 700; font-size: 12.5px; }
+.hero-teams { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.hero-team { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.hero-crest { width: 36px; height: 36px; object-fit: cover; border-radius: 50%; background: rgba(255,255,255,.16); flex: none; }
+.hero-crest.logo-fallback {
+  display: inline-flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 16px; color: #fff;
+}
+.hero-name { font-size: 21px; font-weight: 800; line-height: 1.2; }
+.hero-team [data-hero-slot] { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.hero-card .card-kebab { color: rgba(255,255,255,.85); }
+.hero-card .card-kebab:hover, .hero-card .card-kebab[aria-expanded="true"] {
+  background: rgba(255,255,255,.2); color: #fff;
+}
+.hero-score { font-size: 34px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+.hero-foot { display: flex; align-items: center; gap: 12px; margin-top: auto; flex-wrap: wrap; }
+.hero-watch {
+  display: inline-flex; align-items: center; gap: 7px;
+  background: #fff; color: #111; font-weight: 800; font-size: 14px;
+  padding: 9px 18px; border-radius: 999px;
+}
+.hero-league { color: rgba(255,255,255,.82); font-size: 12.5px; font-weight: 600; }
+:root[data-theme="light"] .hero-card {
+  background:
+    linear-gradient(155deg, hsla(var(--league-tint), 58%, 46%, .94), hsla(var(--league-tint), 54%, 32%, .96)),
+    var(--card);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 10px 24px rgba(0,0,0,.16);
+}
+@media (max-width: 1080px) { .hero-row { grid-template-columns: 1fr; } }
+
 /* --- event list: mini-cards, 2-per-row grid inside league groups --- */
 .event-list { display: flex; flex-direction: column; gap: 24px; }
 .tournament-group { animation: viewIn var(--slow) var(--ease); }
@@ -286,8 +394,10 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .t-viewall:hover { color: var(--text); }
 .event-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .event-row {
-  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 26px; align-items: center; gap: 14px;
-  background: var(--card); border: 1px solid var(--line);
+  display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 26px 30px; align-items: center; gap: 14px;
+  background: linear-gradient(120deg, hsla(var(--league-tint, 262), 55%, 50%, .13), transparent 55%), var(--card);
+  border: 1px solid var(--line);
+  border-left: 3px solid hsla(var(--league-tint, 262), 65%, 55%, .75);
   border-radius: var(--radius); padding: 12px 16px; text-align: left; color: var(--text);
   width: 100%; box-shadow: var(--card-shadow);
   transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
@@ -295,7 +405,7 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .event-row:hover { background: var(--card2); }
 .mc-crests { display: flex; flex-direction: column; gap: 4px; }
 .mc-teams { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.mc-team { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mc-team { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .mc-crest { width: 28px; height: 28px; object-fit: cover; border-radius: 50%; background: var(--card2); flex: none; }
 .mc-crest.logo-fallback {
   display: inline-flex; align-items: center; justify-content: center;
@@ -314,9 +424,6 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   font-size: 26px; font-weight: 800; line-height: 1;
   font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right;
 }
-.star { background: none; border: none; color: var(--muted); padding: 2px 4px; flex: none; line-height: 0; display: inline-flex; }
-.star:hover { color: var(--text); }
-.star.fav, .star.fav:hover { color: var(--amber); }
 
 /* --- grids / cards --- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
@@ -343,8 +450,7 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .card .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .card .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; }
 .play-hint { color: var(--muted); font-size: 12.5px; font-weight: 700; }
-.card .star { position: absolute; top: 10px; right: 10px; }
-
+.card 
 /* --- Design B channel card: logo left, name + sub-line, kebab
    top-right; bottom row Play pill left, latency badge in its fixed
    slot right. Fixed height per variant so every card in the grid
@@ -401,7 +507,8 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 }
 /* Kebab popover: AniStation floating card on the theme tokens. */
 .card-menu {
-  position: fixed; z-index: 160; width: 232px; padding: 6px;
+  position: fixed; z-index: 160; width: max-content; min-width: 232px;
+  max-width: min(340px, calc(100vw - 16px)); padding: 6px;
   background: var(--card); color: var(--text);
   border: 1px solid var(--line); border-radius: 14px;
   box-shadow: 0 16px 44px var(--shadow);
@@ -740,9 +847,9 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
    ========================================================================== */
 /* Player mode (AniStation pattern): the player sits BELOW the app
    title bar, which stays visible above it but trimmed to 40px
-   (48px scaled by the same 54/64 ratio) —
-   hamburger, back / forward / refresh and theme switch
-   hide, brand + window controls stay. In true fullscreen, or
+   (48px scaled by the same 54/64 ratio), same design-B glass —
+   hamburger, centred search and theme switch hide, brand +
+   window controls only stay. In true fullscreen, or
    maximised + idle, the app bar hides too (player-top-hidden) and
    the player expands to top: 0. Player token scope: the sheet is
    always dark glass, so its secondary text keeps the dark-theme
@@ -755,6 +862,7 @@ body.player-mode #topbar { flex: 0 0 40px; height: 40px; min-height: 40px; max-h
 body.player-mode #player-root { top: 40px; }
 body.player-mode #topbar #btnSidebarToggle,
 body.player-mode #topbar .tb-nav,
+body.player-mode #topbar .tb-search,
 body.player-mode #topbar #btnTheme { display: none; }
 body.player-mode .tb-brand { pointer-events: none; }
 body.player-mode.player-top-hidden #topbar { display: none; }
@@ -837,6 +945,7 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .win-btn {
   width: 25px; height: 20px; border: none; background: transparent; color: var(--muted);
   display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; padding: 0;
+  -webkit-app-region: no-drag;
 }
 .win-btn:hover { background: rgba(255, 255, 255, 0.14); color: var(--text); }
 .win-btn:active { background: rgba(255, 255, 255, 0.20); }
@@ -1162,16 +1271,22 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
    960x620, where the 248px sidebar still fits. Below that (browser/dev only) the rail auto-collapses
    to icons and cards go single-column. */
 @media (max-width: 1080px) {
-  .tb-brand { margin-right: 24px; }
+  :root { --main-pad-x: 14px; }
+  .tb-brand { margin-right: 14px; }
   #main { padding: 16px 14px 32px; }
 }
 @media (max-width: 760px) {
+  :root { --sidebar-w: 76px; }
   #sidebar { width: 76px; flex: 0 0 76px; padding: 18px 10px; }
   .side-item .nav-lbl, .side-match .nav-lbl, .side-match .side-count,
   .side-sec, .side-ver { display: none; }
   .side-item, .side-match { justify-content: center; padding: 11px 0; }
   .tb-brand { margin-right: 8px; }
   .tb-brand .brand-name { display: none; }
+  /* Below the 960px min window (browser/dev only) the centred
+     pill shrinks with the viewport so it never overlaps the
+     left cluster or the window controls. */
+  .tb-search, .tb-search:focus-within { width: min(240px, 32vw); }
   .event-rows { grid-template-columns: 1fr; }
   .mc-score { font-size: 21px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
@@ -1186,6 +1301,8 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 }
 @media (prefers-reduced-transparency: reduce) {
   #toast, .p-sheet, .p-sheet-pop { background: var(--card); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  /* Title bar glass goes opaque on the surface token. */
+  #topbar, .tb-search-results { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; }
   /* Error card goes opaque on the card token; the scrim keeps its
      dimming but drops the blur. */
   #playerError { backdrop-filter: none; -webkit-backdrop-filter: none; }
@@ -1199,28 +1316,40 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
    no new red/orange. Later phases wire behaviour onto these classes.
    ========================================================================== */
 
-/* --- titlebar universal search: compact pill next to back/forward,
-   widens on focus, grouped dropdown below. The bar is 54px and the
-   window min-width is 960px, so the resting pill stays narrow and
-   only takes room while typing. Inside .tb-nav, so player mode
-   (which hides .tb-nav) hides search with the nav buttons. --- */
+/* --- titlebar universal search, design B: pill in the centred
+   group (.tb-center), darker than the bar in
+   dark theme like mockup B,
+   widens a little on focus, grouped dropdown hangs centred
+   below it. At the 960px min window the resting pill
+   (34vw = 326px) clears the nav cluster above the chips and
+   the right controls; player mode hides it with the cluster. It is a <label>, so
+   clicking the padding/icon focuses the input; no-drag keeps
+   window dragging out of the whole pill. --- */
 .tb-search {
-  position: relative; display: flex; align-items: center; gap: 7px;
-  height: 34px; width: 232px; margin-left: 4px; padding: 0 12px;
-  background: var(--card2); border: 1px solid var(--line);
-  border-radius: 999px; flex: 0 1 auto; min-width: 120px;
-  transition: width var(--slow) var(--ease), border-color var(--fast) var(--ease);
+  position: relative; flex: none;
+  display: flex; align-items: center; gap: 7px;
+  height: 36px; width: clamp(240px, 34vw, 440px); padding: 0 14px;
+  background: var(--tb-search-bg); border: 1px solid var(--line);
+  border-radius: 999px; cursor: text;
+  box-shadow: inset 0 1px 0 var(--tb-highlight), 0 1px 3px rgba(0,0,0,.18);
+  -webkit-app-region: no-drag;
+  transition: width var(--slow) var(--ease), border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
 }
-.tb-search:focus-within { width: 320px; border-color: var(--muted); }
-.tb-search-ico { display: inline-flex; color: var(--muted); flex: none; }
+.tb-search:focus-within {
+  width: clamp(260px, 38vw, 480px); border-color: var(--muted);
+  box-shadow: inset 0 1px 0 var(--tb-highlight), 0 0 0 3px var(--accent-dim);
+}
+.tb-search-ico { display: inline-flex; color: var(--muted); flex: none; pointer-events: none; }
 .tb-search input {
   flex: 1 1 auto; min-width: 0; border: 0; outline: none;
   background: transparent; color: var(--text); font-size: 13.5px; padding: 0;
+  -webkit-app-region: no-drag;
 }
 .tb-search input::placeholder { color: var(--muted); }
 .tb-search-results {
-  position: absolute; top: calc(100% + 8px); left: 0; z-index: 120;
-  width: min(420px, 80vw); max-height: min(480px, 70vh); overflow-y: auto;
+  position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); z-index: 120;
+  width: min(460px, 86vw); max-height: min(480px, 70vh); overflow-y: auto;
+  -webkit-app-region: no-drag; cursor: default;
   padding: 8px; border-radius: 16px;
   background: var(--glass-fill-strong);
   -webkit-backdrop-filter: blur(24px) saturate(1.4);
@@ -1524,125 +1653,3 @@ body.player-mode #multiview { top: 40px; }
 /* Monochrome focus ring inside the dialog (the global ring is
    the LIVE red, which does not belong in the updater). */
 .upd-card .btn:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
-
-/* --- Soccer Streams: native list + player-window bar -----------
-   Same tokens/cards as Home (AniStation monochrome); the error
-   card follows the player error's Apple-style monochrome — no
-   red/orange anywhere in this section except the LIVE badge. */
-.soccer-row {
-  display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center; gap: 14px;
-  background: var(--card); border: 1px solid var(--line);
-  border-radius: var(--radius); padding: 12px 16px; text-align: left; color: var(--text);
-  width: 100%; box-shadow: var(--card-shadow);
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
-  content-visibility: auto; contain-intrinsic-size: auto 72px;
-}
-.soccer-row:hover { background: var(--card2); }
-.soccer-ico {
-  width: 40px; height: 40px; border-radius: 50%; flex: none;
-  display: inline-flex; align-items: center; justify-content: center;
-  background: var(--card2); color: var(--muted);
-}
-.soccer-ico svg { width: 21px; height: 21px; }
-.soccer-row.is-live .soccer-ico { color: var(--text); }
-.soccer-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.soccer-name {
-  font-weight: 700; font-size: 14.5px; line-height: 1.3;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.soccer-sub { color: var(--muted); font-size: 12.5px; font-weight: 600; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.soccer-sub .mc-live { font-size: 11.5px; }
-.soccer-right { display: flex; align-items: center; gap: 10px; flex: none; }
-.soccer-time { color: var(--muted); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.soccer-error {
-  max-width: 520px; margin: 36px auto; text-align: center;
-  background: var(--card); border: 1px solid var(--line);
-  border-radius: 18px; padding: 30px 28px 26px; box-shadow: var(--card-shadow);
-}
-.soccer-error .err-icon {
-  width: 56px; height: 56px; margin: 0 auto 16px; border-radius: 50%;
-  display: grid; place-items: center;
-  background: var(--card2); color: var(--muted);
-}
-.soccer-error .err-icon svg { width: 28px; height: 28px; display: block; }
-.soccer-error-title { font-size: 17px; font-weight: 800; margin: 0 0 8px; }
-.soccer-error-body { color: var(--muted); font-size: 14px; line-height: 1.55; margin: 0; }
-.soccer-error .err-actions { justify-content: center; margin-top: 22px; }
-.soccer-row.is-playing { border-color: var(--text); }
-.soccer-player-bar {
-  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-  background: var(--card); border: 1px solid var(--text);
-  border-radius: var(--radius); padding: 12px 16px; margin: 0 0 14px;
-  box-shadow: var(--card-shadow);
-}
-.soccer-player-bar.hidden { display: none; }
-.soccer-player-titlewrap { min-width: 0; }
-.soccer-player-title {
-  margin: 0; font-size: 15px; font-weight: 800; line-height: 1.3;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.soccer-player-bar .status { margin: 2px 0 0; }
-.soccer-diag { font-size: 12px; overflow-wrap: anywhere; }
-.soccer-diag.hidden { display: none; }
-.soccer-player-actions { flex-wrap: wrap; }
-#soccerPlayerError { margin-top: 0; }
-.soccer-capture-panel {
-  background: var(--card); border: 1px solid var(--text);
-  border-radius: var(--radius); padding: 12px 16px 14px; margin: 0 0 14px;
-  box-shadow: var(--card-shadow);
-}
-.soccer-capture-panel.hidden { display: none; }
-.soccer-capture-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
-.soccer-capture-dot {
-  width: 10px; height: 10px; border-radius: 50%; flex: none; margin-top: 6px;
-  background: var(--text); animation: soccer-capture-pulse 1.2s ease-in-out infinite;
-}
-@keyframes soccer-capture-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
-.soccer-capture-host {
-  display: grid; place-items: center; background: #000;
-  border: 1px solid var(--line); border-radius: calc(var(--radius) - 4px);
-  overflow: hidden; aspect-ratio: 16 / 9; max-height: min(420px, 44vh); width: 100%;
-  margin: 0 auto;
-}
-.soccer-capture-placeholder { text-align: center; padding: 24px 28px; max-width: 520px; }
-.soccer-capture-placeholder .soccer-error-title { color: #F5F5F7; }
-.soccer-capture-placeholder .soccer-error-body { color: #9A9AA0; }
-.soccer-capture-hint { margin: 10px 0 0; }
-@media (max-width: 900px) {
-  .soccer-row { grid-template-columns: 34px minmax(0, 1fr) auto; gap: 10px; padding: 11px 13px; }
-  .soccer-ico { width: 34px; height: 34px; }
-  .soccer-time { display: none; }
-}
-
-/* --- Soccer Streams: direct website (child webview) --------------
-   Website mode (secondary toggle): the section fills the content height,
-   the native toolbar + status sit above, and the child webview is
-   positioned by Rust exactly over .soccer-site-host (frontend
-   measures it). The fallback card inside the host is what shows
-   before the webview covers it, or if creation fails. Match list
-   mode (the default) shows the native list; the toggle stays. */
-#view-soccer.soccer-site-mode {
-  display: flex; flex-direction: column;
-  height: calc(100vh - 54px - 60px); min-height: 420px;
-}
-#view-soccer.soccer-site-mode #soccerList { display: none; }
-#view-soccer:not(.soccer-site-mode) .soccer-site-host,
-#view-soccer:not(.soccer-site-mode) .soccer-site-only,
-#view-soccer:not(.soccer-site-mode) .soccer-site-status { display: none; }
-.soccer-site-bar { flex: none; }
-.soccer-site-tools {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-}
-.soccer-site-nav { display: inline-flex; gap: 8px; flex-wrap: wrap; }
-.soccer-site-nav .btn { display: inline-flex; align-items: center; gap: 6px; }
-.soccer-mode-seg { margin-left: auto; }
-.soccer-site-status { margin: 8px 0 10px; overflow-wrap: anywhere; }
-.soccer-site-host {
-  flex: 1; min-height: 0; display: grid; place-items: center;
-  background: #000; border: 1px solid var(--line);
-  border-radius: var(--radius); overflow: hidden;
-}
-.soccer-site-fallback { text-align: center; padding: 30px 28px; max-width: 520px; }
-.soccer-site-fallback .soccer-error-title { color: #F5F5F7; }
-.soccer-site-fallback .soccer-error-body { color: #9A9AA0; }
-.soccer-site-fallback-actions { justify-content: center; margin-top: 20px; display: flex; gap: 10px; flex-wrap: wrap; }

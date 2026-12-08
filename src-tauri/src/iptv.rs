@@ -53,9 +53,9 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 
 use crate::feeds::now_secs;
 use crate::hls::{self, StreamKind};
@@ -1796,18 +1796,19 @@ fn find_cached_item(
     .flatten()
 }
 
-/// Re-fetch one playlist's catalog (M3U re-download, Xtream re-call),
-/// update its counts / updated time / expiry, persist it, and refresh
-/// the in-memory catalog. Used by manual refresh and by the
-/// due-interval auto-refresh.
-async fn refresh_playlist_catalog(
-    state: &crate::AppState,
+/// Fetch one playlist's catalog (M3U re-download, Xtream re-call)
+/// and update its counts / updated time / expiry in place. Takes an
+/// owned client clone so the background auto-refresh can run it
+/// without holding `AppState` across the network awaits; the caller
+/// owns caching the returned catalog.
+async fn fetch_playlist_catalog(
+    client: &reqwest::Client,
     pl: &mut IptvPlaylist,
-) -> Result<(), String> {
+) -> Result<IptvCatalog, String> {
     if pl.kind == "xtream" {
         let server = normalize_xtream_server(&pl.url);
         let body = fetch_text(
-            &state.api.client(),
+            client,
             &xtream_api_url(&server, "get_account_info", &pl.username, &pl.password),
             &playlist_ua(pl),
         )
@@ -1825,27 +1826,34 @@ async fn refresh_playlist_catalog(
             Some(acct.timezone)
         };
         pl.allowed_formats = acct.allowed_formats;
-        let catalog = fetch_xtream_catalog(&state.api.client(), pl).await?;
+        let catalog = fetch_xtream_catalog(client, pl).await?;
         pl.count = catalog.channels.len();
         pl.movie_count = catalog.movies.len();
         pl.series_count = catalog.series.len();
         pl.updated_at = now_secs();
-        cache_catalog(state, &pl.id.clone(), catalog);
+        Ok(catalog)
     } else {
-        let (channels, epg_urls, _skipped) = fetch_m3u_channels(&state.api.client(), pl).await?;
+        let (channels, epg_urls, _skipped) = fetch_m3u_channels(client, pl).await?;
         pl.count = channels.len();
         pl.epg_urls = epg_urls;
         pl.updated_at = now_secs();
-        cache_catalog(
-            state,
-            &pl.id.clone(),
-            IptvCatalog {
-                channels,
-                movies: Vec::new(),
-                series: Vec::new(),
-            },
-        );
+        Ok(IptvCatalog {
+            channels,
+            movies: Vec::new(),
+            series: Vec::new(),
+        })
     }
+}
+
+/// Re-fetch one playlist's catalog and refresh the in-memory cache.
+/// Used by manual refresh and by the browse/resolve cold path, where
+/// the caller genuinely has nothing cached to show yet.
+async fn refresh_playlist_catalog(
+    state: &crate::AppState,
+    pl: &mut IptvPlaylist,
+) -> Result<(), String> {
+    let catalog = fetch_playlist_catalog(&state.api.client(), pl).await?;
+    cache_catalog(state, &pl.id.clone(), catalog);
     Ok(())
 }
 
@@ -1862,34 +1870,145 @@ pub fn refresh_due(pl: &IptvPlaylist, now: u64) -> bool {
             .is_some_and(|secs| pl.updated_at == 0 || now.saturating_sub(pl.updated_at) >= secs)
 }
 
-/// Auto-refresh a playlist when its update interval has elapsed
-/// (enabled playlists only). Best-effort: a failed refresh keeps the
-/// old data and never blocks the list/browse call.
-async fn maybe_auto_refresh(state: &crate::AppState, playlists: &mut [IptvPlaylist]) {
-    let now = now_secs();
-    for pl in playlists.iter_mut() {
-        if !refresh_due(pl, now) {
+/// Ids of playlists with a background auto-refresh already running,
+/// so repeated list/browse opens never stack duplicate fetches of
+/// the same playlist (the daily presets would otherwise re-fetch on
+/// every open until the first one lands).
+fn auto_refresh_in_flight() -> &'static std::sync::Mutex<HashSet<String>> {
+    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+/// Claim one playlist for background refresh; `false` = already
+/// running, the caller must not spawn a second fetch.
+fn claim_auto_refresh(id: &str) -> bool {
+    auto_refresh_in_flight()
+        .lock()
+        .map(|mut set| set.insert(id.to_string()))
+        .unwrap_or(false)
+}
+
+fn release_auto_refresh(id: &str) {
+    if let Ok(mut set) = auto_refresh_in_flight().lock() {
+        set.remove(id);
+    }
+}
+
+/// Playlists due an auto-refresh right now (stale-while-revalidate
+/// selection for the list view).
+fn due_playlists(playlists: &[IptvPlaylist], now: u64) -> Vec<IptvPlaylist> {
+    playlists
+        .iter()
+        .filter(|pl| refresh_due(pl, now))
+        .cloned()
+        .collect()
+}
+
+/// Has the stored playlist's identity (everything a fetch depends
+/// on, plus on/off) changed since `original` was snapshotted? A
+/// background refresh that lands after an edit/delete must not
+/// overwrite the newer stored state or resurrect a deleted row.
+fn playlist_identity_unchanged(original: &IptvPlaylist, stored: &IptvPlaylist) -> bool {
+    original.kind == stored.kind
+        && original.url == stored.url
+        && original.username == stored.username
+        && original.password == stored.password
+        && original.enabled == stored.enabled
+        && original.use_default_ua == stored.use_default_ua
+        && original.user_agent == stored.user_agent
+        && original.update_interval == stored.update_interval
+        && original.enable_channels == stored.enable_channels
+        && original.enable_movies == stored.enable_movies
+        && original.enable_series == stored.enable_series
+        && original.stream_type == stored.stream_type
+        && original.load_epg == stored.load_epg
+}
+
+/// Stale-while-revalidate auto-refresh: fetch each selected playlist
+/// in the BACKGROUND (one task per playlist, so the three daily
+/// presets refresh in parallel instead of serially blocking the
+/// IPTV page), then persist counts/updated time, warm the catalog
+/// cache and tell the frontend (`iptv:playlists-updated`, payload =
+/// playlist id) so it can repaint counts in place. Best-effort: a
+/// failed refresh keeps the old data, emits nothing (no retry loop)
+/// and the next list/browse open tries again, exactly as before —
+/// it just never blocks the page anymore.
+fn spawn_background_refresh(
+    app: &tauri::AppHandle,
+    state: &crate::AppState,
+    selected: Vec<IptvPlaylist>,
+) {
+    for original in selected {
+        if !claim_auto_refresh(&original.id) {
             continue;
         }
-        let mut trial = pl.clone();
-        if refresh_playlist_catalog(state, &mut trial).await.is_ok() {
-            *pl = trial;
-        }
+        let app = app.clone();
+        let client = state.api.client();
+        let cache_dir = state.cache_dir.clone();
+        tauri::async_runtime::spawn(async move {
+            let id = original.id.clone();
+            let mut trial = original.clone();
+            if let Ok(catalog) = fetch_playlist_catalog(&client, &mut trial).await {
+                // Re-read the stored list: only land the result if
+                // the playlist still exists unchanged (no edit or
+                // delete raced us). Counts/updated time persist;
+                // the catalog warms the in-memory cache so opening
+                // the playlist paints instantly.
+                let mut all = load_playlists(&cache_dir);
+                let landed = match all.iter_mut().find(|p| p.id == id) {
+                    Some(slot) if playlist_identity_unchanged(&original, slot) => {
+                        *slot = trial;
+                        true
+                    }
+                    _ => false,
+                };
+                if landed {
+                    save_playlists(&cache_dir, &all);
+                    let state = app.state::<crate::AppState>();
+                    cache_catalog(&state, &id, catalog);
+                    let _ = app.emit("iptv:playlists-updated", id.clone());
+                }
+            }
+            release_auto_refresh(&id);
+        });
     }
-    save_playlists(&state.cache_dir, playlists);
+}
+
+/// Kick off background refresh for every due playlist. Called by
+/// the list and browse commands, which return their cached/stored
+/// data immediately instead of awaiting the network.
+fn spawn_due_auto_refresh(
+    app: &tauri::AppHandle,
+    state: &crate::AppState,
+    playlists: &[IptvPlaylist],
+) {
+    spawn_background_refresh(app, state, due_playlists(playlists, now_secs()));
+}
+
+/// Age (seconds) of a playlist's cached catalog, or `None` when
+/// nothing is cached (cold start — catalogs are memory-only).
+fn catalog_age_secs(state: &crate::AppState, id: &str) -> Option<u64> {
+    let cache = state.iptv_catalogs.lock().ok()?;
+    let (_, fetched_at) = cache.get(id)?;
+    Some(now_secs().saturating_sub(*fetched_at))
 }
 
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
 
-/// Saved playlists (newest first), without passwords.
+/// Saved playlists (newest first), without passwords. Returns the
+/// stored list immediately (disk read only); due playlists refresh
+/// in the background and repaint via `iptv:playlists-updated` —
+/// opening the IPTV page never waits on the network.
 #[tauri::command]
 pub async fn iptv_list_playlists(
+    app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
 ) -> Result<Vec<IptvPlaylistView>, String> {
     let mut playlists = load_playlists(&state.cache_dir);
-    maybe_auto_refresh(&state, &mut playlists).await;
+    spawn_due_auto_refresh(&app, &state, &playlists);
     playlists.sort_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(playlists.iter().map(|p| p.to_public()).collect())
 }
@@ -2547,11 +2666,12 @@ pub struct IptvBrowse {
 
 #[tauri::command]
 pub async fn iptv_browse(
+    app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     id: String,
 ) -> Result<IptvBrowse, String> {
-    let mut playlists = load_playlists(&state.cache_dir);
-    let pl = playlists
+    let playlists = load_playlists(&state.cache_dir);
+    let mut pl = playlists
         .iter()
         .find(|p| p.id == id)
         .ok_or_else(|| "no playlist with that id".to_string())?
@@ -2559,17 +2679,81 @@ pub async fn iptv_browse(
     if !pl.enabled {
         return Err("this playlist is turned off — turn it on to browse it".to_string());
     }
-    // Due-interval auto-refresh, same as the list view.
-    maybe_auto_refresh(&state, &mut playlists).await;
-    let pl = playlists.iter().find(|p| p.id == id).cloned().unwrap_or(pl);
-    if !catalog_is_fresh(&state, &id) {
-        let mut trial = pl.clone();
-        refresh_playlist_catalog(&state, &mut trial).await?;
-        let mut all = load_playlists(&state.cache_dir);
-        if let Some(slot) = all.iter_mut().find(|p| p.id == id) {
-            *slot = trial;
+    // Stale-while-revalidate: due playlists refresh in the
+    // background (never blocking this open — previously EVERY due
+    // playlist was awaited serially before one channel painted).
+    match catalog_age_secs(&state, &id) {
+        // Cached catalog (fresh or stale): paint it now. A stale
+        // one (past the catalog TTL, or the playlist's update
+        // interval elapsed) revalidates in the background; the
+        // refreshed catalog lands in the cache + an
+        // `iptv:playlists-updated` event, and the next open (or the
+        // frontend's silent re-browse) shows it.
+        Some(age) => {
+            spawn_due_auto_refresh(&app, &state, &playlists);
+            if age >= CATALOG_TTL_SECS {
+                // Claim-guarded: a no-op when the due-refresh above
+                // already claimed this playlist.
+                spawn_background_refresh(&app, &state, vec![pl.clone()]);
+            }
         }
-        save_playlists(&state.cache_dir, &all);
+        // Nothing cached (cold start — catalogs are memory-only by
+        // design): this one playlist must be fetched before there
+        // is anything to show. Only it is awaited, never the rest.
+        None => {
+            // Other due playlists still refresh behind this open;
+            // this one is fetched in the foreground below, so it is
+            // excluded here to avoid a duplicate concurrent fetch.
+            let others: Vec<IptvPlaylist> =
+                playlists.iter().filter(|p| p.id != id).cloned().collect();
+            spawn_due_auto_refresh(&app, &state, &others);
+            // If the list-open background refresh is already
+            // fetching this playlist, wait for that one fetch to
+            // land instead of starting a duplicate (bounded: the
+            // fetch itself times out at 30 s; past the bound, or if
+            // it failed and released its claim, fetch here).
+            let mut claimed = claim_auto_refresh(&id);
+            if !claimed {
+                for _ in 0..350 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if catalog_age_secs(&state, &id).is_some() {
+                        break;
+                    }
+                    if claim_auto_refresh(&id) {
+                        claimed = true;
+                        break;
+                    }
+                }
+            }
+            if catalog_age_secs(&state, &id).is_some() {
+                // The background fetch landed: pick up its counts.
+                if let Some(stored) = load_playlists(&state.cache_dir)
+                    .into_iter()
+                    .find(|p| p.id == id)
+                {
+                    pl = stored;
+                }
+            } else {
+                let mut trial = pl.clone();
+                let fetched = refresh_playlist_catalog(&state, &mut trial).await;
+                if claimed {
+                    release_auto_refresh(&id);
+                }
+                fetched?;
+                let mut all = load_playlists(&state.cache_dir);
+                if let Some(slot) = all.iter_mut().find(|p| p.id == id) {
+                    *slot = trial.clone();
+                }
+                save_playlists(&state.cache_dir, &all);
+                pl = trial;
+                // Claim already released above; skip the release
+                // below by clearing the flag.
+                claimed = false;
+            }
+            if claimed {
+                release_auto_refresh(&id);
+            }
+        }
     }
     // Build the views under the cache lock — only the view rows
     // (no stream URLs) are cloned out, never the whole catalog.
@@ -3609,6 +3793,50 @@ mod tests {
         pl.enabled = true;
         pl.update_interval = "never".to_string();
         assert!(!refresh_due(&pl, now));
+    }
+
+    #[test]
+    fn due_playlists_selects_only_due() {
+        let now = 1_800_000_000;
+        let mut fresh = preset_playlist(&SPORTS_PRESETS[0], now);
+        fresh.id = "fresh".to_string();
+        fresh.updated_at = now;
+        let mut due = preset_playlist(&SPORTS_PRESETS[1], now);
+        due.id = "due".to_string();
+        due.updated_at = now - 86_400;
+        let mut off = preset_playlist(&SPORTS_PRESETS[2], now);
+        off.id = "off".to_string();
+        off.enabled = false;
+        off.updated_at = 0;
+        let selected = due_playlists(&[fresh, due, off], now);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "due");
+    }
+
+    #[test]
+    fn auto_refresh_claim_is_exclusive_until_released() {
+        let id = "claim-test-playlist";
+        assert!(claim_auto_refresh(id));
+        assert!(!claim_auto_refresh(id), "second claim must not stack");
+        release_auto_refresh(id);
+        assert!(claim_auto_refresh(id), "claim works again after release");
+        release_auto_refresh(id);
+    }
+
+    #[test]
+    fn playlist_identity_guard_catches_edits() {
+        let now = 1_800_000_000;
+        let original = preset_playlist(&SPORTS_PRESETS[0], now);
+        let mut stored = original.clone();
+        // Counts/updated time moving is the refresh landing itself.
+        stored.count = 523;
+        stored.updated_at = now;
+        assert!(playlist_identity_unchanged(&original, &stored));
+        stored.url = "https://example.invalid/other.m3u".to_string();
+        assert!(!playlist_identity_unchanged(&original, &stored));
+        let mut disabled = original.clone();
+        disabled.enabled = false;
+        assert!(!playlist_identity_unchanged(&original, &disabled));
     }
 }
 

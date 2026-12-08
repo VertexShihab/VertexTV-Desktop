@@ -2027,7 +2027,6 @@ mod tests {
             resolver: tokio::sync::Mutex::new(crate::resolve::load_device_state(&scratch)),
             cache_dir: scratch.clone(),
             iptv_catalogs: Mutex::new(HashMap::new()),
-            soccer_cache: Mutex::new(None),
         });
         // Warm the merged feed (cold-load time reported apart).
         let feed_started = Instant::now();

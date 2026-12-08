@@ -694,10 +694,6 @@
     if (els.errBody) els.errBody.textContent = body;
     P._errorVisible = true;
     els.error.classList.remove('hidden');
-    // Total-failure hook (Soccer direct playback falls back to its
-    // embed window from here). Fires only when the card actually
-    // shows — never while progress deferred it.
-    if (P.onError) { try { P.onError(); } catch { /* hook is best-effort */ } }
   };
 
   /* ------------------------------ recovery ------------------------------

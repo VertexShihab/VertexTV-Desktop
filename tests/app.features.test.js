@@ -518,3 +518,59 @@ test('Design B IPTV card: catch-up only with archive, badge slot aligned', async
     ['Add to multi-view']);
   F.closeCardMenu(false);
 });
+
+test('favourite notifications: goes-live once, settings toggle gates follow reminders', async () => {
+  const now = Date.now();
+  const { F, nav, byId, storage } = loadApp({
+    'vertex.followedTeams': JSON.stringify(['Liverpool']),
+  });
+  await sleep(10);
+  // Default ON, and the Settings switch reflects it.
+  assert.equal(nav.state.favTeamNotify, true, 'default on');
+  assert.equal(byId.favTeamNotify.checked, true, 'switch on');
+
+  const live = { ...ev('lv1', 'Liverpool', 'Arsenal', -30), status: 'live' };
+  const other = { ...ev('lv2', 'Chelsea', 'Everton', -20), status: 'live' };
+  nav.state.events.live = [live, other];
+  const fired = F.checkLiveFavouriteNotifications(now);
+  assert.equal(fired.length, 1, 'only the favourite team match');
+  assert.equal(fired[0].action, 'live');
+  assert.match(fired[0].body, /Liverpool vs Arsenal is live now\./);
+  assert.match(byId.toast.textContent, /is live now/);
+  // No duplicate on the next feed load / restart (persisted).
+  assert.equal(F.checkLiveFavouriteNotifications(now + 60000).length, 0);
+  assert.ok(JSON.parse(storage.get('vertex.favLiveNotified')).lv1, 'persisted dedupe');
+
+  // Kickoff reminder already fired for a match: no second live ping.
+  const live2 = { ...ev('lv3', 'Liverpool', 'Man City', -2), status: 'live' };
+  nav.state.events.live = [live2];
+  F.reminders().push({
+    eventId: 'lv3', title: 'Liverpool vs Man City', kickoffUtc: now - 2 * 60000,
+    source: 'follow', muted: false, firedEarly: false, firedKickoff: true,
+  });
+  assert.equal(F.checkLiveFavouriteNotifications(now).length, 0, 'no duplicate after kickoff ping');
+
+  // Toggle off in Settings: persists, follow reminders + live pings
+  // go silent, manual reminders still fire.
+  byId.favTeamNotify.checked = false;
+  byId.favTeamNotify.dispatch('change');
+  assert.equal(nav.state.favTeamNotify, false);
+  assert.equal(storage.get('vertex.favTeamNotify'), '0');
+  const live3 = { ...ev('lv4', 'Liverpool', 'Spurs', -5), status: 'live' };
+  nav.state.events.live = [live3];
+  assert.equal(F.checkLiveFavouriteNotifications(now).length, 0, 'live ping off');
+  F.reminders().push({
+    eventId: 'up1', title: 'Liverpool vs Spurs', kickoffUtc: now + 4 * 60000,
+    source: 'follow', muted: false, firedEarly: false, firedKickoff: false,
+  }, {
+    eventId: 'up2', title: 'Manual vs Town', kickoffUtc: now + 4 * 60000,
+    source: 'manual', muted: false, firedEarly: false, firedKickoff: false,
+  });
+  const fired2 = F.checkReminders(now);
+  assert.deepEqual([...fired2].map((f) => f.eventId), ['up2'], 'manual only while toggle off');
+  // Back on: the held follow reminder fires inside its window.
+  byId.favTeamNotify.checked = true;
+  byId.favTeamNotify.dispatch('change');
+  assert.equal(storage.get('vertex.favTeamNotify'), '1');
+  assert.ok(F.reminders().find((r) => r.eventId === 'up1').firedEarly, 'held reminder fires when re-enabled');
+});

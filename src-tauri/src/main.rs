@@ -21,7 +21,6 @@ mod hls;
 mod iptv;
 mod net;
 mod resolve;
-mod soccer;
 mod update;
 
 use feeds::ApiClient;
@@ -31,7 +30,6 @@ use resolve::ResolverState;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::Manager;
 use tokio::sync::Mutex;
 
 /// Shared state: the API client, the loopback proxy, the resolver
@@ -46,10 +44,6 @@ pub struct AppState {
     /// (channels/movies/series, fetched unix). Memory only — channel
     /// lists contain stream URLs and are never written to disk.
     pub iptv_catalogs: std::sync::Mutex<HashMap<String, (IptvCatalog, u64)>>,
-    /// Soccer Streams list cache: (fetched unix, result). Memory
-    /// only with a short TTL — embed references are never written
-    /// to disk (see soccer.rs).
-    pub soccer_cache: std::sync::Mutex<Option<(u64, soccer::SoccerResult)>>,
 }
 
 /// Current app identifier (tauri.conf.json `identifier`).
@@ -205,33 +199,9 @@ fn main() {
             resolver: Mutex::new(resolver_state),
             cache_dir,
             iptv_catalogs: std::sync::Mutex::new(HashMap::new()),
-            soccer_cache: std::sync::Mutex::new(None),
         })
         .manage(update::UpdateDownloadState::default())
-        .setup(move |app| {
-            // Closing the main window closes the whole app. Without
-            // this, closing main while the Soccer player window is
-            // open destroys only main and leaves the player (and the
-            // process) running with no list to control it — the app
-            // looks like it refused to close. Intercept the close
-            // request (title-bar X, Alt+F4, taskbar close all land
-            // here), force-destroy the player window, and exit, so
-            // no window or zombie process survives. Both calls are
-            // non-blocking messages to the event loop, safe from
-            // this main-thread handler; deliberately no lifecycle
-            // lock here (see soccer::destroy_soccer_player).
-            if let Some(main_window) = app.get_webview_window("main") {
-                let app_handle = app.handle().clone();
-                main_window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        soccer::destroy_soccer_player(&app_handle);
-                        soccer::destroy_soccer_site(&app_handle);
-                        soccer::destroy_soccer_capture(&app_handle);
-                        app_handle.exit(0);
-                    }
-                });
-            }
+        .setup(move |_app| {
             // Start the loopback proxy before the window is created, so
             // the renderer can play through it from the first paint.
             let proxy = Arc::clone(&proxy_for_setup);
@@ -287,19 +257,6 @@ fn main() {
             iptv::iptv_resolve_catchup,
             iptv::iptv_ping,
             iptv::search_iptv,
-            soccer::get_soccer_streams,
-            soccer::open_soccer_player,
-            soccer::open_soccer_in_browser,
-            soccer::close_soccer_player,
-            soccer::focus_soccer_player,
-            soccer::resolve_soccer_stream,
-            soccer::soccer_capture_set_bounds,
-            soccer::soccer_site_show,
-            soccer::soccer_site_hide,
-            soccer::soccer_site_set_bounds,
-            soccer::soccer_site_action,
-            soccer::soccer_site_open_in_browser,
-            soccer::soccer_site_close,
             send_notification,
             open_external,
         ])

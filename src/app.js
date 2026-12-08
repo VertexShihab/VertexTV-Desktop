@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.14');
+      return Promise.resolve('0.4.15');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,62 +290,12 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.14', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.15', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
     case 'install_update':
       return Promise.resolve(null);
-    case 'get_soccer_streams': {
-      // Demo list (no desktop shell): same shape as the Rust
-      // command. The embed reference is a local placeholder page,
-      // never a real embed address.
-      const embed = 'data:text/html;charset=utf-8,' + encodeURIComponent(
-        '<!DOCTYPE html><html><body style="margin:0;background:#000;color:#F5F5F7;'
-        + 'font-family:Segoe UI,system-ui,sans-serif;display:grid;place-items:center;height:100vh">'
-        + '<div style="text-align:center"><div style="font-size:17px;font-weight:700">Embed player</div>'
-        + '<div style="color:#9A9AA0;font-size:13px;margin-top:6px">Demo data — the real embed loads in the player window in the desktop app.</div></div>'
-        + '</body></html>');
-      const m = (id, mins, name, status) => ({
-        id, name, status, embed_url: embed,
-        kickoff_utc: now + mins * 60,
-        live_until_utc: now + (mins + 150) * 60,
-      });
-      return Promise.resolve({
-        fetched_at: now,
-        matches: [
-          m('demo-1', -38, 'Real Madrid vs Barcelona', 'live'),
-          m('demo-2', -12, 'Torino vs Genoa', 'live'),
-          m('demo-3', 75, 'Liverpool vs Arsenal', 'upcoming'),
-          m('demo-4', 190, 'PSG vs Marseille', 'upcoming'),
-          m('demo-5', 320, 'Inter vs Juventus', 'upcoming'),
-          m('demo-6', 1500, 'Bayern Munich vs Borussia Dortmund', 'upcoming'),
-        ],
-      });
-    }
-    case 'resolve_soccer_stream': {
-      // ?mockCapture=1 holds the finding-stream panel open so
-      // the capture state is screenshot-able headlessly.
-      if (new URLSearchParams(location.search).get('mockCapture') === '1') {
-        return new Promise(() => {});
-      }
-      const u = new URLSearchParams(location.search).get('mockStream');
-      if (u) return Promise.resolve({ proxy_url: u, title: (args && args.title) || 'Match', stream_type: 'soccer', kind: 'hls' });
-      return Promise.reject(new Error('mock: no direct stream in demo'));
-    }
-    case 'open_soccer_player':
-    case 'open_soccer_in_browser':
-    case 'close_soccer_player':
-    case 'soccer_site_show':
-    case 'soccer_site_hide':
-    case 'soccer_site_set_bounds':
-    case 'soccer_site_action':
-    case 'soccer_site_open_in_browser':
-    case 'soccer_site_close':
-    case 'soccer_capture_set_bounds':
-      return Promise.resolve(null);
-    case 'focus_soccer_player':
-      return Promise.resolve(true);
     case 'send_notification':
     case 'open_external':
       return Promise.resolve(null);
@@ -392,6 +342,8 @@ const els = {
   aboutVersion: $('aboutVersion'),
   // home
   sportChips: $('sportChips'),
+  homeGreeting: $('homeGreeting'),
+  homeGreetingSub: $('homeGreetingSub'),
   homeStatus: $('homeStatus'),
   homeLoading: $('homeLoading'),
   homeError: $('homeError'),
@@ -421,6 +373,7 @@ const els = {
   qualityPref: $('qualityPref'),
   forceLow: $('forceLow'),
   bufferPref: $('bufferPref'),
+  favTeamNotify: $('favTeamNotify'),
   proxyEnabled: $('proxyEnabled'),
   proxyKind: $('proxyKind'),
   proxyHost: $('proxyHost'),
@@ -482,45 +435,9 @@ const els = {
   xtLoadEpg: $('xtLoadEpg'),
   xtAllGuides: $('xtAllGuides'),
   xtError: $('xtError'),
-  // soccer streams
-  soccerList: $('soccerList'),
-  soccerStatus: $('soccerStatus'),
-  soccerSeg: $('soccerSeg'),
-  soccerSearch: $('soccerSearch'),
-  soccerSearchClear: $('soccerSearchClear'),
-  soccerLoading: $('soccerLoading'),
-  soccerError: $('soccerError'),
-  soccerMatches: $('soccerMatches'),
-  soccerEmpty: $('soccerEmpty'),
-  btnSoccerRefresh: $('btnSoccerRefresh'),
-  soccerPlayerBar: $('soccerPlayerBar'),
-  soccerPlayerTitle: $('soccerPlayerTitle'),
-  soccerPlayerSub: $('soccerPlayerSub'),
-  soccerPlayerLive: $('soccerPlayerLive'),
-  soccerPlayerDiag: $('soccerPlayerDiag'),
-  btnSoccerBrowser: $('btnSoccerBrowser'),
-  btnSoccerFocus: $('btnSoccerFocus'),
-  btnSoccerReload: $('btnSoccerReload'),
-  btnSoccerClose: $('btnSoccerClose'),
-  soccerPlayerError: $('soccerPlayerError'),
-  soccerCapturePanel: $('soccerCapturePanel'),
-  soccerCaptureHost: $('soccerCaptureHost'),
-  soccerCaptureStatus: $('soccerCaptureStatus'),
-  btnSoccerCaptureCancel: $('btnSoccerCaptureCancel'),
-  soccerView: $('view-soccer'),
-  soccerSiteHost: $('soccerSiteHost'),
-  soccerSiteStatus: $('soccerSiteStatus'),
-  soccerSiteFallbackText: $('soccerSiteFallbackText'),
-  soccerModeSeg: $('soccerModeSeg'),
-  btnSoccerSiteBack: $('btnSoccerSiteBack'),
-  btnSoccerSiteRefresh: $('btnSoccerSiteRefresh'),
-  btnSoccerSiteHome: $('btnSoccerSiteHome'),
-  btnSoccerSiteBrowser: $('btnSoccerSiteBrowser'),
-  btnSoccerSiteFallbackBrowser: $('btnSoccerSiteFallbackBrowser'),
-  btnSoccerSiteFallbackList: $('btnSoccerSiteFallbackList'),
 };
 
-const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', soccer: 'view-soccer', settings: 'view-settings' };
+const VIEWS = { home: 'view-home', channels: 'view-channels', highlights: 'view-highlights', scores: 'view-scores', iptv: 'view-iptv', settings: 'view-settings' };
 
 /* One-time localStorage key migration (v0.4.0 rename): copy each legacy
    krira.* value to its vertex.* key when the new key is absent. This
@@ -562,19 +479,9 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.14',
+  version: '0.4.15',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
-  loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false, soccer: false },
-  // Soccer Streams: parsed matches (Rust), the All/Live/Upcoming
-  // filter + search, and the match open in the embed player.
-  soccer: {
-    matches: [], fetchedAt: 0, filter: 'all', query: '',
-    watching: null, // match object while playing (either path)
-    watchingMode: null, // 'resolving' | 'direct' (own player) | 'window' (embed window)
-    diag: [], // player-window diagnostics trail (hosts only)
-    mode: 'list', // 'list' (native list, default) | 'site' (website in-app)
-    siteDiag: [], // site-webview diagnostics trail (hosts only)
-  },
+  loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
   // page-return render-skip keys below read these, so returning to
   // a tab whose inputs have not changed keeps its existing DOM.
@@ -601,6 +508,9 @@ const state = {
   qualityPref: localStorage.getItem('vertex.quality') || 'auto',
   forceLow: localStorage.getItem('vertex.forceLow') === '1',
   bufferPref: localStorage.getItem('vertex.bufferPref') || 'balanced',
+  // Favourite-team match notifications: ON unless turned off in
+  // Settings (vertex.favTeamNotify = '0').
+  favTeamNotify: localStorage.getItem('vertex.favTeamNotify') !== '0',
 };
 
 function toast(msg) {
@@ -784,10 +694,6 @@ if (els.tbWinMin && els.tbWinMax && els.tbWinClose) {
       }
       try { await w.toggleMaximize(); await syncTbWinMax(); syncTbWinMaxSoon(); } catch { /* no window api */ }
     };
-    // close(), not destroy(): the Rust main-window CloseRequested
-    // handler intercepts this, force-closes the Soccer player
-    // window too, and exits the app — destroy() would bypass that
-    // and could leave the player window (and process) behind.
     els.tbWinClose.onclick = async () => { try { await tbWindow()?.close(); } catch { window.close(); } };
     try {
       const w = tbWindow();
@@ -913,22 +819,18 @@ function teamLogo(team, cls) {
   return `<span class="${cls} logo-fallback">${letter}</span>`;
 }
 
-// Favourite star toggle in place: flip every rendered star for the
-// key, no full list re-render (which lost scroll + rebuilt hundreds
-// of cards). Only a favourites-only filter needs the re-render, so
-// the un-starred row actually leaves the list.
+// Favourite toggle in place: flip every rendered favourite marker
+// for the key, no full list re-render (which lost scroll + rebuilt
+// hundreds of cards). Only a favourites-only filter needs the
+// re-render, so the un-favourited row actually leaves the list.
+// (Match cards carry no star at all since 2026-12-09 — favourite
+// teams live in the kebab menu; this serves channels/highlights.)
 function toggleFavourite(key) {
   const on = !state.favourites.has(key);
   if (on) state.favourites.add(key);
   else state.favourites.delete(key);
   saveFavs();
   state.favVersion++;
-  document.querySelectorAll('[data-star]').forEach((s) => {
-    if (s.dataset.star === key) {
-      s.classList.toggle('fav', on);
-      s.innerHTML = starSvg(on);
-    }
-  });
   document.querySelectorAll('[data-fav-mark]').forEach((s) => {
     if (s.dataset.favMark === key) paintFavMark(s, on);
   });
@@ -1022,25 +924,22 @@ function toggleFollowTeam(name) {
   // Followed teams' upcoming matches get reminders automatically;
   // unfollowing drops the auto ones (manual reminders stay).
   syncAutoReminders();
-  toast(on ? `Following ${team} — their matches pin first and remind you before kickoff.`
-    : `Unfollowed ${team}.`);
+  if (on) checkLiveFavouriteNotifications();
+  toast(on ? (state.favTeamNotify
+      ? `Added ${team} to favourites — you will be notified before their matches and when they go live.`
+      : `Added ${team} to favourites — match notifications are off in Settings.`)
+    : `Removed ${team} from favourites.`);
   // Pinning changes row order, so Home re-renders (scroll position
   // is kept by the scroll container; expanded groups are state).
   if (state.tab === 'home' && state.loaded.home) renderEvents();
   return on;
 }
-function followChip(name) {
-  const on = isFollowedTeam(name);
-  const chip = document.createElement('span');
-  chip.className = 'follow-chip' + (on ? ' on' : '');
-  chip.dataset.follow = name;
-  // No inline truncation: .follow-chip sizes to content and wraps
-  // (styles.css) so long team names stay readable on Upcoming cards.
-  chip.title = on ? `Unfollow ${name}` : `Follow ${name}`;
-  chip.setAttribute('aria-pressed', String(on));
-  chip.setAttribute('aria-label', (on ? 'Unfollow ' : 'Follow ') + name);
-  chip.innerHTML = (on ? CHECK_SVG : PLUS_SVG) + esc(name);
-  return nestedButton(chip, () => toggleFollowTeam(name));
+// Design C (user pick 2026-12-09): no "+ Team" chips and no star
+// on the card face — team names are plain text; adding/removing a
+// favourite team lives in the card kebab menu (eventKebabItems
+// below), which shows the current state in its labels.
+function teamNameHtml(name, cls) {
+  return `<span class="${cls}">${esc(name)}</span>`;
 }
 
 // --- match reminders (9) ----------------------------------------------
@@ -1112,6 +1011,7 @@ function syncAutoReminders() {
     changed = true;
   });
   if (changed) saveReminders();
+  checkLiveFavouriteNotifications(now);
   return changed;
 }
 
@@ -1132,6 +1032,10 @@ function checkReminders(nowMs) {
   reminders = reminders.filter((r) => {
     const action = reminderAction(r, now);
     if (action === 'prune') { changed = true; return false; }
+    // Favourite-team notifications off in Settings: follow-source
+    // reminders stay silent (record kept, so turning it back on
+    // before kickoff still fires). Manual reminders always fire.
+    if (action && r.source === 'follow' && !state.favTeamNotify) return true;
     if (action === 'early' || action === 'kickoff') {
       if (action === 'early') r.firedEarly = true;
       else r.firedKickoff = true;
@@ -1145,7 +1049,9 @@ function checkReminders(nowMs) {
       toast(body);
       // Native notification is best-effort: the in-app toast above
       // is the guarantee while the app runs.
-      invoke('send_notification', { title: 'Match reminder', body }).catch(() => {});
+      invoke('send_notification', {
+        title: r.source === 'follow' ? 'Favourite team match' : 'Match reminder', body,
+      }).catch(() => {});
     }
     return true;
   });
@@ -1197,16 +1103,52 @@ function toggleReminder(ev) {
   return on;
 }
 
-function bellButton(ev) {
-  const on = reminderOn(ev.id);
-  const b = document.createElement('span');
-  b.className = 'remind-btn' + (on ? ' on' : '');
-  b.dataset.remind = String(ev.id);
-  b.title = on ? 'Reminder on — tap to turn off' : 'Remind me before kickoff';
-  b.setAttribute('aria-label', 'Match reminder for ' + eventTitleSub(ev).title);
-  b.setAttribute('aria-pressed', String(on));
-  b.innerHTML = BELL_SVG;
-  return nestedButton(b, () => toggleReminder(ev));
+
+// --- favourite-team goes-live notifications ---------------------------
+// When a favourite team's match appears in the live list, notify
+// once per match (persisted, so a restart never repeats it):
+// in-app toast + native Windows toast via send_notification
+// (tauri-plugin-notification in the Rust shell). Runs on every
+// feed load (syncAutoReminders) and when a team is favourited.
+// Skipped when the kickoff reminder already fired for the match
+// ("starting now" + "live now" seconds apart would be a duplicate),
+// when notifications are off in Settings, and for stale live
+// entries whose kickoff was over 4 hours ago. Honest limit: only
+// while VertexTV is running — there is no background service.
+const FAV_LIVE_KEY = 'vertex.favLiveNotified';
+let favLiveNotified = loadJsonStore(FAV_LIVE_KEY, {});
+if (!favLiveNotified || typeof favLiveNotified !== 'object' || Array.isArray(favLiveNotified)) {
+  favLiveNotified = {};
+}
+function checkLiveFavouriteNotifications(nowMs) {
+  const now = nowMs == null ? Date.now() : nowMs;
+  let changed = false;
+  // Prune entries older than a day so the store stays tiny.
+  Object.keys(favLiveNotified).forEach((id) => {
+    if (!isFinite(favLiveNotified[id]) || now - favLiveNotified[id] > 24 * 3600000) {
+      delete favLiveNotified[id]; changed = true;
+    }
+  });
+  const fired = [];
+  if (state.favTeamNotify && followedTeams.length) {
+    (state.events.live || []).forEach((ev) => {
+      if (!eventFollowed(ev)) return;
+      const id = String(ev.id);
+      if (favLiveNotified[id]) return;
+      const kickoff = eventKickoffMs(ev);
+      if (isFinite(kickoff) && now - kickoff > 4 * 3600000) return;
+      favLiveNotified[id] = now; changed = true;
+      const rec = findReminder(ev.id);
+      if (rec && rec.firedKickoff) return; // already told at kickoff
+      const body = `${eventTitleSub(ev).title} is live now.`;
+      lastReminderFired = { eventId: id, title: eventTitleSub(ev).title, body, action: 'live', at: now };
+      fired.push(lastReminderFired);
+      toast(body);
+      invoke('send_notification', { title: 'Favourite team match', body }).catch(() => {});
+    });
+  }
+  if (changed) saveJsonStore(FAV_LIVE_KEY, favLiveNotified);
+  return fired;
 }
 
 // The loop + one immediate pass (restart inside the fire window
@@ -2050,7 +1992,7 @@ function renderCustomBrowse() {
   });
   list.appendChild(frag);
   els.customBrowseBody.appendChild(list);
-  scheduleLatencyMeasure();
+  scheduleLatencyMeasureAfterPaint();
 }
 // Create / rename form (centred card). returnTo remembers where
 // the form was opened from so Save lands back there — creating
@@ -2828,8 +2770,6 @@ function snapshotUi(tab) {
       return { query: state.hlQuery };
     case 'scores':
       return { sport: state.scoreSport };
-    case 'soccer':
-      return { filter: state.soccer.filter, query: state.soccer.query };
     case 'iptv':
       return {
         kind: state.iptv.kind, query: state.iptv.query,
@@ -2881,11 +2821,6 @@ function restoreUi(tab, ui) {
       els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) =>
         x.classList.toggle('active', x.dataset.sport === ui.sport));
     }
-  } else if (tab === 'soccer') {
-    if (ui.filter) state.soccer.filter = ui.filter;
-    state.soccer.query = ui.query || '';
-    setPageSearchValue(els.soccerSearch, els.soccerSearchClear, state.soccer.query);
-    syncSoccerSeg();
   } else if (tab === 'iptv') {
     if (ui.kind) state.iptv.kind = ui.kind;
     state.iptv.query = ui.query || '';
@@ -3001,27 +2936,6 @@ function switchTab(tab, navEntry, seq) {
   if (tab === 'channels' && !state.loaded.channels) loadChannels(false);
   if (tab === 'highlights' && !state.loaded.highlights) loadHighlights(false);
   if (tab === 'scores') loadScores(false);
-  // Soccer: the native match list is the default surface;
-  // Website mode (secondary toggle) shows the in-app site webview
-  // (leaving hides + suspends it, no ghost audio); the separate
-  // player window, when used, keeps playing across tabs.
-  if (tab === 'soccer') {
-    showSoccerSite();
-    // Cached rows paint instantly; a list older than a minute
-    // refetches behind them (Rust TTL cache absorbs tab-hopping).
-    if (state.loaded.soccer) renderSoccer();
-    if (!state.loaded.soccer || Date.now() - state.soccer.fetchedAt * 1000 > 60000) {
-      loadSoccer(false);
-    }
-    startSoccerTimers();
-  } else {
-    stopSoccerTimers();
-    hideSoccerSite();
-    // Leaving the tab cancels a finding-stream capture: its
-    // visible panel webview must not paint over another tab,
-    // and a hidden helper is what failed in v0.4.13.
-    if (state.soccer.watchingMode === 'resolving') closeSoccerWatch();
-  }
   if (tab === 'iptv') {
     // No longer forced to the playlist list: the entry (or the last
     // sub-view, for a plain tab click) decides where IPTV opens.
@@ -3258,18 +3172,6 @@ function restorePlayerEntry() {
 // (applyNav's own close is suppressed — see suppressOnClose.)
 function onPlayerClosed() {
   setZapContext(null); // no player, no channel list to zap
-  // Direct Soccer playback closed from the player itself: the
-  // now-playing bar must not claim it is still playing. (The
-  // fallback path sets mode 'window' before closing, so it is
-  // untouched here.)
-  if (state.soccer.watchingMode === 'direct' && soccerDirectKey
-      && playerKeyNow() === soccerDirectKey) {
-    state.soccer.watching = null;
-    state.soccer.watchingMode = null;
-    soccerDirectKey = null;
-    syncSoccerPlayerBar();
-    if (state.loaded.soccer) renderSoccer();
-  }
   if (suppressOnClose) return;
   const at = navStack.findIndex((e) => e.kind === 'player');
   if (at < 0) return;
@@ -3345,7 +3247,8 @@ window.VertexFeatures = {
   hlCacheState,
   isFollowedTeam, eventFollowed, pinFollowedEvents, toggleFollowTeam,
   eventKickoffMs, reminderOn, syncAutoReminders, reminderAction,
-  checkReminders, toggleReminder,
+  checkReminders, toggleReminder, checkLiveFavouriteNotifications,
+  favLiveNotified: () => favLiveNotified,
   iptvFavKey, isIptvFav, iptvFavList, toggleIptvFav, iptvFavItem,
   customPlaylists, findCustomPlaylist, createCustomPlaylist,
   renameCustomPlaylist, deleteCustomPlaylist, customNameError,
@@ -3363,10 +3266,10 @@ window.VertexFeatures = {
   createZapProvider, setZapContext, channelZapContext, iptvZapContext,
   channelPlayDescriptor, iptvPlayDescriptor, openChannelStreams, playIptvItem,
   hlProgressPct, scheduleHlCacheChecks, downloadHighlight,
-  filteredEvents, gsLocalGroups,
+  filteredEvents, gsLocalGroups, leagueRank, orderLeagueGroups, greetingForHour, homeHeroPick,
   addToMultiView, renderChannels, filteredChannels, channelStatusText,
   renderIptvBrowse, iptvChannelCard, kebabButton, openCardMenu,
-  closeCardMenu, isCardMenuOpen, toggleFavourite,
+  closeCardMenu, isCardMenuOpen, toggleFavourite, eventKebabItems,
   blurActiveForPlayer,
   normalizeHealth, aggregateHealth, healthChipState, cardOfflineFor,
   healthEntryFor, latEntryStale, noteStreamHealth, ingestLatResult,
@@ -3589,6 +3492,260 @@ function heroScoreSport(ev) {
 // the final score (or FT).
 const GROUP_CAP = 5;
 
+// --- Home design G+F (user pick 2026-12-09) -----------------------
+// Greeting head + live glass colour cards (design G), then league
+// sections (design F) with the best/top leagues on top: Champions
+// League, La Liga, Premier League, Ligue 1, then the rest by
+// live-first / match count. All data is the real events feed.
+function greetingForHour(h) {
+  if (h < 5) return 'Good night';
+  if (h < 12) return 'Good morning';
+  if (h < 17) return 'Good afternoon';
+  return 'Good evening';
+}
+function leagueRank(name) {
+  const n = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (n.includes('champions league') || n === 'ucl' || n.includes('uefa champions')) return 0;
+  if (n.includes('la liga') || n.includes('laliga') || n.includes('primera')) return 1;
+  if (n.includes('premier league')) return 2;
+  if (n.includes('ligue 1') || n.includes('league 1')) return 3;
+  return 4;
+}
+// groups: [{name, logo, items}] -> ordered copy. Top leagues keep
+// their fixed order; the rest sort live-first, then by count, then
+// name (stable, no feed-order surprises on refresh).
+function orderLeagueGroups(groups) {
+  const liveCount = (g) => g.items.filter((ev) =>
+    (ev.status || '').toLowerCase() === 'live' || state.statusFilter === 'live').length;
+  return [...groups].sort((a, b) => {
+    const ra = leagueRank(a.name); const rb = leagueRank(b.name);
+    if (ra !== rb) return ra - rb;
+    if (ra < 4) return 0;
+    const la = liveCount(a); const lb = liveCount(b);
+    if (la !== lb) return lb - la;
+    if (a.items.length !== b.items.length) return b.items.length - a.items.length;
+    return a.name.localeCompare(b.name);
+  });
+}
+// Glass colour per league (design G cards): fixed hues for the top
+// leagues, a stable hash hue for the rest. Colour is decoration
+// only — every label/score still comes from the feed.
+function leagueTint(name) {
+  const rank = leagueRank(name);
+  if (rank === 0) return '262';
+  if (rank === 1) return '338';
+  if (rank === 2) return '212';
+  if (rank === 3) return '152';
+  let h = 0;
+  const n = String(name || '');
+  for (let i = 0; i < n.length; i++) h = (h * 31 + n.charCodeAt(i)) % 360;
+  return String(h);
+}
+function setLeagueTint(el, ev) {
+  const tint = leagueTint((ev.tournament && ev.tournament.name) || '');
+  if (el.style && typeof el.style.setProperty === 'function') {
+    el.style.setProperty('--league-tint', tint);
+  }
+}
+// Hero live cards: up to 3, top leagues first, followed teams
+// first within that. Only on the Live list, never while searching
+// or in favourites-only (those are focused lists, not a home page).
+function homeHeroPick(list) {
+  if (state.statusFilter !== 'live' || state.homeQuery.trim() || state.favOnly) return [];
+  const sorted = [...list].sort((a, b) => {
+    const fa = eventFollowed(a) ? 0 : 1; const fb = eventFollowed(b) ? 0 : 1;
+    if (fa !== fb) return fa - fb;
+    return leagueRank(a.tournament && a.tournament.name)
+      - leagueRank(b.tournament && b.tournament.name);
+  });
+  // One card per league first (colour variety, design G), then
+  // fill any remaining slots in the same order.
+  const picked = [];
+  const seenLeagues = new Set();
+  sorted.forEach((ev) => {
+    const lg = (ev.tournament && ev.tournament.name) || '';
+    if (picked.length < 3 && !seenLeagues.has(lg)) { picked.push(ev); seenLeagues.add(lg); }
+  });
+  sorted.forEach((ev) => { if (picked.length < 3 && !picked.includes(ev)) picked.push(ev); });
+  return picked;
+}
+function updateHomeGreeting(list) {
+  if (!els.homeGreeting) return;
+  els.homeGreeting.textContent = greetingForHour(new Date().getHours());
+  if (!els.homeGreetingSub) return;
+  const live = state.events.live.length;
+  if (state.statusFilter === 'live') {
+    els.homeGreetingSub.textContent = live === 1
+      ? '1 live match right now' : live + ' live matches right now';
+  } else if (state.statusFilter === 'upcoming') {
+    els.homeGreetingSub.textContent = list.length === 1
+      ? '1 upcoming match' : list.length + ' upcoming matches';
+  } else {
+    els.homeGreetingSub.textContent = list.length === 1
+      ? '1 finished match' : list.length + ' finished matches';
+  }
+}
+// Design C kebab for event cards (hero + league sections): one
+// favourite entry per team reflecting current state, then the
+// reminder (upcoming only, where the bell used to be) and
+// multi-view entries. Items are built at open time so labels are
+// always current. Favourite storage is the same followed-teams
+// store as before — only the entry point moved.
+function eventKebabItems(ev) {
+  const items = [];
+  const seen = new Set();
+  eventTeamNames(ev).forEach((team) => {
+    const key = normName(team);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    const on = isFollowedTeam(team);
+    items.push({
+      label: on ? `Remove ${team} from favourites` : `Add ${team} to favourites`,
+      icon: starSvg(on, 17),
+      onSelect: () => toggleFollowTeam(team),
+    });
+  });
+  const status = (ev.status || '').toLowerCase();
+  const isLive = status === 'live' || state.statusFilter === 'live';
+  const isEnded = status === 'ended' || status === 'finished' || status === 'ft';
+  const kickoffMs = eventKickoffMs(ev);
+  if (!isLive && !isEnded && isFinite(kickoffMs) && kickoffMs > Date.now()) {
+    const on = reminderOn(ev.id);
+    items.push({
+      label: on ? 'Reminder on — turn off' : 'Remind me',
+      icon: BELL_SVG,
+      onSelect: () => toggleReminder(ev),
+    });
+  }
+  items.push({
+    label: 'Add to multi-view',
+    icon: MV_SVG,
+    onSelect: () => addToMultiView(eventMultiViewItem(ev)),
+  });
+  return items;
+}
+function eventCard(ev) {
+  const row = document.createElement('button');
+  row.type = 'button';
+  const streams = Array.isArray(ev.streams) ? ev.streams : [];
+  // Every listed server tokenless: feed-known offline, muted
+  // with an Offline chip (the player picker marks the servers
+  // themselves the same way). A match with any token-bearing
+  // server is never muted on probe evidence alone — servers
+  // are only proven in the race/picker.
+  const matchOffline = streams.length > 0 && !streams.some(streamAvailable);
+  row.className = 'event-row' + (matchOffline ? ' is-offline' : '');
+  setLeagueTint(row, ev);
+  const status = (ev.status || '').toLowerCase();
+  const isLive = status === 'live' || state.statusFilter === 'live';
+  const isEnded = status === 'ended' || status === 'finished' || status === 'ft';
+  const rs = rowScoreFor(ev);
+  // Meta is built from parts and joined, so a missing clock never
+  // leaves a doubled separator ("LIVE • • 1 stream").
+  const sep = '<span class="mc-sep">•</span>';
+  let big = '';
+  let meta = '';
+  if (isLive) {
+    big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
+      ? `${esc(rs.s1)} – ${esc(rs.s2)}`
+      : (rs && rs.scoreText ? esc(rs.scoreText) : '– –');
+    const parts = ['<span class="mc-live"><span class="live-dot"></span>LIVE</span>'];
+    if (rs && rs.clock) parts.push(`<span>${esc(rs.clock)}</span>`);
+    parts.push(`<span>${esc(streamsLabel(streams))}</span>`);
+    if (matchOffline) parts.push('<span class="lat-badge inline offline">Offline</span>');
+    meta = parts.join(sep);
+  } else if (isEnded) {
+    big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
+      ? `${esc(rs.s1)} – ${esc(rs.s2)}`
+      : (rs && rs.scoreText ? esc(rs.scoreText) : 'FT');
+    meta = ['<span>FT</span>', `<span>${esc(streamsLabel(streams))}</span>`,
+      ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
+  } else {
+    big = esc(fmtKickoffTime(ev));
+    meta = [`<span>${esc(fmtTime(ev))}</span>`, `<span>${esc(streamsLabel(streams))}</span>`,
+      ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
+  }
+  // Nameless events (snooker, darts) show tournament + sport
+  // instead of two blank team names — the feed has nothing else.
+  const t1name = (ev.team1 && ev.team1.name) || '';
+  const t2name = (ev.team2 && ev.team2.name) || '';
+  const nameless = !t1name && !t2name;
+  const line1 = nameless ? ((ev.tournament && ev.tournament.name) || 'Live event') : t1name;
+  const line2 = nameless ? ((ev.sport && ev.sport.name) || '') : t2name;
+  row.innerHTML = `
+    <span class="mc-crests">${teamLogo(ev.team1, 'mc-crest')}${teamLogo(ev.team2, 'mc-crest')}</span>
+    <span class="mc-teams">
+      <span class="mc-team" data-team-slot="1"></span>
+      ${line2 ? '<span class="mc-team" data-team-slot="2"></span>' : ''}
+    </span>
+    <span class="mc-right">
+      <span class="mc-score">${big}</span>
+      <span class="mc-meta">${meta}</span>
+    </span>
+    <span class="card-kebab-slot"></span>`;
+  // Team names are plain text (design C — no "+ Team" chips);
+  // favourite-team actions live in the kebab menu.
+  const slot1 = row.querySelector('[data-team-slot="1"]');
+  if (slot1) slot1.innerHTML = nameless
+    ? `<span class="team-name">${esc(line1)}</span>` : teamNameHtml(line1, 'team-name');
+  const slot2 = row.querySelector('[data-team-slot="2"]');
+  if (slot2 && line2) slot2.innerHTML = nameless
+    ? `<span class="team-name">${esc(line2)}</span>` : teamNameHtml(line2, 'team-name');
+  const kebabSlot = row.querySelector('.card-kebab-slot');
+  if (kebabSlot) {
+    kebabSlot.appendChild(kebabButton(
+      line2 ? `${line1} vs ${line2}` : line1, () => eventKebabItems(ev)));
+  }
+  row.addEventListener('click', () => playEventFastest(ev));
+  row.addEventListener('pointerenter', () => prefetchEvent(ev));
+  return row;
+}
+function heroCard(ev) {
+  const card = document.createElement('button');
+  card.type = 'button';
+  const streams = Array.isArray(ev.streams) ? ev.streams : [];
+  const matchOffline = streams.length > 0 && !streams.some(streamAvailable);
+  card.className = 'hero-card' + (matchOffline ? ' is-offline' : '');
+  setLeagueTint(card, ev);
+  const rs = rowScoreFor(ev);
+  const big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
+    ? `${esc(rs.s1)} – ${esc(rs.s2)}`
+    : (rs && rs.scoreText ? esc(rs.scoreText) : '');
+  const t1name = (ev.team1 && ev.team1.name) || '';
+  const t2name = (ev.team2 && ev.team2.name) || '';
+  const nameless = !t1name && !t2name;
+  const line1 = nameless ? ((ev.tournament && ev.tournament.name) || 'Live event') : t1name;
+  const line2 = nameless ? ((ev.sport && ev.sport.name) || '') : t2name;
+  const league = (ev.tournament && ev.tournament.name) || '';
+  card.innerHTML = `
+    <span class="hero-top"><span class="mc-live"><span class="live-dot"></span>LIVE</span>
+      ${rs && rs.clock ? `<span class="hero-clock">${esc(rs.clock)}</span>` : ''}
+      <span class="card-kebab-slot"></span></span>
+    <span class="hero-teams">
+      <span class="hero-team">${teamLogo(ev.team1, 'hero-crest')}<span data-hero-slot="1"></span></span>
+      ${line2 ? `<span class="hero-team">${teamLogo(ev.team2, 'hero-crest')}<span data-hero-slot="2"></span></span>` : ''}
+    </span>
+    ${big ? `<span class="hero-score">${big}</span>` : ''}
+    <span class="hero-foot">
+      <span class="hero-watch">${PLAY_SVG} Watch</span>
+      <span class="hero-league">${esc(league)}${league ? ' · ' : ''}${esc(streamsLabel(streams))}${matchOffline ? ' · Offline' : ''}</span>
+    </span>`;
+  const slot1 = card.querySelector('[data-hero-slot="1"]');
+  if (slot1) slot1.innerHTML = nameless
+    ? `<span class="hero-name">${esc(line1)}</span>` : teamNameHtml(line1, 'hero-name');
+  const slot2 = card.querySelector('[data-hero-slot="2"]');
+  if (slot2 && line2) slot2.innerHTML = nameless
+    ? `<span class="hero-name">${esc(line2)}</span>` : teamNameHtml(line2, 'hero-name');
+  const kebabSlot = card.querySelector('.card-kebab-slot');
+  if (kebabSlot) {
+    kebabSlot.appendChild(kebabButton(
+      line2 ? `${line1} vs ${line2}` : line1, () => eventKebabItems(ev)));
+  }
+  card.addEventListener('click', () => playEventFastest(ev));
+  card.addEventListener('pointerenter', () => prefetchEvent(ev));
+  return card;
+}
+
 function renderEvents() {
   clearNoAnim(els.eventList);
   const list = filteredEvents();
@@ -3598,17 +3755,29 @@ function renderEvents() {
     : 'No matches here — try another status or sport.';
   els.eventList.innerHTML = '';
   updateMatchCounts();
-  // v0.3.1: no hero — every match renders as a grid card below.
-  const rows = list;
-  // Group by tournament, keeping the feed's order inside each group.
+  updateHomeGreeting(list);
+  const frag = document.createDocumentFragment();
+  // Design G hero row: top live matches as glass colour cards.
+  // They leave the league sections below so nothing duplicates.
+  const hero = homeHeroPick(list);
+  const heroIds = new Set(hero.map((ev) => ev.id));
+  if (hero.length) {
+    const heroRow = document.createElement('div');
+    heroRow.className = 'hero-row';
+    hero.forEach((ev) => heroRow.appendChild(heroCard(ev)));
+    frag.appendChild(heroRow);
+  }
+  const rows = list.filter((ev) => !heroIds.has(ev.id));
+  // Group by tournament, keeping the feed's order inside each
+  // group; sections order top-leagues-first (design F).
   const groups = new Map();
   rows.forEach((ev) => {
     const name = (ev.tournament && ev.tournament.name) || 'Other';
-    if (!groups.has(name)) groups.set(name, { logo: ev.tournament && ev.tournament.logo, items: [] });
+    if (!groups.has(name)) groups.set(name, { name, logo: ev.tournament && ev.tournament.logo, items: [] });
     groups.get(name).items.push(ev);
   });
-  const frag = document.createDocumentFragment();
-  groups.forEach((g, name) => {
+  orderLeagueGroups([...groups.values()]).forEach((g) => {
+    const name = g.name;
     const gh = document.createElement('div');
     gh.className = 'tournament-group';
     const logo = g.logo
@@ -3619,97 +3788,8 @@ function renderEvents() {
     rowsEl.className = 'event-rows';
     const expanded = state.expandedGroups.has(name);
     const shown = expanded ? g.items : g.items.slice(0, GROUP_CAP);
-    shown.forEach((ev) => {
-      const row = document.createElement('button');
-      row.type = 'button';
-      const streams = Array.isArray(ev.streams) ? ev.streams : [];
-      // Every listed server tokenless: feed-known offline, muted
-      // with an Offline chip (the player picker marks the servers
-      // themselves the same way). A match with any token-bearing
-      // server is never muted on probe evidence alone — servers
-      // are only proven in the race/picker.
-      const matchOffline = streams.length > 0 && !streams.some(streamAvailable);
-      row.className = 'event-row' + (matchOffline ? ' is-offline' : '');
-      const fav = state.favourites.has('ev:' + ev.id);
-      const status = (ev.status || '').toLowerCase();
-      const isLive = status === 'live' || state.statusFilter === 'live';
-      const isEnded = status === 'ended' || status === 'finished' || status === 'ft';
-      const rs = rowScoreFor(ev);
-      // Meta is built from parts and joined, so a missing clock never
-      // leaves a doubled separator ("LIVE • • 1 stream").
-      const sep = '<span class="mc-sep">•</span>';
-      let big = '';
-      let meta = '';
-      if (isLive) {
-        big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
-          ? `${esc(rs.s1)} – ${esc(rs.s2)}`
-          : (rs && rs.scoreText ? esc(rs.scoreText) : '– –');
-        const parts = ['<span class="mc-live"><span class="live-dot"></span>LIVE</span>'];
-        if (rs && rs.clock) parts.push(`<span>${esc(rs.clock)}</span>`);
-        parts.push(`<span>${esc(streamsLabel(streams))}</span>`);
-        if (matchOffline) parts.push('<span class="lat-badge inline offline">Offline</span>');
-        meta = parts.join(sep);
-      } else if (isEnded) {
-        big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
-          ? `${esc(rs.s1)} – ${esc(rs.s2)}`
-          : (rs && rs.scoreText ? esc(rs.scoreText) : 'FT');
-        meta = ['<span>FT</span>', `<span>${esc(streamsLabel(streams))}</span>`,
-          ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
-      } else {
-        big = esc(fmtKickoffTime(ev));
-        meta = [`<span>${esc(fmtTime(ev))}</span>`, `<span>${esc(streamsLabel(streams))}</span>`,
-          ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
-      }
-      // Nameless events (snooker, darts) show tournament + sport
-      // instead of two blank team names — the feed has nothing else.
-      const t1name = (ev.team1 && ev.team1.name) || '';
-      const t2name = (ev.team2 && ev.team2.name) || '';
-      const nameless = !t1name && !t2name;
-      const line1 = nameless ? ((ev.tournament && ev.tournament.name) || 'Live event') : t1name;
-      const line2 = nameless ? ((ev.sport && ev.sport.name) || '') : t2name;
-      row.innerHTML = `
-        <span class="mc-crests">${teamLogo(ev.team1, 'mc-crest')}${teamLogo(ev.team2, 'mc-crest')}</span>
-        <span class="mc-teams">
-          <span class="mc-team" data-team-slot="1"></span>
-          ${line2 ? '<span class="mc-team" data-team-slot="2"></span>' : ''}
-        </span>
-        <span class="mc-right">
-          <span class="mc-score">${big}</span>
-          <span class="mc-meta">${meta}<span class="mc-remind"></span><span class="mc-mv"></span></span>
-        </span>
-        <span class="star ${fav ? 'fav' : ''}" data-star="ev:${esc(ev.id)}" title="Favourite">${starSvg(fav)}</span>`;
-      // Team names are follow chips (tap to follow/unfollow; the
-      // filled pill is the followed indicator). Nameless events
-      // (tournament + sport lines) stay plain text.
-      const slot1 = row.querySelector('[data-team-slot="1"]');
-      if (slot1) {
-        if (nameless) slot1.innerHTML = `<span class="team-name">${esc(line1)}</span>`;
-        else slot1.appendChild(followChip(line1));
-      }
-      const slot2 = row.querySelector('[data-team-slot="2"]');
-      if (slot2 && line2) {
-        if (nameless) slot2.innerHTML = `<span class="team-name">${esc(line2)}</span>`;
-        else slot2.appendChild(followChip(line2));
-      }
-      // Reminder bell on upcoming rows with a future kickoff.
-      const remindSlot = row.querySelector('.mc-remind');
-      const kickoffMs = eventKickoffMs(ev);
-      if (remindSlot && !isLive && !isEnded && isFinite(kickoffMs) && kickoffMs > Date.now()) {
-        remindSlot.appendChild(bellButton(ev));
-      }
-      row.querySelector('[data-star]').addEventListener('click', (e) => {
-        e.stopPropagation();
-        toggleFavourite('ev:' + ev.id);
-      });
-      const mvSlot = row.querySelector('.mc-mv');
-      if (mvSlot) mvSlot.appendChild(mvButton(line1, () => eventMultiViewItem(ev)));
-      row.addEventListener('click', () => playEventFastest(ev));
-      row.addEventListener('pointerenter', () => prefetchEvent(ev));
-      rowsEl.appendChild(row);
-    });
+    shown.forEach((ev) => rowsEl.appendChild(eventCard(ev)));
     gh.appendChild(rowsEl);
-    // A2 "View all": groups longer than the cap show the rest on
-    // demand instead of rendering hundreds of rows up front.
     if (g.items.length > GROUP_CAP) {
       const va = document.createElement('button');
       va.type = 'button';
@@ -4564,16 +4644,35 @@ function iptvStatusLine() {
     : 'No playlists yet.';
 }
 
+// Stale-while-revalidate, like Home: a known playlist list paints
+// instantly and the invoke (stored list only — Rust refreshes due
+// playlists in the background and emits iptv:playlists-updated)
+// updates it behind the paint. "Loading playlists…" shows only on
+// the very first open, when there is nothing cached to paint. The
+// sequence token keeps a slow earlier load from overwriting a
+// newer one (form save / back-button reloads).
+let iptvListLoadSeq = 0;
 async function loadIptvPlaylists() {
+  const seq = ++iptvListLoadSeq;
   els.iptvError.classList.add('hidden');
-  els.iptvStatus.textContent = 'Loading playlists…';
-  try {
-    const list = await invoke('iptv_list_playlists');
-    state.iptv.playlists = Array.isArray(list) ? list : [];
-    state.loaded.iptv = true;
+  if (state.loaded.iptv) {
     renderIptvList();
     els.iptvStatus.textContent = iptvStatusLine();
+  } else {
+    els.iptvStatus.textContent = 'Loading playlists…';
+  }
+  try {
+    const list = await invoke('iptv_list_playlists');
+    if (seq !== iptvListLoadSeq) return;
+    state.iptv.playlists = Array.isArray(list) ? list : [];
+    state.loaded.iptv = true;
+    // Only repaint the list surface; a background revalidate must
+    // not yank a browse/form the user already opened.
+    if (state.tab === 'iptv' && state.iptv.sub === 'list') renderIptvList();
+    els.iptvStatus.textContent = iptvStatusLine();
   } catch (e) {
+    if (seq !== iptvListLoadSeq) return;
+    if (state.loaded.iptv) return; // cached list stays; refresh retries later
     els.iptvError.textContent = 'Could not load playlists: ' + esc(e && e.message ? e.message : e);
     els.iptvError.classList.remove('hidden');
     els.iptvStatus.textContent = 'Playlists failed to load.';
@@ -4743,15 +4842,72 @@ function ensureIptvBrowse(entry, seq) {
   }
   const fresh = !!(entry && entry._fresh);
   if (entry) entry._fresh = false;
-  if (!fresh && state.iptv.browse && state.iptv.browse.playlist.id === playlistId) {
+  if (state.iptv.browse && state.iptv.browse.playlist.id === playlistId) {
+    // Instant cached paint (fresh row click and Back/Forward
+    // alike): apply the place's ui, paint what we have, then
+    // revalidate behind it — no "Loading channels…" over a list
+    // we already know. Back/Forward keep their exact ui/scroll;
+    // a fresh open resets to the entry's ui as before.
+    if (fresh) {
+      state.iptv.kind = ui.kind || 'live';
+      state.iptv.query = ui.query || '';
+      setPageSearchValue(els.iptvSearch, els.iptvSearchClear, state.iptv.query);
+      state.iptv.openGroup = ui.openGroup || null;
+      state.iptv.openSeries = ui.openSeries || null;
+      state.iptv.episodes = {};
+      state.iptv.epg = {};
+      state.iptv.limits = {};
+    }
+    showIptvSub('browse');
     renderIptvBrowse();
+    // Scroll restore stays with applyNav (entry.scroll), as on the
+    // old cached Back/Forward path.
+    refreshIptvBrowseBehind(playlistId, seq);
     return;
   }
   loadIptvBrowseData(playlistId, ui, seq, entry, fresh);
 }
 
+// Silent browse revalidate behind the cached paint. Rust returns
+// its cached catalog instantly and refreshes a stale one in the
+// background (iptv:playlists-updated then triggers another pass),
+// so this is cheap; it only repaints when the data actually moved
+// (counts/updated time/total), preserving the user's current
+// kind/query/group and scroll position.
+let iptvBrowseRefreshSeq = 0;
+async function refreshIptvBrowseBehind(id, seq) {
+  const mySeq = ++iptvBrowseRefreshSeq;
+  try {
+    const data = await invoke('iptv_browse', { id });
+    if (mySeq !== iptvBrowseRefreshSeq) return;
+    if (seq != null && seq !== navSeq) return; // navigated away
+    if (state.tab !== 'iptv' || state.iptv.sub !== 'browse') return;
+    if (!state.iptv.browse || state.iptv.browse.playlist.id !== id) return;
+    const before = state.iptv.browse;
+    const moved = !data || !data.playlist
+      || data.total !== before.total
+      || (data.channels || []).length !== (before.channels || []).length
+      || (data.movies || []).length !== (before.movies || []).length
+      || (data.series || []).length !== (before.series || []).length
+      || data.playlist.updated_at !== before.playlist.updated_at
+      || data.playlist.count !== before.playlist.count;
+    state.iptv.browse = data;
+    if (moved) {
+      const scroller = els.mainScroll;
+      const top = scroller ? scroller.scrollTop : 0;
+      renderIptvBrowse();
+      if (scroller) scroller.scrollTop = top;
+    }
+  } catch { /* cached paint stays; next open retries */ }
+}
+
 async function loadIptvBrowseData(id, ui, seq, entry, fresh) {
   els.iptvBrowseError.classList.add('hidden');
+  // Cold open (nothing cached for this playlist): the title is
+  // already known from the list, so paint it instantly; only the
+  // channel grid waits on this playlist's own fetch.
+  const known = state.iptv.playlists.find((pl) => String(pl.id) === String(id));
+  if (known) els.iptvBrowseTitle.textContent = known.title;
   els.iptvBrowseStatus.textContent = 'Loading channels…';
   if (!state.iptv.browse || state.iptv.browse.playlist.id !== id) {
     els.iptvBrowseBody.innerHTML = '';
@@ -5180,7 +5336,7 @@ function renderIptvBrowse() {
     const span = document.getElementById('epg-' + id);
     if (span) span.textContent = iptvNowNext(progs);
   });
-  scheduleLatencyMeasure();
+  scheduleLatencyMeasureAfterPaint();
 }
 
 // --- latency + health badges ------------------------------------------------
@@ -5669,6 +5825,26 @@ function scheduleLatencyMeasure() {
   if (typeof queueMicrotask === 'function') queueMicrotask(run);
   else Promise.resolve().then(run);
 }
+// IPTV browse/custom renders defer the ping scan until after the
+// first paint (double rAF): measureLatency walks every badge with
+// getBoundingClientRect (up to the 400-card render cap), and doing
+// that in a microtask forced layout before the grid ever painted.
+// Badges still fill moments later; scroll/visibility re-measures
+// keep the immediate path above.
+let latAfterPaintQueued = false;
+function scheduleLatencyMeasureAfterPaint() {
+  if (latAfterPaintQueued) return;
+  latAfterPaintQueued = true;
+  const run = () => {
+    latAfterPaintQueued = false;
+    scheduleLatencyMeasure();
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => requestAnimationFrame(run));
+  } else {
+    setTimeout(run, 50);
+  }
+}
 // Streamed per-card results: each chip repaints the moment its
 // probe lands, long before the batch invoke returns.
 try {
@@ -5680,6 +5856,20 @@ try {
       ingestLatResult(payload.kind || 'krira', payload.playlistId || '', payload.result);
     });
     if (p && typeof p.catch === 'function') p.catch(() => {});
+    // Background auto-refresh landed (Rust stale-while-revalidate):
+    // repaint playlist counts in place, and if that playlist is
+    // open, silently re-browse so fresh channels replace the
+    // cached paint without a loading state or scroll jump.
+    const q = listen('iptv:playlists-updated', (e) => {
+      const playlistId = (e && e.payload) || e || null;
+      if (state.loaded.iptv) loadIptvPlaylists();
+      if (playlistId && state.tab === 'iptv' && state.iptv.sub === 'browse'
+          && state.iptv.browse
+          && String(state.iptv.browse.playlist.id) === String(playlistId)) {
+        refreshIptvBrowseBehind(playlistId, null);
+      }
+    });
+    if (q && typeof q.catch === 'function') q.catch(() => {});
   }
 } catch { /* no event bridge — batch return still ingests */ }
 // Periodic refresh: every TTL while a badge surface is visible,
@@ -6080,874 +6270,6 @@ async function loadHighlightCacheInfo() {
   }
 }
 
-// --- Soccer Streams -----------------------------------------------------------
-// Match list mode (default): native list parsed in Rust from the
-// streamking.cx soccer category (get_soccer_streams: fresh fetch,
-// short memory cache, embed references pinned to the embed host).
-// The raw website stays behind a secondary Website toggle (child
-// webview, see the site section below) — it is not the default
-// surface. A match click plays in the app's own player: Rust
-// resolve_soccer_stream first tries the direct resolver (embed
-// page -> validated manifest -> loopback proxy), then runtime
-// capture (hidden offscreen helper loads the embed and reports
-// the manifest its player requests; stream URL never reaches the
-// frontend). On resolve or playback failure it falls back to
-// the embed page top-level in a dedicated player window (Rust
-// open_soccer_player) — it cannot be framed here: the embed host
-// sends X-Frame-Options: SAMEORIGIN, so an iframe is refused.
-// Popup defence is in Rust: the
-// player window denies new windows and non-HTTPS navigation,
-// and the main window keeps its own onNewWindow deny. The list
-// stays usable while a match plays; clicking another match
-// reuses the player window, closing it stops playback. Kickoff
-// epochs are UTC from the source; everything displayed is local.
-
-const SOCCER_REFRESH_MS = 5 * 60 * 1000; // auto-refresh while open
-const SOCCER_TICK_MS = 60 * 1000; // relative times / Live flips
-const SOCCER_BALL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5 15.2 9.8 14 13.5H10L8.8 9.8Z"/><path d="M12 3v4.5M20.6 9.3l-5.4.5M17.3 19.2 14 13.5M6.7 19.2 10 13.5M3.4 9.3l5.4.5"/></svg>';
-let soccerRefreshTimer = null;
-let soccerTickTimer = null;
-let soccerOpenToken = 0; // latest click wins on rapid re-clicks
-let soccerFailedMatch = null; // for the player-error retry
-
-// Status from the clock, not just the fetched badge: a list left
-// open flips Upcoming -> Live at kickoff and drops ended matches
-// without waiting for the next fetch. The source badge still wins
-// for a match it calls live before its listed kickoff.
-function soccerStatusOf(m, nowMs) {
-  const now = (nowMs == null ? Date.now() : nowMs) / 1000;
-  if (m.live_until_utc && now >= m.live_until_utc) return 'ended';
-  if (m.status === 'ended') return 'ended';
-  if (m.status === 'live') return 'live';
-  if (now >= m.kickoff_utc) return 'live';
-  return 'upcoming';
-}
-
-function soccerDayLabel(tsMs) {
-  const d = new Date(tsMs);
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-  const day = new Date(d); day.setHours(0, 0, 0, 0);
-  const diff = Math.round((day - today) / 86400000);
-  if (diff === 0) return 'Today';
-  if (diff === 1) return 'Tomorrow';
-  return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
-}
-function soccerKickoffLabel(m) {
-  const ts = m.kickoff_utc * 1000;
-  const time = new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  return `${soccerDayLabel(ts)} · ${time}`;
-}
-function soccerRelativeLabel(m, status) {
-  const mins = Math.round((m.kickoff_utc * 1000 - Date.now()) / 60000);
-  if (status === 'live') {
-    if (mins >= 0) return 'Starting now';
-    const ago = -mins;
-    return ago < 60 ? `Started ${ago}m ago` : `Started ${Math.floor(ago / 60)}h ${ago % 60}m ago`;
-  }
-  if (mins < 1) return 'Starting now';
-  if (mins < 60) return `in ${mins}m`;
-  const h = Math.floor(mins / 60);
-  const r = mins % 60;
-  if (h < 24) return r ? `in ${h}h ${r}m` : `in ${h}h`;
-  const d = Math.floor(h / 24);
-  return `in ${d}d ${h % 24}h`;
-}
-
-function soccerVisible() {
-  const q = state.soccer.query.trim().toLowerCase();
-  const now = Date.now();
-  return state.soccer.matches
-    .map((m) => ({ m, status: soccerStatusOf(m, now) }))
-    .filter(({ m, status }) => status !== 'ended'
-      && (state.soccer.filter === 'all' || state.soccer.filter === status)
-      && (!q || m.name.toLowerCase().includes(q)))
-    .sort((a, b) => (a.status === b.status
-      ? a.m.kickoff_utc - b.m.kickoff_utc
-      : a.status === 'live' ? -1 : 1));
-}
-
-function soccerReminderEvent(m) {
-  const parts = String(m.name || '').split(/\s+vs\s+/i);
-  return {
-    id: 'soccer:' + m.id,
-    start_timestamp: m.kickoff_utc,
-    team1: { name: parts[0] || m.name },
-    team2: { name: parts[1] || '' },
-    tournament: { name: 'Soccer Streams' },
-  };
-}
-
-function soccerRow(m, status) {
-  const row = document.createElement('button');
-  row.type = 'button';
-  const playing = !!(state.soccer.watching && state.soccer.watching.id === m.id);
-  row.className = 'soccer-row' + (status === 'live' ? ' is-live' : '')
-    + (playing ? ' is-playing' : '');
-  row.setAttribute('aria-label', `Watch ${m.name}`);
-  const ico = document.createElement('span');
-  ico.className = 'soccer-ico';
-  ico.innerHTML = SOCCER_BALL_SVG;
-  const main = document.createElement('span');
-  main.className = 'soccer-main';
-  const name = document.createElement('span');
-  name.className = 'soccer-name';
-  name.textContent = m.name;
-  const sub = document.createElement('span');
-  sub.className = 'soccer-sub';
-  sub.innerHTML = (status === 'live'
-    ? '<span class="mc-live"><span class="live-dot"></span>LIVE</span><span class="mc-sep">·</span>'
-    : '')
-    + `<span>${esc(soccerKickoffLabel(m))}</span><span class="mc-sep">·</span>`
-    + `<span>${esc(soccerRelativeLabel(m, status))}</span>`;
-  main.appendChild(name);
-  main.appendChild(sub);
-  const right = document.createElement('span');
-  right.className = 'soccer-right';
-  if (status !== 'live') right.appendChild(bellButton(soccerReminderEvent(m)));
-  const pill = document.createElement('span');
-  pill.className = 'play-pill';
-  pill.innerHTML = PLAY_SVG + `<span>${playing ? 'Playing' : 'Watch'}</span>`;
-  right.appendChild(pill);
-  row.appendChild(ico);
-  row.appendChild(main);
-  row.appendChild(right);
-  row.addEventListener('click', () => openSoccerWatch(m));
-  return row;
-}
-
-function renderSoccer() {
-  if (!els.soccerMatches) return;
-  clearNoAnim(els.soccerMatches);
-  const visible = soccerVisible();
-  const liveCount = state.soccer.matches
-    .filter((m) => soccerStatusOf(m) === 'live').length;
-  const upcomingCount = state.soccer.matches
-    .filter((m) => soccerStatusOf(m) === 'upcoming').length;
-  const updated = state.soccer.fetchedAt
-    ? ' · updated ' + new Date(state.soccer.fetchedAt * 1000)
-      .toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-    : '';
-  els.soccerStatus.textContent = state.loaded.soccer
-    ? `${liveCount} live · ${upcomingCount} upcoming${updated}`
-      + (MOCK ? ' · demo data (no desktop shell)' : '')
-    : 'Loading matches…';
-  els.soccerMatches.innerHTML = '';
-  // Live first as one group, then upcoming grouped by local day —
-  // the same group chrome as Home's tournament sections.
-  const groups = [];
-  const live = visible.filter((v) => v.status === 'live');
-  if (live.length) groups.push({ title: 'Live now', items: live });
-  visible.filter((v) => v.status !== 'live').forEach((v) => {
-    const title = soccerDayLabel(v.m.kickoff_utc * 1000);
-    const last = groups[groups.length - 1];
-    if (last && last.title === title) last.items.push(v);
-    else groups.push({ title, items: [v] });
-  });
-  groups.forEach((g) => {
-    const sec = document.createElement('div');
-    sec.className = 'tournament-group';
-    const head = document.createElement('div');
-    head.className = 't-head';
-    head.innerHTML = `<span>${esc(g.title)}</span><span class="t-count">${g.items.length}</span>`;
-    const rows = document.createElement('div');
-    rows.className = 'event-rows';
-    g.items.forEach(({ m, status }) => rows.appendChild(soccerRow(m, status)));
-    sec.appendChild(head);
-    sec.appendChild(rows);
-    els.soccerMatches.appendChild(sec);
-  });
-  els.soccerEmpty.classList.toggle('hidden', visible.length > 0 || !state.loaded.soccer);
-  if (!visible.length && state.loaded.soccer) {
-    els.soccerEmpty.textContent = state.soccer.query
-      ? 'No matches match your search.'
-      : state.soccer.filter === 'live'
-        ? 'No live matches right now — check Upcoming.'
-        : 'No matches here right now.';
-  }
-}
-
-function showSoccerError(message) {
-  els.soccerError.innerHTML = '<div class="err-icon" aria-hidden="true">'
-    + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5 15.2 9.8 14 13.5H10L8.8 9.8Z"/><path d="M12 3v4.5M20.6 9.3l-5.4.5M17.3 19.2 14 13.5M6.7 19.2 10 13.5M3.4 9.3l5.4.5"/></svg></div>'
-    + '<p class="soccer-error-title">Soccer matches could not be loaded</p>'
-    + `<p class="soccer-error-body">${esc(message)} Check your connection and try again.</p>`
-    + '<div class="err-actions"><button class="btn primary" id="btnSoccerRetry" type="button">Try again</button></div>';
-  els.soccerError.classList.remove('hidden');
-  const retry = $('btnSoccerRetry');
-  if (retry) retry.onclick = () => loadSoccer(true);
-}
-
-async function loadSoccer(force) {
-  if (loadInFlight.soccer) return loadInFlight.soccer;
-  const cached = state.loaded.soccer && state.soccer.matches.length > 0;
-  if (!cached) {
-    showSkeletons(els.soccerLoading, 6, 'skel-row');
-    els.soccerStatus.textContent = 'Loading matches…';
-  }
-  els.soccerError.classList.add('hidden');
-  if (els.btnSoccerRefresh) els.btnSoccerRefresh.disabled = true;
-  const run = (async () => {
-    try {
-      const res = await invoke('get_soccer_streams', { force: !!force });
-      state.soccer.matches = asArray(res && res.matches);
-      state.soccer.fetchedAt = (res && res.fetched_at) || Math.floor(Date.now() / 1000);
-      state.loaded.soccer = true;
-      els.soccerLoading.classList.add('hidden');
-      if (cached) renderQuiet(els.soccerMatches, renderSoccer);
-      else renderSoccer();
-      syncSoccerPlayerBar();
-    } catch (e) {
-      els.soccerLoading.classList.add('hidden');
-      if (cached) {
-        // Keep the list on screen; a failed background refresh is
-        // a toast, not an error page replacing good content.
-        toast('Could not refresh soccer matches — showing the last loaded list.');
-        renderSoccer();
-        return;
-      }
-      showSoccerError(errText(e) === 'failed'
-        ? 'The match source did not answer.'
-        : `The match source did not answer (${errText(e)}).`);
-      els.soccerStatus.textContent = 'Matches failed to load.';
-      els.soccerEmpty.classList.add('hidden');
-    } finally {
-      if (els.btnSoccerRefresh) els.btnSoccerRefresh.disabled = false;
-    }
-  })();
-  loadInFlight.soccer = run;
-  try { await run; } finally { if (loadInFlight.soccer === run) loadInFlight.soccer = null; }
-}
-
-function startSoccerTimers() {
-  stopSoccerTimers();
-  // Auto-refresh every 5 minutes while the page is open (the
-  // player window itself is never touched by a refresh).
-  soccerRefreshTimer = setInterval(() => {
-    if (state.tab === 'soccer') loadSoccer(true);
-  }, SOCCER_REFRESH_MS);
-  soccerTickTimer = setInterval(() => {
-    if (state.tab !== 'soccer') return;
-    if (state.soccer.watching) syncSoccerPlayerBar();
-    if (state.loaded.soccer) renderQuiet(els.soccerMatches, renderSoccer);
-  }, SOCCER_TICK_MS);
-}
-function stopSoccerTimers() {
-  if (soccerRefreshTimer) clearInterval(soccerRefreshTimer);
-  if (soccerTickTimer) clearInterval(soccerTickTimer);
-  soccerRefreshTimer = null;
-  soccerTickTimer = null;
-}
-
-// Embed references were already pinned to the embed host in Rust;
-// check again here (and again in Rust before the window opens) so
-// the player window can never be pointed elsewhere by a malformed
-// payload. Demo mode uses a local placeholder.
-function soccerEmbedAllowed(url) {
-  if (MOCK && typeof url === 'string' && url.startsWith('data:text/html')) return true;
-  try {
-    const u = new URL(url);
-    return u.protocol === 'https:'
-      && (u.hostname === 'beststreameast.xyz' || u.hostname.endsWith('.beststreameast.xyz'));
-  } catch { return false; }
-}
-
-function syncSoccerPlayerBar() {
-  const m = state.soccer.watching;
-  if (!els.soccerPlayerBar) return;
-  els.soccerPlayerBar.classList.toggle('hidden', !m);
-  if (!m) return;
-  const status = soccerStatusOf(m);
-  els.soccerPlayerTitle.textContent = m.name;
-  const where = state.soccer.watchingMode === 'direct'
-    ? 'Playing in the VertexTV player'
-    : state.soccer.watchingMode === 'resolving'
-      ? 'Finding the stream for the VertexTV player'
-      : 'Playing in the Soccer player window';
-  els.soccerPlayerSub.textContent =
-    `${where} · Kickoff ${soccerKickoffLabel(m)} · ${soccerRelativeLabel(m, status)}`;
-  syncSoccerDiag();
-  if (els.btnSoccerFocus) {
-    els.btnSoccerFocus.classList.toggle('hidden', state.soccer.watchingMode !== 'window');
-  }
-  els.soccerPlayerLive.classList.toggle('hidden', status !== 'live');
-}
-
-// Player-window diagnostics (Rust `soccer-player:diag` events:
-// navigation / page-load / popup / page-title / video state,
-// hosts only, never URLs). The bar shows the latest state plus
-// the host trail, so a play that stops shows exactly where:
-// still loading, loaded but no video, a blocked popup, or a
-// Cloudflare interstitial title.
-function soccerDiagLabel(d) {
-  const host = d.host ? ` ${d.host}` : '';
-  switch (d.kind) {
-    case 'opening':
-      if (d.detail === 'restoring page') return 'Restoring page…';
-      return host ? `Loading${host}…` : 'Loading…';
-    case 'nav': return `Navigating to${host}…`;
-    case 'nav-blocked': return `Navigation blocked${host ? ' to' + host : ''}`;
-    case 'loading': return `Loading${host}…`;
-    case 'loaded': return `Page loaded${host} — waiting for video…`;
-    case 'title': return `Player page: ${d.detail}`;
-    case 'player': return `Player state: ${d.detail}`;
-    case 'popup': return `Popup handled${host} (${d.detail})`;
-    case 'popup-blocked': return `Popup blocked${host}`;
-    case 'capture': return d.host ? `${d.detail} (${d.host})` : d.detail;
-    default: return d.detail || d.kind;
-  }
-}
-function syncSoccerDiag() {
-  if (!els.soccerPlayerDiag) return;
-  const trail = state.soccer.diag;
-  const show = !!state.soccer.watching
-    && (state.soccer.watchingMode === 'window'
-      || state.soccer.watchingMode === 'resolving') && trail.length > 0;
-  els.soccerPlayerDiag.classList.toggle('hidden', !show);
-  if (!show) { els.soccerPlayerDiag.textContent = ''; return; }
-  const latest = trail[trail.length - 1];
-  const hosts = [];
-  for (const d of trail) {
-    if (d.host && hosts[hosts.length - 1] !== d.host) hosts.push(d.host);
-  }
-  let text = soccerDiagLabel(latest);
-  const noVideo = trail.some((d) => d.kind === 'player' && /no-video|video-no-source/.test(d.detail || ''));
-  const playing = trail.some((d) => d.kind === 'player' && /playing/.test(d.detail || ''));
-  if (noVideo && !playing) {
-    text += ' — if no video appears, use Open in browser.';
-  }
-  if (hosts.length > 1) text += ` (via ${hosts.slice(-4).join(' → ')})`;
-  els.soccerPlayerDiag.textContent = text;
-}
-function onSoccerDiag(payload) {
-  if (!payload || typeof payload.kind !== 'string') return;
-  const clean = (v, n) => String(v || '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, n);
-  state.soccer.diag.push({
-    kind: clean(payload.kind, 24),
-    host: clean(payload.host, 120),
-    detail: clean(payload.detail, 200),
-  });
-  if (state.soccer.diag.length > 12) {
-    state.soccer.diag.splice(0, state.soccer.diag.length - 12);
-  }
-  state.soccer.siteDiag.push(state.soccer.diag[state.soccer.diag.length - 1]);
-  if (state.soccer.siteDiag.length > 12) {
-    state.soccer.siteDiag.splice(0, state.soccer.siteDiag.length - 12);
-  }
-  syncSoccerDiag();
-  syncSoccerCaptureStatus();
-  syncSoccerSiteStatus();
-}
-
-// Finding-stream panel: shown while resolve_soccer_stream runs
-// (direct check, then visible-helper capture up to 45 s). The
-// frontend measures the host and passes bounds to Rust, which
-// positions the child webview exactly over it (same pattern as
-// the soccer site webview); ResizeObserver keeps it glued on
-// window resize / sidebar collapse. The page inside is muted
-// and clickable — if a play button shows, the user can tap it.
-let soccerCaptureVisible = false;
-function soccerCaptureBounds() {
-  if (!els.soccerCaptureHost) return null;
-  const r = els.soccerCaptureHost.getBoundingClientRect();
-  if (!r || !(r.width >= 50) || !(r.height >= 50)
-      || !Number.isFinite(r.left) || !Number.isFinite(r.top)) return null;
-  return { x: r.left, y: r.top, width: r.width, height: r.height };
-}
-// Bounds for a resolve call: the panel host normally; centred
-// over the app player during recovery re-resolve (the panel
-// itself is behind the player then, but the helper webview
-// paints above it and must stay visible/clickable).
-function soccerCaptureResolveBounds() {
-  const root = $('player-root');
-  if (root && !root.hidden && window.innerWidth >= 200 && window.innerHeight >= 200) {
-    const width = Math.min(854, window.innerWidth - 48);
-    const height = Math.min(480, Math.round(width * 9 / 16), window.innerHeight - 96);
-    if (width >= 50 && height >= 50) {
-      return {
-        x: Math.round((window.innerWidth - width) / 2),
-        y: Math.round((window.innerHeight - height) / 2),
-        width, height,
-      };
-    }
-  }
-  return soccerCaptureBounds();
-}
-function showSoccerCapturePanel() {
-  soccerCaptureVisible = true;
-  if (els.soccerCapturePanel) {
-    els.soccerCapturePanel.classList.remove('hidden');
-    // Keep the panel (and its measured bounds) on screen even
-    // when Watch was clicked on a row far down the list.
-    if (els.soccerCapturePanel.scrollIntoView) {
-      els.soccerCapturePanel.scrollIntoView({ block: 'nearest' });
-    }
-  }
-  if (els.soccerCaptureStatus) {
-    els.soccerCaptureStatus.textContent = 'Checking direct stream…';
-  }
-}
-function hideSoccerCapturePanel() {
-  soccerCaptureVisible = false;
-  if (els.soccerCapturePanel) els.soccerCapturePanel.classList.add('hidden');
-}
-function syncSoccerCaptureStatus() {
-  if (!soccerCaptureVisible || !els.soccerCaptureStatus) return;
-  const trail = state.soccer.diag;
-  if (!trail.length) return;
-  els.soccerCaptureStatus.textContent = soccerDiagLabel(trail[trail.length - 1]);
-}
-
-// Last-resort playback: the embed page in the system browser
-// (Rust re-pins the embed host before opening). The match stays
-// watchable even if both in-app paths fail on this PC.
-async function openSoccerInBrowser(m) {
-  const match = m || state.soccer.watching || soccerFailedMatch;
-  if (!match || !soccerEmbedAllowed(match.embed_url)) {
-    toast('This match has no playable embed right now.');
-    return false;
-  }
-  try {
-    await invoke('open_soccer_in_browser', { embedUrl: match.embed_url });
-    toast(MOCK
-      ? 'Demo data — in the desktop app the match opens in your browser.'
-      : 'Match opened in your browser.');
-    return true;
-  } catch (e) {
-    toast('Could not open the match in your browser.');
-    return false;
-  }
-}
-
-// Clean monochrome error card (same Apple-style treatment as the
-// list error — no red/orange) when the player window cannot be
-// opened. There is no iframe fallback: the embed host refuses
-// framing, so a fallback frame would only show the same refusal.
-function showSoccerPlayerError(m, message) {
-  soccerFailedMatch = m || null;
-  if (!els.soccerPlayerError) return;
-  els.soccerPlayerError.innerHTML = '<div class="err-icon" aria-hidden="true">'
-    + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5 15.2 9.8 14 13.5H10L8.8 9.8Z"/><path d="M12 3v4.5M20.6 9.3l-5.4.5M17.3 19.2 14 13.5M6.7 19.2 10 13.5M3.4 9.3l5.4.5"/></svg></div>'
-    + '<p class="soccer-error-title">The player window could not be opened</p>'
-    + `<p class="soccer-error-body">${esc(message)} The match list is still here — try again, or pick another match.</p>`
-    + '<div class="err-actions"><button class="btn primary" id="btnSoccerPlayerRetry" type="button">Try again</button>'
-    + '<button class="btn" id="btnSoccerPlayerBrowser" type="button">Open in browser</button>'
-    + '<button class="btn" id="btnSoccerPlayerDismiss" type="button">Dismiss</button></div>';
-  els.soccerPlayerError.classList.remove('hidden');
-  const retry = $('btnSoccerPlayerRetry');
-  if (retry) retry.onclick = () => { if (soccerFailedMatch) openSoccerWatch(soccerFailedMatch); };
-  const browser = $('btnSoccerPlayerBrowser');
-  if (browser) browser.onclick = () => { if (soccerFailedMatch) openSoccerInBrowser(soccerFailedMatch); };
-  const dismiss = $('btnSoccerPlayerDismiss');
-  if (dismiss) dismiss.onclick = hideSoccerPlayerError;
-}
-function hideSoccerPlayerError() {
-  soccerFailedMatch = null;
-  if (els.soccerPlayerError) els.soccerPlayerError.classList.add('hidden');
-}
-
-// Direct-first watch: pre-resolve through Rust (embed -> validated
-// manifest -> loopback proxy session). Success opens the app's own
-// player; the stream option re-resolves fresh whenever the player
-// asks again (recovery / retry), never reusing a stale session.
-// Any resolve failure — or the player later reporting total
-// playback failure via onError — falls back to the dedicated
-// embed window with a toast, so a match always opens somehow.
-let soccerDirectKey = null; // player key of the direct session
-async function openSoccerWatch(m) {
-  if (!m || !soccerEmbedAllowed(m.embed_url)) {
-    toast('This match has no playable embed right now.');
-    return false;
-  }
-  blurActiveForPlayer();
-  state.soccer.diag = [];
-  const token = ++soccerOpenToken;
-  // Show the now-playing bar in its resolving state right away:
-  // direct check, then capture (up to ~25 s) report stage lines
-  // into it, and Close player cancels the capture in Rust.
-  state.soccer.watching = m;
-  state.soccer.watchingMode = 'resolving';
-  soccerDirectKey = null;
-  syncSoccerPlayerBar();
-  showSoccerCapturePanel();
-  renderSoccer();
-  // Measure after layout settles so Rust can place the visible
-  // capture panel exactly over the host.
-  await new Promise((r) => requestAnimationFrame(r));
-  if (token !== soccerOpenToken) { hideSoccerCapturePanel(); return false; }
-  let resolved = null;
-  try {
-    resolved = await invoke('resolve_soccer_stream', {
-      embedUrl: m.embed_url, title: m.name, ...(soccerCaptureResolveBounds() || {}),
-    });
-  } catch { resolved = null; }
-  hideSoccerCapturePanel();
-  if (token !== soccerOpenToken) return false;
-  if (resolved && (resolved.proxy_url || resolved.url)) {
-    hideSoccerPlayerError();
-    invoke('close_soccer_player').catch(() => {});
-    state.soccer.watching = m;
-    state.soccer.watchingMode = 'direct';
-    soccerDirectKey = 'soccer:' + m.id;
-    syncSoccerPlayerBar();
-    renderSoccer();
-    let first = resolved;
-    playStreams(m.name, 'Soccer Streams', soccerStatusOf(m) === 'live',
-      [{
-        label: 'Soccer Streams',
-        resolve: async () => {
-          if (first) { const r = first; first = null; return r; }
-          // Player recovery re-resolve: show the panel again so
-          // the capture helper is visible/clickable, not hidden
-          // behind the player.
-          showSoccerCapturePanel();
-          try {
-            return await invoke('resolve_soccer_stream', {
-              embedUrl: m.embed_url, title: m.name, ...(soccerCaptureResolveBounds() || {}),
-            });
-          } finally { hideSoccerCapturePanel(); }
-        },
-      }], 0, { key: soccerDirectKey, reconnect: true });
-    return true;
-  }
-  toast('Own-player playback did not work for this match — opening the player window.');
-  return openSoccerWindow(m, token);
-}
-
-async function openSoccerWindow(m, token) {
-  const P = playerApi();
-  if (P && P.ctx && String(P.ctx.key || '').startsWith('soccer:')
-      && state.soccer.watchingMode === 'direct'
-      && (!state.soccer.watching || state.soccer.watching.id !== m.id)) {
-    try { P.close(); } catch { /* already closed */ }
-  }
-  try {
-    await invoke('open_soccer_player', { embedUrl: m.embed_url, title: m.name });
-  } catch (e) {
-    if (token !== soccerOpenToken) return false;
-    const msg = errText(e);
-    showSoccerPlayerError(m, msg === 'failed'
-      ? 'The soccer player window did not open.'
-      : `The soccer player window did not open (${msg}).`);
-    return false;
-  }
-  if (token !== soccerOpenToken) return false;
-  hideSoccerPlayerError();
-  state.soccer.watching = m;
-  state.soccer.watchingMode = 'window';
-  soccerDirectKey = null;
-  syncSoccerPlayerBar();
-  renderSoccer();
-  if (MOCK) toast('Demo data — in the desktop app the match opens in the Soccer player window.');
-  return true;
-}
-
-// The own player exhausted its recovery ladder on a direct soccer
-// stream (player.js onError): close it and fall back to the embed
-// window for the same match, once.
-function onSoccerDirectFailed() {
-  const m = state.soccer.watching;
-  if (!m || state.soccer.watchingMode !== 'direct') return;
-  const P = playerApi();
-  if (!P || !P.ctx || P.ctx.key !== soccerDirectKey) return;
-  state.soccer.watchingMode = 'window'; // guard against re-entry
-  toast('Direct playback failed — opening the player window.');
-  const token = ++soccerOpenToken;
-  try { P.close(); } catch { /* already closed */ }
-  openSoccerWindow(m, token);
-}
-if (window.VertexPlayer) window.VertexPlayer.onError = onSoccerDirectFailed;
-
-async function closeSoccerWatch() {
-  soccerOpenToken++;
-  hideSoccerCapturePanel();
-  const wasWatching = !!state.soccer.watching;
-  const wasDirect = state.soccer.watchingMode === 'direct';
-  state.soccer.watching = null;
-  state.soccer.watchingMode = null;
-  state.soccer.diag = [];
-  soccerDirectKey = null;
-  syncSoccerPlayerBar();
-  if (wasWatching) renderSoccer();
-  if (wasDirect) {
-    const P = playerApi();
-    if (P && P.ctx && String(P.ctx.key || '').startsWith('soccer:')) {
-      try { P.close(); } catch { /* already closed */ }
-    }
-  }
-  try { await invoke('close_soccer_player'); } catch { /* already closed */ }
-}
-
-// The player window was closed from its own title bar: Rust
-// emits soccer-player:closed and the list clears now-playing.
-// (Direct playback has no window; its close is the player's own.)
-function onSoccerPlayerClosed() {
-  if (!state.soccer.watching || state.soccer.watchingMode !== 'window') return;
-  state.soccer.watching = null;
-  state.soccer.watchingMode = null;
-  state.soccer.diag = [];
-  syncSoccerPlayerBar();
-  renderSoccer();
-}
-(() => {
-  const listen = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
-  if (typeof listen === 'function') {
-    const p = listen('soccer-player:closed', () => onSoccerPlayerClosed());
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-    const d = listen('soccer-player:diag', (ev) => onSoccerDiag(ev && ev.payload));
-    if (d && typeof d.catch === 'function') d.catch(() => {});
-  }
-})();
-
-// --- Soccer website in-app (child webview) ------------------------------
-// Website mode is the secondary toggle: Rust positions a top-level child
-// webview exactly over #soccerSiteHost (measured here, logical px
-// = CSS px relative to the window client area). ResizeObserver on
-// the host covers window resize, sidebar collapse/expand and
-// toolbar wrap; a window resize listener is the fallback. Leaving
-// the tab / switching to Match list / opening the app player
-// hides + suspends it in Rust (about:blank, so no ghost audio);
-// returning restores the page it was on. Match list mode keeps
-// the whole native-list path above as fallback.
-
-let soccerSiteVisible = false;
-let soccerSiteToken = 0; // latest show/hide wins on rapid tab hops
-let soccerSiteBoundsQueued = false;
-
-function soccerSiteBounds() {
-  if (!els.soccerSiteHost) return null;
-  const r = els.soccerSiteHost.getBoundingClientRect();
-  if (!r || r.width < 50 || r.height < 50) return null;
-  return { x: r.left, y: r.top, width: r.width, height: r.height };
-}
-
-function syncSoccerSiteStatus() {
-  if (!els.soccerSiteStatus) return;
-  const trail = state.soccer.siteDiag;
-  if (!trail.length) {
-    els.soccerSiteStatus.textContent = 'Loading soccer site…';
-    return;
-  }
-  const latest = trail[trail.length - 1];
-  const hosts = [];
-  for (const d of trail) {
-    if (d.host && hosts[hosts.length - 1] !== d.host) hosts.push(d.host);
-  }
-  let text = soccerDiagLabel(latest);
-  // No-video is normal on the category list; only hint at the
-  // browser fallback once an embed page has actually loaded.
-  const onEmbed = trail.some((d) => d.host === 'beststreameast.xyz'
-    || (d.host && d.host.endsWith('.beststreameast.xyz')));
-  const noVideo = trail.some((d) => d.kind === 'player' && /no-video|video-no-source/.test(d.detail || ''));
-  const playing = trail.some((d) => d.kind === 'player' && /playing/.test(d.detail || ''));
-  if (onEmbed && noVideo && !playing) {
-    text += ' — if no video appears, use Open in browser.';
-  }
-  if (hosts.length > 1) text += ` (via ${hosts.slice(-4).join(' → ')})`;
-  else if (hosts.length === 1 && !latest.host) text += ` · ${hosts[0]}`;
-  els.soccerSiteStatus.textContent = text;
-}
-
-function soccerSiteWanted() {
-  if (state.tab !== 'soccer' || state.soccer.mode !== 'site') return false;
-  const root = $('player-root');
-  if (root && !root.hidden) return false; // app player covers content
-  return true;
-}
-
-async function showSoccerSite() {
-  if (!soccerSiteWanted()) return false;
-  const token = ++soccerSiteToken;
-  // Measure after layout settles (tab switch just unhid the view).
-  await new Promise((r) => requestAnimationFrame(r));
-  if (token !== soccerSiteToken || !soccerSiteWanted()) return false;
-  const bounds = soccerSiteBounds();
-  if (!bounds) return false;
-  try {
-    await invoke('soccer_site_show', bounds);
-  } catch (e) {
-    if (token !== soccerSiteToken) return false;
-    soccerSiteVisible = false;
-    if (els.soccerSiteStatus) {
-      els.soccerSiteStatus.textContent = 'The soccer site could not be opened inside the app — use Open in browser, or the Match list.';
-    }
-    if (els.soccerSiteFallbackText) {
-      els.soccerSiteFallbackText.textContent = 'The soccer site could not be opened inside VertexTV on this PC. Open it in your browser, or use the match list.';
-    }
-    return false;
-  }
-  if (token !== soccerSiteToken || !soccerSiteWanted()) {
-    // A hide landed while creation was in flight; Rust serialized
-    // the two, but command order is not guaranteed — hide again
-    // so a suspended page never keeps playing off-tab.
-    soccerSiteVisible = false;
-    invoke('soccer_site_hide').catch(() => {});
-    return false;
-  }
-  soccerSiteVisible = true;
-  if (MOCK && els.soccerSiteStatus) {
-    els.soccerSiteStatus.textContent = 'Demo data — in the desktop app the soccer site loads here.';
-  }
-  // The view-enter animation (first visit) shifts the host for
-  // ~260 ms; re-sync once it settles so the webview lands exact.
-  setTimeout(syncSoccerSiteBounds, 350);
-  return true;
-}
-
-function hideSoccerSite() {
-  soccerSiteToken++;
-  if (!soccerSiteVisible) return;
-  soccerSiteVisible = false;
-  invoke('soccer_site_hide').catch(() => {});
-}
-
-function syncSoccerSiteBounds() {
-  if (!soccerSiteVisible || !soccerSiteWanted()) return;
-  const bounds = soccerSiteBounds();
-  if (bounds) invoke('soccer_site_set_bounds', bounds).catch(() => {});
-}
-
-function queueSoccerSiteBounds() {
-  if (soccerSiteBoundsQueued) return;
-  soccerSiteBoundsQueued = true;
-  requestAnimationFrame(() => {
-    soccerSiteBoundsQueued = false;
-    syncSoccerSiteBounds();
-  });
-}
-
-function setSoccerMode(mode) {
-  state.soccer.mode = mode === 'site' ? 'site' : 'list';
-  if (els.soccerView) {
-    els.soccerView.classList.toggle('soccer-site-mode', state.soccer.mode === 'site');
-  }
-  if (els.soccerModeSeg) {
-    els.soccerModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.soccerMode === state.soccer.mode);
-    });
-  }
-  if (state.soccer.mode === 'site') {
-    showSoccerSite();
-  } else {
-    hideSoccerSite();
-    if (state.loaded.soccer) renderSoccer();
-    if (!state.loaded.soccer || Date.now() - state.soccer.fetchedAt * 1000 > 60000) {
-      loadSoccer(false);
-    }
-  }
-}
-
-async function soccerSiteAction(action) {
-  try {
-    await invoke('soccer_site_action', { action });
-  } catch { /* status line already shows where it stopped */ }
-}
-
-async function openSoccerSiteInBrowser() {
-  try {
-    await invoke('soccer_site_open_in_browser');
-    toast(MOCK
-      ? 'Demo data — in the desktop app the soccer site opens in your browser.'
-      : 'Soccer site opened in your browser.');
-  } catch {
-    toast('Could not open the soccer site in your browser.');
-  }
-}
-
-if (els.soccerModeSeg) {
-  els.soccerModeSeg.querySelectorAll('.seg-btn').forEach((b) => {
-    b.addEventListener('click', () => setSoccerMode(b.dataset.soccerMode));
-  });
-}
-if (els.btnSoccerSiteBack) els.btnSoccerSiteBack.addEventListener('click', () => soccerSiteAction('back'));
-if (els.btnSoccerSiteRefresh) els.btnSoccerSiteRefresh.addEventListener('click', () => soccerSiteAction('refresh'));
-if (els.btnSoccerSiteHome) els.btnSoccerSiteHome.addEventListener('click', () => soccerSiteAction('home'));
-if (els.btnSoccerSiteBrowser) els.btnSoccerSiteBrowser.addEventListener('click', () => openSoccerSiteInBrowser());
-if (els.btnSoccerSiteFallbackBrowser) els.btnSoccerSiteFallbackBrowser.addEventListener('click', () => openSoccerSiteInBrowser());
-if (els.btnSoccerSiteFallbackList) els.btnSoccerSiteFallbackList.addEventListener('click', () => setSoccerMode('list'));
-// Host geometry changes (window resize, sidebar collapse/expand,
-// toolbar wrap) reposition the native webview over the host.
-if (typeof ResizeObserver === 'function' && els.soccerSiteHost) {
-  new ResizeObserver(queueSoccerSiteBounds).observe(els.soccerSiteHost);
-}
-window.addEventListener('resize', queueSoccerSiteBounds);
-// The app player (full or mini) floats over the content area; the
-// native child webview would cover it, so suspend the site while
-// the player is open and restore it when the player closes.
-if (typeof MutationObserver === 'function') {
-  const playerRoot = $('player-root');
-  if (playerRoot) {
-    new MutationObserver(() => {
-      if (!playerRoot.hidden) hideSoccerSite();
-      else showSoccerSite();
-    }).observe(playerRoot, { attributes: true, attributeFilter: ['hidden'] });
-  }
-}
-
-function syncSoccerSeg() {
-  if (!els.soccerSeg) return;
-  els.soccerSeg.querySelectorAll('.seg-btn').forEach((b) => {
-    b.classList.toggle('active', b.dataset.soccerFilter === state.soccer.filter);
-  });
-}
-if (els.soccerSeg) {
-  els.soccerSeg.querySelectorAll('.seg-btn').forEach((b) => {
-    b.addEventListener('click', () => {
-      state.soccer.filter = b.dataset.soccerFilter || 'all';
-      syncSoccerSeg();
-      renderSoccer();
-      scheduleNavReplace();
-    });
-  });
-}
-wirePageSearch(els.soccerSearch, els.soccerSearchClear, (value) => {
-  state.soccer.query = value;
-  renderSoccer();
-  scheduleNavReplace();
-});
-if (els.btnSoccerRefresh) {
-  els.btnSoccerRefresh.addEventListener('click', () => loadSoccer(true));
-}
-if (els.btnSoccerFocus) {
-  els.btnSoccerFocus.addEventListener('click', async () => {
-    let focused = false;
-    try { focused = await invoke('focus_soccer_player'); } catch { focused = false; }
-    if (!focused && state.soccer.watching && state.soccer.watchingMode === 'window') openSoccerWatch(state.soccer.watching);
-  });
-}
-if (els.btnSoccerReload) {
-  els.btnSoccerReload.addEventListener('click', () => {
-    if (state.soccer.watching) openSoccerWatch(state.soccer.watching);
-  });
-}
-if (els.btnSoccerClose) {
-  els.btnSoccerClose.addEventListener('click', () => closeSoccerWatch());
-}
-if (els.btnSoccerBrowser) {
-  els.btnSoccerBrowser.addEventListener('click', () => openSoccerInBrowser());
-}
-if (els.btnSoccerCaptureCancel) {
-  els.btnSoccerCaptureCancel.addEventListener('click', () => closeSoccerWatch());
-}
-if (typeof ResizeObserver === 'function' && els.soccerCaptureHost) {
-  new ResizeObserver(() => {
-    if (!soccerCaptureVisible) return;
-    const bounds = soccerCaptureBounds();
-    if (bounds) invoke('soccer_capture_set_bounds', bounds).catch(() => {});
-  }).observe(els.soccerCaptureHost);
-}
-
-// Test / integrator hook (tests/soccer.test.js).
-window.VertexSoccer = {
-  loadSoccer, renderSoccer, openSoccerWatch, closeSoccerWatch,
-  onSoccerPlayerClosed, showSoccerPlayerError, onSoccerDiag,
-  openSoccerInBrowser, soccerDiagLabel,
-  showSoccerSite, hideSoccerSite, setSoccerMode, soccerSiteAction,
-  openSoccerSiteInBrowser, syncSoccerSiteStatus,
-  soccerStatusOf, soccerVisible, soccerEmbedAllowed, onSoccerDirectFailed,
-  soccerCaptureBounds, showSoccerCapturePanel, hideSoccerCapturePanel,
-  SOCCER_REFRESH_MS, state,
-};
-
 // --- refresh / settings --------------------------------------------------------
 
 async function refreshAll() {
@@ -6955,12 +6277,11 @@ async function refreshAll() {
   els.refresh.classList.add('spinning');
   try {
     await invoke('refresh_feeds').catch(() => {});
-    state.loaded = { home: false, channels: false, highlights: false, scores: false, iptv: state.loaded.iptv, soccer: state.loaded.soccer };
+    state.loaded = { home: false, channels: false, highlights: false, scores: false, iptv: state.loaded.iptv };
     await loadEvents(true);
     if (state.tab === 'channels') await loadChannels(true);
     if (state.tab === 'highlights') await loadHighlights(true);
     if (state.tab === 'scores') await loadScores(true);
-    if (state.tab === 'soccer') await loadSoccer(true);
     toast('Feeds refreshed.');
   } finally {
     els.refresh.disabled = false;
@@ -7034,8 +6355,8 @@ els.favFilter.addEventListener('click', () => {
 });
 els.refresh.addEventListener('click', refreshAll);
 // Titlebar Back/Forward take the same transient-layer-first path
-// as Alt+arrows / mouse side buttons, so Back from the Soccer
-// embed (or a menu/sheet) closes that layer before history moves.
+// as Alt+arrows / mouse side buttons, so Back from a menu/sheet
+// closes that layer before history moves.
 if (els.btnBack) els.btnBack.addEventListener('click', navBackAction);
 if (els.btnForward) els.btnForward.addEventListener('click', navForwardAction);
 // Mini restore moves the nav pointer onto the player entry (the
@@ -7106,6 +6427,17 @@ if (els.bufferPref) {
     try { localStorage.setItem('vertex.bufferPref', state.bufferPref); } catch { /* private mode */ }
     applyBufferPref();
     toast('Buffer size: ' + state.bufferPref);
+  });
+}
+if (els.favTeamNotify) {
+  els.favTeamNotify.checked = state.favTeamNotify;
+  els.favTeamNotify.addEventListener('change', () => {
+    state.favTeamNotify = els.favTeamNotify.checked;
+    try { localStorage.setItem('vertex.favTeamNotify', state.favTeamNotify ? '1' : '0'); } catch { /* private mode */ }
+    toast(state.favTeamNotify
+      ? 'Favourite team notifications on — before kickoff and when the match goes live.'
+      : 'Favourite team notifications off.');
+    if (state.favTeamNotify) { syncAutoReminders(); checkReminders(); }
   });
 }
 [els.proxyEnabled, els.proxyKind, els.proxyHost, els.proxyPort, els.proxyUsername, els.proxyPassword]
@@ -7424,7 +6756,7 @@ $('btnXtreamSave').addEventListener('click', async () => {
   }).catch(() => { /* keep the default */ });
   loadEvents(false);
   // Smoke-test deep link (mock mode only, like ?mockStream=):
-  // ?mockTab=soccer&mockTheme=light&mockWatch=1 opens straight
+  // ?mockTab=iptv&mockTheme=light opens straight
   // into a section so headless screenshots need no clicking.
   if (MOCK) {
     const q = new URLSearchParams(location.search);
@@ -7434,31 +6766,6 @@ $('btnXtreamSave').addEventListener('click', async () => {
     const mockTab = q.get('mockTab');
     if (mockTab && VIEWS[mockTab]) {
       goTab(mockTab);
-      if (mockTab === 'soccer' && q.get('mockWatch') === '1') {
-        loadSoccer(false).then(async () => {
-          const first = soccerVisible()[0];
-          if (!first) return;
-          if (q.get('mockCapture') === '1') {
-            openSoccerWatch(first.m);
-            await new Promise((r) => setTimeout(r, 60));
-            onSoccerDiag({ kind: 'capture', host: 'beststreameast.xyz', detail: 'match page loaded, waiting for stream (tap play if it shows)' });
-            onSoccerDiag({ kind: 'capture', host: '', detail: 'player state: video-paused videos=1 frames=1 candidates=0 visibility=visible' });
-            onSoccerDiag({ kind: 'capture', host: 'beststreameast.xyz', detail: 'finding stream: waiting for player (0 candidates, 0 rejected, 38s left; tap play if it shows)' });
-            return;
-          }
-          await openSoccerWatch(first.m);
-          // ?mockDiag=1 feeds sample player-window diagnostics
-          // so the bar state is screenshot-able headlessly.
-          if (q.get('mockDiag') === '1') {
-            onSoccerDiag({ kind: 'opening', host: 'beststreameast.xyz', detail: 'loading player window' });
-            onSoccerDiag({ kind: 'loaded', host: 'beststreameast.xyz', detail: 'page loaded' });
-            onSoccerDiag({ kind: 'player', host: '', detail: 'no-video videos=0 frames=1' });
-          }
-          if (q.get('mockError') === '1') {
-            showSoccerPlayerError(first.m, 'The soccer player window did not open.');
-          }
-        });
-      }
     }
   }
   applyBufferPref();
