@@ -73,6 +73,8 @@
     // glyph for Mini, which would put two identical glyphs side by
     // side in the top bar here) — restroked to 1.75 to match the set.
     mini: _svgStroke('<path d="M4 4h8M4 4v8"/><rect x="12" y="12" width="8" height="8" rx="1.5"/>'),
+    // Multi-view grid — same glyph app.js uses for card/row adds.
+    multiview: _svgStroke('<rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/>'),
     close: _svgStroke('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'),
     check: _svgStroke('<polyline points="20 6 9 17 4 12"/>'),
   };
@@ -215,7 +217,7 @@
     muteBtn: $('p-mute'), vol: $('p-vol'),
     settingsBtn: $('p-settings-top'), pipTopBtn: $('p-pip-top'), fullBtn: $('p-full'),
     aspectBtn: $('p-aspect'),
-    pipBtn: $('p-pip'), miniBtn: $('p-mini'),
+    pipBtn: $('p-pip'), miniBtn: $('p-mini'), mvBtn: $('p-multiview'),
     seekRow: $('seekRow'), track: $('p-track'), fill: $('p-fill'), buffer: $('p-buffer'),
     thumb: $('p-thumb'), tip: $('p-tip'),
     time: $('p-time'),
@@ -2943,6 +2945,7 @@
     els.sheetClose.innerHTML = SVG.close;
     els.pipBtn.innerHTML = SVG.pip;
     els.miniBtn.innerHTML = SVG.mini;
+    if (els.mvBtn) els.mvBtn.innerHTML = SVG.multiview;
     els.miniRestore.innerHTML = SVG.fullscreen;
     els.miniClose.innerHTML = SVG.close;
 
@@ -2973,6 +2976,39 @@
     els.pipBtn.onclick = togglePip;
     els.pipTopBtn.onclick = togglePip;
     els.miniBtn.onclick = () => (P.mini ? P._exitMini() : P._enterMini());
+    // Add to multi-view (top cluster, user order 2026-12-09; Mini
+    // moved to the bottom controls): queue the CURRENT match/channel
+    // — same { title, sub, resolve } item shape and queue flow as
+    // the card/row adds in app.js, so the 4-tile cap and its toast
+    // live in multiview.js and playback here is not interrupted.
+    // Resolve reuses the playing server's own resolve closure.
+    if (els.mvBtn) els.mvBtn.onclick = () => {
+      const ctx = P.ctx;
+      const stream = ctx && ctx.streams ? ctx.streams[ctx.streamIndex] : null;
+      if (!ctx || !stream || typeof stream.resolve !== 'function') {
+        P._toast('Nothing to add to multi-view yet.');
+        return;
+      }
+      if (!window.MultiView || typeof window.MultiView.add !== 'function') {
+        P._toast('Multi-view is not available yet.');
+        return;
+      }
+      try {
+        const r = window.MultiView.add({
+          title: ctx.title || 'Stream', sub: ctx.sub || '',
+          resolve: () => stream.resolve(),
+        }, { queue: true });
+        if (r !== false) {
+          const n = typeof window.MultiView.pendingCount === 'function'
+            ? window.MultiView.pendingCount() : null;
+          P._toast(n
+            ? 'Queued for multi-view (' + n + ') — tap the Multi-view pill to open it.'
+            : 'Queued for multi-view — tap the Multi-view pill to open it.');
+        }
+      } catch (err) {
+        P._toast('Could not add to multi-view: ' + (err && err.message ? err.message : err));
+      }
+    };
     els.miniRestore.onclick = () => P._exitMini();
     els.miniClose.onclick = () => P.close();
     els.muteBtn.onclick = () => {
@@ -3072,7 +3108,7 @@
     els.root.addEventListener('click', (e) => {
       if (!P.menuOpen) return;
       if (els.sheet.contains(e.target) || els.sheetPop.contains(e.target)) return;
-      if (e.target.closest && e.target.closest('#p-settings-top, #p-pip-top')) return;
+      if (e.target.closest && e.target.closest('#p-settings-top, #p-pip-top, #p-multiview')) return;
       e.stopPropagation();
       e.preventDefault();
       P.closeMenu();
@@ -3103,10 +3139,60 @@
       if (els.root.classList.contains('idle')) P._wake();
       else P._hideChrome(pos);
     };
+    // Touchpad tap (user report 2026-12-09: mouse click hid the
+    // chrome, laptop touchpad tap/click did not): do not rely on
+    // the compatibility click alone — a tap is detected on
+    // pointerdown/pointerup directly (short press, small drift),
+    // which covers touchpad tap-to-click, physical pad click,
+    // mouse and pen alike. The click that follows a handled tap
+    // is suppressed so it cannot toggle twice. A second pointer
+    // (two-finger gesture) or pointercancel kills the tap, and
+    // two-finger scroll stays a wheel event — untouched here.
+    let tapDown = null; // { id, x, y, t, target }
+    const activePointers = new Set();
+    let suppressClickUntil = 0;
     els.root.addEventListener('pointerdown', (e) => {
-      if (e.button === 0) P._downAt = Date.now();
+      if (e.button != null && e.button !== 0) return; // left / tap only
+      const id = e.pointerId != null ? e.pointerId : 'mouse';
+      activePointers.add(id);
+      P._downAt = Date.now();
+      if (activePointers.size > 1) { // two-finger gesture, not a tap
+        tapDown = null;
+        suppressClickUntil = Date.now() + 600;
+        return;
+      }
+      tapDown = { id, x: e.clientX || 0, y: e.clientY || 0, t: Date.now(), target: e.target };
+    });
+    els.root.addEventListener('pointerup', (e) => {
+      const id = e.pointerId != null ? e.pointerId : 'mouse';
+      activePointers.delete(id);
+      if (!tapDown || tapDown.id !== id) return;
+      const d = tapDown;
+      tapDown = null;
+      // A press on the picture owns its compatibility click even
+      // when rejected below (drag/hold) — the click must not
+      // toggle what the tap logic just refused.
+      if (isToggleTarget(d.target)) suppressClickUntil = Date.now() + 600;
+      if (Date.now() - d.t > 400) return; // hold, not a tap
+      // Touchpad taps drift a few px between down and up — 16px
+      // still separates a tap from a drag/scroll gesture.
+      if (Math.hypot((e.clientX || 0) - d.x, (e.clientY || 0) - d.y) > 16) return;
+      if (!isToggleTarget(d.target)) return; // control tap: click wakes
+      suppressClickUntil = Date.now() + 600;
+      // Double-tap: a pending single toggle is cancelled and the
+      // dblclick handler (fullscreen / seek) owns the gesture.
+      if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; return; }
+      const pos = { x: e.clientX || d.x, y: e.clientY || d.y };
+      clickTimer = setTimeout(() => { clickTimer = null; handleVideoClick(pos); }, 220);
+    });
+    els.root.addEventListener('pointercancel', (e) => {
+      const id = e.pointerId != null ? e.pointerId : 'mouse';
+      activePointers.delete(id);
+      if (tapDown && tapDown.id === id) tapDown = null;
     });
     els.root.addEventListener('click', (e) => {
+      tapDown = null; // press ended either way (synthetic clicks too)
+      if (Date.now() < suppressClickUntil) return; // tap already handled
       if (e.button != null && e.button !== 0) return; // left-click only
       if (!isToggleTarget(e.target)) { P._wake(); return; } // control click keeps chrome up
       // Hold guard measured AT the click: press duration only.
@@ -3210,8 +3296,11 @@
     // Idle cursor / control hiding. The pointer resting on the chrome itself
     // keeps it up — hiding the bar out from under the button being aimed at
     // is the one case where going quiet is worse than clutter.
-    els.root.addEventListener('mousemove', (e) => {
+    const onPointerMoveShow = (e) => {
       P._overChrome = !!(e.target.closest && e.target.closest('.p-top, .p-bottom, #pSheet, #pSheetPop'));
+      // Finger/button still down (tap drift, drag): not a free
+      // move — waking here would undo the tap toggle that follows.
+      if (tapDown) return;
       // Click-hidden chrome ignores jitter around the click point;
       // a deliberate move brings back title, LIVE, controls and
       // seekbar together. Idle-hidden chrome wakes on any move.
@@ -3219,6 +3308,13 @@
           && Math.hypot((e.clientX || 0) - P._clickHiddenAt.x,
                         (e.clientY || 0) - P._clickHiddenAt.y) <= 10) return;
       P._wake();
+    };
+    els.root.addEventListener('mousemove', onPointerMoveShow);
+    // Touchpad / pen movement also arrives as pointermove (free
+    // move only — buttons pressed means drag, handled above).
+    els.root.addEventListener('pointermove', (e) => {
+      if (e.buttons) return;
+      onPointerMoveShow(e);
     });
 
     // Capture phase, so the player's Escape is answered before any other

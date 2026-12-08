@@ -90,7 +90,7 @@ function loadPlayer() {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'player.js'), 'utf8'),
     sandbox, { filename: 'player.js' });
   const fire = (type, e) => (root._listeners[type] || []).forEach((fn) => fn(e));
-  return { P: sandbox.VertexPlayer, video, root, shell, fire, els };
+  return { P: sandbox.VertexPlayer, video, root, shell, fire, els, sandbox };
 }
 
 const clickAt = (h, target, x = 800, y = 450) => {
@@ -168,4 +168,78 @@ test('behind-live timeshift keeps its window position; VOD unchanged', () => {
   h.P._paintTime();
   assert.equal(h.els['p-fill'].style.width, '25%');
   assert.equal(h.els['p-thumb'].style.left, '25%');
+});
+
+const tapAt = (h, target, x = 800, y = 450, dx = 0, dy = 0) => {
+  h.fire('pointerdown', { button: 0, pointerId: 7, pointerType: 'touch', target, clientX: x, clientY: y });
+  h.fire('pointerup', { button: 0, pointerId: 7, pointerType: 'touch', target, clientX: x + dx, clientY: y + dy });
+  // Compatibility click follows a real tap — must not toggle twice.
+  h.fire('click', { button: 0, target, clientX: x + dx, clientY: y + dy });
+};
+
+test('touchpad tap hides chrome (pointerup tap, click suppressed); pointermove shows', async () => {
+  const h = loadPlayer();
+  tapAt(h, h.video, 800, 450, 6, 4); // tap drift within threshold
+  await sleep(300);
+  assert.equal(h.root.classList.contains('idle'), true, 'tap hides, no double toggle');
+  assert.equal(h.video.paused, false, 'tap never pauses');
+  h.fire('pointermove', { buttons: 0, target: h.video, clientX: 805, clientY: 453 });
+  assert.equal(h.root.classList.contains('idle'), true, 'jitter pointermove keeps hidden');
+  h.fire('pointermove', { buttons: 0, target: h.video, clientX: 950, clientY: 520 });
+  assert.equal(h.root.classList.contains('idle'), false, 'touchpad move shows chrome');
+});
+
+test('tap drift while finger down does not wake-then-retoggle', async () => {
+  const h = loadPlayer();
+  h.P._hideChrome({ x: 800, y: 450 });
+  h.fire('pointerdown', { button: 0, pointerId: 7, target: h.video, clientX: 800, clientY: 450 });
+  h.fire('pointermove', { buttons: 1, target: h.video, clientX: 900, clientY: 500 });
+  h.fire('mousemove', { target: h.video, clientX: 900, clientY: 500 });
+  assert.equal(h.root.classList.contains('idle'), true, 'move during press does not wake');
+  h.fire('pointerup', { button: 0, pointerId: 7, target: h.video, clientX: 806, clientY: 454 });
+  await sleep(300);
+  assert.equal(h.root.classList.contains('idle'), false, 'tap on hidden chrome shows it');
+});
+
+test('drag, hold and two-finger press do not toggle chrome', async () => {
+  const h = loadPlayer();
+  tapAt(h, h.video, 800, 450, 80, 0); // drag
+  await sleep(300);
+  assert.equal(h.root.classList.contains('idle'), false, 'drag does not hide');
+  h.fire('pointerdown', { button: 0, pointerId: 7, target: h.video, clientX: 800, clientY: 450 });
+  await sleep(500);
+  h.fire('pointerup', { button: 0, pointerId: 7, target: h.video, clientX: 800, clientY: 450 });
+  await sleep(300);
+  assert.equal(h.root.classList.contains('idle'), false, 'hold does not hide');
+  h.fire('pointerdown', { button: 0, pointerId: 7, target: h.video, clientX: 800, clientY: 450 });
+  h.fire('pointerdown', { button: 0, pointerId: 8, target: h.video, clientX: 820, clientY: 450 });
+  h.fire('pointerup', { button: 0, pointerId: 7, target: h.video, clientX: 800, clientY: 450 });
+  h.fire('pointerup', { button: 0, pointerId: 8, target: h.video, clientX: 820, clientY: 450 });
+  await sleep(300);
+  assert.equal(h.root.classList.contains('idle'), false, 'two-finger does not hide');
+});
+
+test('multi-view top / mini bottom swap: positions, labels, queue add', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.html'), 'utf8');
+  const top = html.slice(html.indexOf('p-top'), html.indexOf('p-bottom'));
+  const bottom = html.slice(html.indexOf('p-bottom'), html.indexOf('p-mini-bar'));
+  assert.match(top, /id="p-multiview"[^>]*aria-label="Add to multi-view"[^>]*title="Add to multi-view"/);
+  assert.doesNotMatch(top, /id="p-mini"/);
+  assert.match(bottom, /id="p-mini"[^>]*aria-label="Mini player"[^>]*title="Mini player"/);
+  assert.ok(bottom.indexOf('id="p-pip"') < bottom.indexOf('id="p-mini"'), 'mini in bottom-right cluster');
+  const h = loadPlayer();
+  let captured = null;
+  h.sandbox.MultiView = {
+    add: (item, opts) => { captured = { item, opts }; return true; },
+    pendingCount: () => 2,
+  };
+  h.P.ctx = {
+    title: 'Team A vs Team B', sub: 'UEFA Champions League', streamIndex: 0,
+    streams: [{ label: 'Server 1', resolve: async () => ({ proxy_url: 'x' }) }],
+  };
+  h.els['p-multiview'].onclick();
+  assert.equal(captured.item.title, 'Team A vs Team B');
+  assert.equal(captured.opts.queue, true);
+  assert.deepEqual(await captured.item.resolve(), { proxy_url: 'x' });
+  assert.match(h.els['p-toast'].textContent, /Queued for multi-view \(2\)/);
 });

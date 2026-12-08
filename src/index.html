@@ -640,7 +640,7 @@ window.__loadVendor = (function () {
     <video id="video" playsinline></video>
 
     <!-- In-player top bar (AniStation .p-top): back chevron, stacked
-         title + sub, Mini, PiP, settings gear. NO brand here — the
+         title + sub, Add to multi-view, PiP, settings gear. NO brand here — the
          logo + VertexTV name live only in the app title bar above
          (user order 2026-12-04; in fullscreen that bar hides, so no
          brand shows in the fullscreen player either). NO window
@@ -653,7 +653,7 @@ window.__loadVendor = (function () {
         <div class="p-title-row"><div class="p-title" id="p-title"></div><span id="p-live" class="live-badge" hidden>LIVE</span></div>
         <div class="p-sub" id="p-sub"></div>
       </div>
-      <button id="p-mini" class="p-btn" type="button" aria-label="Mini player"></button>
+      <button id="p-multiview" class="p-btn" type="button" aria-label="Add to multi-view" title="Add to multi-view"></button>
       <button id="p-pip-top" class="p-btn" type="button" aria-label="Picture in picture"></button>
       <button id="p-settings-top" class="p-btn" type="button" aria-label="Playback settings"></button>
     </div>
@@ -691,7 +691,7 @@ window.__loadVendor = (function () {
          current / duration label + full-width track (kept VISIBLE
          for live matches with a LIVE label; the track is just not
          seekable there) — then the controls row in AniStation order:
-         play, mute, always-visible volume slider, spacer, PiP,
+         play, mute, always-visible volume slider, spacer, PiP, Mini,
          aspect pill (fullscreen only), fullscreen. No ±10s buttons
          (seek is double-click sides / arrow keys), no glass pill. -->
     <div class="p-chrome p-bottom">
@@ -705,6 +705,7 @@ window.__loadVendor = (function () {
         <input id="p-vol" class="p-vol" type="range" min="0" max="100" value="100" aria-label="Volume">
         <span class="spacer"></span>
         <button id="p-pip" class="p-btn" type="button" aria-label="Picture in picture"></button>
+        <button id="p-mini" class="p-btn" type="button" aria-label="Mini player" title="Mini player"></button>
         <!-- Aspect ratio pill (AniStation): text label, fullscreen only,
              hidden windowed by applyAspect(). -->
         <button id="p-aspect" class="p-btn p-aspect hidden" type="button" aria-label="Aspect ratio">16:10</button>
