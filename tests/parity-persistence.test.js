@@ -48,9 +48,9 @@ test('Scores always VertexTV + league grouping; RVX aspect modes', () => {
   assert.match(app, /Scores always/);
   assert.match(app, /score-group-head/);
   assert.doesNotMatch(app, /loadScores[\s\S]{0,200}no Durbar Sportz scores/);
-  assert.match(player, /ASPECTS = \['Fit', 'Stretch', 'Crop'/);
+  assert.match(player, /ASPECTS = \['Fit Screen', 'Stretch', 'Crop'/);
   const css = read('src/styles.css');
-  assert.match(css, /data-aspect="Fit"[\s\S]*?object-fit: contain/);
+  assert.match(css, /data-aspect="Fit Screen"[\s\S]*?object-fit: contain/);
   assert.match(css, /data-aspect="Stretch"[\s\S]*?object-fit: fill/);
   assert.match(css, /data-aspect="Crop"[\s\S]*?object-fit: cover/);
 });

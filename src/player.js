@@ -144,9 +144,12 @@
       }
     } catch { /* private mode */ }
   }
-  // Aspect ratios (AniStation v0.5.2, player.js:91): 16:10 is the
-  // default AND the first step of the cycle — fullscreen only.
-  const ASPECTS = ['Fit', 'Stretch', 'Crop', '16:10', '16:9', '4:3', '21:9', '1:1', '5:4']; // RVX modes first (Android parity), then presets
+  // RVX aspect modes (user order 2026-12-10): Fit Screen default
+  // (whole video, no cut), Stretch, Crop (the ONLY mode that cuts),
+  // then ratio presets — each preset is a box inside the screen and
+  // the video fits whole inside it (contain, no cut/zoom).
+  const ASPECTS = ['Fit Screen', 'Stretch', 'Crop', '4:3', '16:9', '16:10', '21:9', '32:9', '1:1', '2.35:1', '2.39:1'];
+  const normAspect = (v) => ASPECTS.includes(v) ? v : 'Fit Screen'; // migrates old Fit/5:4 prefs
   // Speed chips: the VLC key steps (0.25x / 0.1x) reach 2.5x, 3x, 4x, so
   // the sheet lists them too — the chips and the keys stay in step.
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
@@ -286,7 +289,7 @@
     qualityPref: 'auto',  // app setting: auto | 1080 | 720 | 480
     forceLow: false,      // app setting
     speed: prefs().speed || 1,
-    aspectRatio: prefs().aspectRatio || '16:10',
+    aspectRatio: normAspect(prefs().aspectRatio),
     menuOpen: false, // settings SHEET open (AniStation sheetOpen)
     _popKind: null, // which submenu box (#pSheetPop) is open, if any
     _fsOn: false, // our own fullscreen flag (AniStation fsOn) — see _toggleFullscreen
@@ -422,15 +425,11 @@
     return !els.root.hidden && !P.mini && !P._mvAdopted;
   };
 
-  // A-key aspect ratio (AniStation v0.5.2, player.js:672-691).
-  // Fullscreen only: windowed A does nothing, the aspect button is
-  // hidden, and the player always stays 16:10 windowed. The video
-  // element itself is resized (per-ratio CSS under #player-root.fs),
-  // not just the wrap — the old wrap-only approach never moved the
-  // picture under the fullscreen UA sheet. 16:9 is the exception:
-  // contain, not cover (no scorebug crop).
+  // Aspect: fullscreen only (windowed always Fit Screen). Button
+  // click / A-key cycles modes one by one WITHOUT opening settings;
+  // toast names the mode. Settings row list stays as the picker.
   P._applyAspect = function () {
-    const r = P._fsOn ? (P.aspectRatio || '16:10') : '16:10';
+    const r = P._fsOn ? normAspect(P.aspectRatio) : 'Fit Screen';
     els.root.dataset.aspect = r;
     els.root.classList.toggle('fs', P._fsOn);
     if (els.aspectBtn) {
@@ -447,12 +446,12 @@
 
   P._cycleAspect = function () {
     if (!P._fsOn) return; // windowed: A does nothing
-    const cur = P.aspectRatio || '16:10';
+    const cur = normAspect(P.aspectRatio);
     const next = ASPECTS[(ASPECTS.indexOf(cur) + 1) % ASPECTS.length];
     P.aspectRatio = next;
     savePrefs({ aspectRatio: next });
     P._applyAspect();
-    P._toast('Aspect ratio ' + next);
+    P._toast(next);
     if (P.menuOpen) P._renderMenu();
   };
 
@@ -2707,7 +2706,7 @@
         P.speed === s, 'data-sp="' + s + '"')).join('');
     } else if (kind === 'aspect') {
       html = ASPECTS.map((r) => P._popOpt(r, '',
-        (P.aspectRatio || '16:10') === r, 'data-ar="' + r + '"')).join('');
+        normAspect(P.aspectRatio) === r, 'data-ar="' + r + '"')).join('');
     }
     pop.innerHTML = html;
     pop.querySelectorAll('[data-q]').forEach((b) => b.onclick = () => {
@@ -2810,7 +2809,7 @@
       ((cur && cur.label) || 'Auto') + (curOffline ? ' (Offline)' : ''), 'server');
     // Aspect ratio — fullscreen ONLY (AniStation v0.4.2): windowed A
     // does nothing and the row is hidden, like the button.
-    if (P._fsOn) html += P._setRow(SVG.fullscreen, 'Aspect ratio', P.aspectRatio || '16:10', 'aspect');
+    if (P._fsOn) html += P._setRow(SVG.fullscreen, 'Aspect ratio', normAspect(P.aspectRatio), 'aspect');
     html += P._setRow(SVG.clock, 'Playback speed', fmtSpeed(P.speed), 'speed');
     // Keyboard shortcuts — collapsed by default; the header toggles
     // the list in place, state persists in localStorage so a re-render
@@ -3500,7 +3499,7 @@
     els.settingsBtn.innerHTML = SVG.gear;
     els.pipTopBtn.innerHTML = SVG.pip;
     els.fullBtn.innerHTML = SVG.fullscreen;
-    els.aspectBtn.textContent = P.aspectRatio || '16:10';
+    els.aspectBtn.textContent = normAspect(P.aspectRatio);
     els.sheetClose.innerHTML = SVG.close;
     els.pipBtn.innerHTML = SVG.pip;
     els.miniBtn.innerHTML = SVG.mini;
