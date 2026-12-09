@@ -1,5 +1,7 @@
-/* VertexTV — AniStation theme (v0.5.4 design system port).
-   Black/white monochrome, no brand accent: selected chips / tabs /
+/* VertexTV — AniStation theme (v0.5.4 design system port) +
+   Android v1.0.8 colour system (design I, user pick 2026-12-10):
+   brand blue accent, blue-gradient hero, league badges, coloured
+   crest fallbacks. Text tokens stay theme-owned for contrast. selected chips / tabs /
    segmented / primary buttons are the inverted pill, the sidebar
    active row is a quiet raised card. Semantic colour only — red
    (#FF2D55) for LIVE / focus / progress, green for airing scores,
@@ -20,6 +22,7 @@
   --card: #1C1C1E; --card2: #2C2C2E;
   --text: #F5F5F7; --muted: #9A9AA0; --line: rgba(255,255,255,.09);
   --accent: #FFFFFF; --accent-text: #000000;
+  --brand: #40A4E8; --brand-ink: #FFFFFF; --brand-soft: rgba(64,164,232,.16);
   --green: #22C55E; --red: #FF2D55; --live: #FF2D55; --amber: #FFD60A;
   --pill: #FFFFFF; --pill-text: #000000; --pill-dark: #2C2C2E;
   --danger: #FF453A;
@@ -57,6 +60,7 @@
   --card: #FFFFFF; --card2: #E8E8ED;
   --text: #1D1D1F; --muted: #6E6E73; --line: rgba(0,0,0,.09);
   --accent: #1D1D1F; --accent-text: #FFFFFF;
+  --brand: #0B78C2; --brand-ink: #FFFFFF; --brand-soft: rgba(11,120,194,.12);
   --green: #1F9D4D; --amber: #B8860B;
   --pill: #1D1D1F; --pill-text: #FFFFFF; --pill-dark: #E8E8ED;
   --danger: #D70015;
@@ -151,6 +155,7 @@ a { color: var(--text); }
 :root[data-theme="light"] .brand-logo-light { display: block; }
 :root[data-theme="light"] .brand-logo-dark { display: none; }
 .brand-name { font-size: 14px; font-weight: 800; letter-spacing: 0; color: var(--text); }
+.brand-tv { color: var(--brand); }
 /* Back / forward / refresh IN the title bar (user correction
    2026-12-09), horizontally above the All sports chips:
    left = sidebar width + main left padding + centring offset
@@ -234,13 +239,13 @@ a { color: var(--text); }
 .source-switch { position: relative; }
 .source-btn {
   display: flex; align-items: center; gap: 12px; width: 100%;
-  background: var(--card); border: 1px solid var(--line); color: var(--text);
+  background: #0B78C2; border: 1px solid transparent; color: #FFFFFF; font-weight: 700;
   padding: 11px 12px; border-radius: 12px; font-size: 15px; font-weight: 700;
   text-align: left; white-space: nowrap; box-shadow: var(--card-shadow);
 }
-.source-btn:hover { background: var(--card2); }
+.source-btn:hover { filter: brightness(1.08); }
 .source-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.source-chev { flex: 0 0 auto; color: var(--muted); transition: transform var(--fast) var(--ease); }
+.source-chev { flex: 0 0 auto; color: #FFFFFF; transition: transform var(--fast) var(--ease); }
 .source-btn[aria-expanded="true"] .source-chev { transform: rotate(180deg); }
 .source-menu {
   position: fixed; z-index: 170; min-width: 220px; padding: 8px;
@@ -259,7 +264,7 @@ a { color: var(--text); }
   flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%;
   border: 1.5px solid var(--muted); background: transparent;
 }
-.source-menu-item.active .source-dot { background: var(--text); border-color: var(--text); }
+.source-menu-item.active .source-dot { background: var(--brand); border-color: var(--brand); }
 body.sidebar-collapsed .source-btn { justify-content: center; padding: 11px 0; }
 body.sidebar-collapsed .source-btn .nav-lbl,
 body.sidebar-collapsed .source-chev { display: none; }
@@ -365,34 +370,27 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .hero-card {
   --league-tint: 262;
   display: flex; flex-direction: column; gap: 14px; text-align: left;
-  padding: 20px 22px; border-radius: 20px; color: #fff; width: 100%;
-  border: 1px solid hsla(var(--league-tint), 70%, 72%, .35);
-  background:
-    linear-gradient(155deg, hsla(var(--league-tint), 62%, 42%, .88), hsla(var(--league-tint), 58%, 24%, .92)),
-    var(--card);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 10px 28px rgba(0,0,0,.28);
-  /* No backdrop-filter: the tint gradient is ~90% opaque over the
-     solid page background, so blurring what is behind it changes
-     nothing visible — it only forces a backdrop readback + blur
-     on every scroll frame while the hero row is on screen.
-     Glass stays on the floating layer (toast / sheets / menus). */
+  padding: 20px 22px; border-radius: 24px; color: #fff; width: 100%;
+  border: 1px solid rgba(64,164,232,.35);
+  background: linear-gradient(140deg, #0a54a0 0%, #123a6b 55%, #0c1c33 100%);
+  box-shadow: 0 10px 28px rgba(0,0,0,.28);
   transition: transform var(--fast) var(--ease), border-color var(--fast) var(--ease);
 }
-.hero-card:hover { transform: translateY(-2px); border-color: hsla(var(--league-tint), 80%, 80%, .55); }
+.hero-card:hover { transform: translateY(-2px); border-color: rgba(64,164,232,.65); }
 .hero-card.is-offline { filter: saturate(.35); }
 .hero-top { display: flex; align-items: center; gap: 10px; }
 /* Kebab pushed to the card's right edge (user order 2026-12-09):
    negative right margin eats most of the 22px card padding. */
 .hero-top .card-kebab-slot { margin-left: auto; margin-right: -14px; margin-top: -6px; }
-.hero-top .mc-live { color: #FF8FA8; }
-.hero-top .live-dot { background: #FF8FA8; }
-.hero-clock { color: rgba(255,255,255,.85); font-weight: 700; font-size: 12.5px; }
+.hero-top .mc-live { background: var(--live); color: #fff; padding: 5px 11px; border-radius: 999px; font-size: 11px; letter-spacing: .6px; }
+.hero-top .live-dot { background: #fff; }
+.hero-clock { color: #ffd60a; font-weight: 700; font-size: 13px; }
 .hero-teams { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .hero-team { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .hero-crest { width: 36px; height: 36px; object-fit: cover; border-radius: 50%; background: rgba(255,255,255,.16); flex: none; }
 .hero-crest.logo-fallback {
   display: inline-flex; align-items: center; justify-content: center;
-  font-weight: 800; font-size: 16px; color: #fff;
+  font-weight: 800; font-size: 16px; color: #fff; border: 2px solid rgba(255,255,255,.18);
 }
 .hero-name { font-size: 21px; font-weight: 800; line-height: 1.2; }
 .hero-team [data-hero-slot] { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
@@ -407,12 +405,13 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   background: #fff; color: #111; font-weight: 800; font-size: 14px;
   padding: 9px 18px; border-radius: 999px;
 }
-.hero-league { color: rgba(255,255,255,.82); font-size: 12.5px; font-weight: 600; }
+.hero-league { color: #bfe0f7; font-size: 12px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; }
 :root[data-theme="light"] .hero-card {
-  background:
-    linear-gradient(155deg, hsla(var(--league-tint), 58%, 46%, .94), hsla(var(--league-tint), 54%, 32%, .96)),
-    var(--card);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 10px 24px rgba(0,0,0,.16);
+  /* Same dark-blue gradient as dark/Android: white hero text stays
+     readable on the light page (user flagged invisible light text). */
+  background: linear-gradient(140deg, #0a54a0 0%, #123a6b 55%, #0c1c33 100%);
+  color: #fff;
+  box-shadow: 0 10px 24px rgba(12,28,51,.25);
 }
 @media (max-width: 1080px) { .hero-row { grid-template-columns: 1fr; } }
 
@@ -428,6 +427,7 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   padding: 0 4px 10px; font-weight: 800; font-size: 15px; letter-spacing: 0.1px;
 }
 .t-logo { width: 22px; height: 22px; object-fit: contain; }
+.league-badge { color: #fff; padding: 4px 11px; border-radius: 999px; font-size: 13px; font-weight: 800; }
 .t-count { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 600; }
 .t-viewall {
   display: block; margin: 10px 4px 0 auto; padding: 6px 4px;
@@ -458,7 +458,7 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
 .mc-crest { width: 28px; height: 28px; object-fit: cover; border-radius: 50%; background: var(--card2); flex: none; }
 .mc-crest.logo-fallback {
   display: inline-flex; align-items: center; justify-content: center;
-  font-weight: 800; font-size: 13px; color: var(--muted);
+  font-weight: 800; font-size: 13px; color: #fff; border: 2px solid rgba(255,255,255,.18);
 }
 .team-name { font-weight: 700; font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mc-right { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 0; }

@@ -1125,15 +1125,23 @@ function paintFavMark(el, on) {
 // (it can present as an emoji; no-emoji rule).
 const PLAY_SVG = '<svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true" style="vertical-align:-1px"><path d="M8 5.14v13.72c0 .8.87 1.3 1.56.88l10.5-6.86a1.04 1.04 0 0 0 0-1.76L9.56 4.26A1.04 1.04 0 0 0 8 5.14z"/></svg>';
 
+// Android v1.0.8 crest colour: stable name hash hue.
+function crestHue(text) {
+  let h = 0;
+  const n = String(text || '?');
+  for (let i = 0; i < n.length; i++) h = (h * 31 + n.charCodeAt(i)) % 360;
+  return h;
+}
 function teamLogo(team, cls) {
   const name = (team && team.name) || '?';
   const letter = esc(name.trim().charAt(0).toUpperCase() || '?');
   const logo = team && team.logo;
+  const fbStyle = ` style="background:hsl(${crestHue(name)},55%,38%)"`;
   if (logo) {
     const dim = cls === 'hero-crest' ? ' width="36" height="36"' : cls === 'mc-crest' ? ' width="28" height="28"' : '';
-    return `<img class="${cls}" src="${esc(logo)}" alt=""${dim} loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;${cls} logo-fallback&quot;>${letter}</span>'">`;
+    return `<img class="${cls}" src="${esc(logo)}" alt=""${dim} loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;${cls} logo-fallback&quot;${fbStyle.replace(/"/g, '&quot;')}>${letter}</span>'">`;
   }
-  return `<span class="${cls} logo-fallback">${letter}</span>`;
+  return `<span class="${cls} logo-fallback"${fbStyle}>${letter}</span>`;
 }
 
 // Favourite toggle in place: flip every rendered favourite marker
@@ -4263,7 +4271,7 @@ function renderEvents() {
     const logo = g.logo
       ? `<img class="t-logo" src="${esc(g.logo)}" alt="" width="22" height="22" loading="lazy" decoding="async" onerror="this.remove()">`
       : '';
-    gh.innerHTML = `<div class="t-head">${logo}<span class="t-name">${esc(name)}</span><span class="t-count">${g.items.length} match${g.items.length === 1 ? '' : 'es'}</span></div>`;
+    gh.innerHTML = `<div class="t-head">${logo}<span class="t-name league-badge" style="background:hsl(${crestHue(name)},45%,30%)">${esc(name)}</span><span class="t-count">${g.items.length} match${g.items.length === 1 ? '' : 'es'}</span></div>`;
     const rowsEl = document.createElement('div');
     rowsEl.className = 'event-rows';
     const expanded = state.expandedGroups.has(name);

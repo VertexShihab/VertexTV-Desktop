@@ -47,7 +47,7 @@ test('D3 markup: switch above Settings in the sidebar foot', () => {
 
 test('D3 CSS: menu above (fixed, unclippable), dot marks active, collapsed icon-only', () => {
   assert.match(css, /\.source-menu \{[^}]*position: fixed/);
-  assert.match(css, /\.source-menu-item\.active \.source-dot \{[^}]*background: var\(--text\)/);
+  assert.match(css, /\.source-menu-item\.active \.source-dot \{[^}]*background: var\(--brand\)/);
   assert.match(css, /body\.sidebar-collapsed \.source-btn \.nav-lbl,\s*\nbody\.sidebar-collapsed \.source-chev \{ display: none; \}/);
   assert.match(css, /body\.sidebar-collapsed \.source-btn \{ justify-content: center/);
 });
