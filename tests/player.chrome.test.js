@@ -155,8 +155,11 @@ test('behind-live timeshift keeps its window position; VOD unchanged', () => {
   const h = loadPlayer();
   h.P.ctx = { isLive: true };
   h.video.duration = Infinity;
+  // DVR seekbar window is capped at 5 minutes behind the live
+  // position (2000): displayed window 1700..2000, so 1850 is the
+  // midpoint. (Was the full 1000 s seekable span before the cap.)
   h.video.seekable = { length: 1, start: () => 1000, end: () => 2000 };
-  h.video.currentTime = 1500;
+  h.video.currentTime = 1850;
   h.P._behindLive = true;
   h.P._paintTime();
   assert.equal(h.els['p-fill'].style.width, '50%');

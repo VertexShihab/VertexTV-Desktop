@@ -325,3 +325,44 @@ test('recovery window caps total time even with attempts left', async () => {
   await sleep(30);
   assert.equal(calls.error, 1, 'window expiry surfaces the overlay on repeat attempts');
 });
+
+test('autoPick: race winner attaches; manual pick and resort tried-set preserved', async () => {
+  const { P } = loadPlayer();
+  const mk = (label, latencyMs) => ({
+    label, sub: '', available: true, health: 'online', latencyMs,
+    resolve: async () => ({ proxy_url: 'http://127.0.0.1:9/x.mp4', kind: 'mp4' }),
+  });
+  const slow = mk('Slow 480p', 900);
+  const fast = mk('Fast 1080p', 200);
+  const mid = mk('Mid 720p', 400);
+  await P.open({
+    title: 't', sub: '', isLive: true, key: 'k1',
+    streams: [slow, fast, mid], streamIndex: 0,
+    autoPick: () => new Promise((r) => setTimeout(() => r(fast), 10)),
+  });
+  assert.equal(P.ctx.streams[P.ctx.streamIndex], fast,
+    'attach waits bounded for the race winner, not feed order');
+  // Resort: order by score, current preserved, tried remapped.
+  P._failoverTried = new Set([P.ctx.streams.indexOf(slow)]);
+  P.resortStreams();
+  assert.equal(P.ctx.streams[P.ctx.streamIndex], fast, 'current preserved');
+  assert.equal(P.ctx.streams[0], fast);
+  assert.ok(P._failoverTried.has(P.ctx.streams.indexOf(slow)),
+    'tried set follows the object across re-sort');
+  assert.equal(P._nextAvailableStream(P.ctx.streamIndex),
+    P.ctx.streams.indexOf(mid), 'failover skips tried, picks next best');
+  // Manual switch during the autoPick wait beats the race.
+  const a = mk('A 480p', 900);
+  const b = mk('B 1080p', 100);
+  const c = mk('C 720p', 500);
+  const opening = P.open({
+    title: 't', sub: '', isLive: true, key: 'k2',
+    streams: [a, b, c], streamIndex: 0,
+    autoPick: () => new Promise((r) => setTimeout(() => r(b), 30)),
+  });
+  await sleep(5);
+  P.ctx.streamIndex = 2; // what the settings switch handler sets
+  P._manualPick = true;
+  await opening;
+  assert.equal(P.ctx.streamIndex, 2, 'manual switch preserved over race');
+});

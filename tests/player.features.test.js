@@ -170,38 +170,47 @@ function liveCtx(P, extra) {
 
 /* ------------------------------ buffer presets ------------------------------ */
 
-test('HLS buffer presets: balanced is the v0.4.2 config exactly', async () => {
+test('HLS buffer presets: balanced is the Sportzfy v32 class mapping', async () => {
   const { P, sandbox, store } = loadPlayer();
   const hls = fakeHls(sandbox);
   liveCtx(P);
+  const common = {
+    backBufferLength: 300, startLevel: -1, capLevelToPlayerSize: true,
+    abrBandWidthFactor: 0.9, abrBandWidthUpFactor: 0.75,
+    fragLoadingMaxRetry: 6, lowLatencyMode: false,
+  };
   await P._attachHls('u1', 1);
-  eq(hls.instances[0].config,
-    { maxBufferLength: 30, liveSyncDurationCount: 3, fragLoadingTimeOut: 15000 });
+  eq(hls.instances[0].config, { ...common,
+    maxBufferLength: 60, maxMaxBufferLength: 120,
+    maxBufferSize: 90 * 1000 * 1000, liveSyncDuration: 16, fragLoadingTimeOut: 15000 });
   store.set('vertex.bufferPref', 'low');
   await P._attachHls('u2', 1);
-  eq(hls.instances[1].config,
-    { maxBufferLength: 10, maxMaxBufferLength: 20, liveSyncDurationCount: 2, fragLoadingTimeOut: 15000 });
+  eq(hls.instances[1].config, { ...common,
+    maxBufferLength: 15, maxMaxBufferLength: 30,
+    maxBufferSize: 30 * 1000 * 1000, liveSyncDuration: 10, fragLoadingTimeOut: 15000 });
   store.set('vertex.bufferPref', 'high');
   await P._attachHls('u3', 1);
-  eq(hls.instances[2].config,
-    { maxBufferLength: 60, maxMaxBufferLength: 120, liveSyncDurationCount: 5, fragLoadingTimeOut: 15000 });
+  eq(hls.instances[2].config, { ...common,
+    maxBufferLength: 90, maxMaxBufferLength: 180,
+    maxBufferSize: 120 * 1000 * 1000, liveSyncDuration: 24, fragLoadingTimeOut: 15000 });
   store.set('vertex.bufferPref', 'nonsense');
   assert.equal(P._bufferPref(), 'balanced', 'unknown pref falls back to balanced');
 });
 
-test('DASH buffer presets: balanced is the v0.4.2 settings exactly', async () => {
+test('DASH buffer presets: balanced liveDelay 16, top buffer 50', async () => {
   const { P, sandbox, store } = loadPlayer();
   const dash = fakeDash(sandbox);
   liveCtx(P);
   await P._attachDash('u1', 1, null);
   eq(dash.settings[0], {
     streaming: {
-      delay: { liveDelay: 12 },
-      buffer: { bufferTimeAtTopQuality: 30, bufferTimeDefault: 18 },
+      delay: { liveDelay: 16 },
+      buffer: { bufferTimeAtTopQuality: 50, bufferTimeDefault: 30 },
       liveCatchup: { enabled: true },
       abr: { initialBitrate: { video: 1000, audio: 128 } },
     },
   });
+  assert.equal(P._liveDelayS, 16, 'live-position maths follows the attached delay');
   store.set('vertex.bufferPref', 'high');
   await P._attachDash('u2', 1, null);
   assert.equal(dash.settings[1].streaming.delay.liveDelay, 20);
@@ -209,9 +218,9 @@ test('DASH buffer presets: balanced is the v0.4.2 settings exactly', async () =>
     { bufferTimeAtTopQuality: 60, bufferTimeDefault: 40 });
   store.set('vertex.bufferPref', 'low');
   await P._attachDash('u3', 1, null);
-  assert.equal(dash.settings[2].streaming.delay.liveDelay, 6);
+  assert.equal(dash.settings[2].streaming.delay.liveDelay, 8);
   eq(dash.settings[2].streaming.buffer,
-    { bufferTimeAtTopQuality: 12, bufferTimeDefault: 8 });
+    { bufferTimeAtTopQuality: 15, bufferTimeDefault: 10 });
 });
 
 test('mpegts buffer presets: balanced passes no config, low/high resize the stash', async () => {
@@ -238,8 +247,9 @@ test('setBufferPref persists, normalises, and nudges a running DASH/HLS buffer',
   assert.equal(store.get('vertex.bufferPref'), 'high');
   eq(dashSettings[0].streaming.buffer,
     { bufferTimeAtTopQuality: 60, bufferTimeDefault: 40 });
-  assert.equal(P.hls.config.maxBufferLength, 60);
-  assert.equal(P.hls.config.maxMaxBufferLength, 120);
+  assert.equal(P.hls.config.maxBufferLength, 90);
+  assert.equal(P.hls.config.maxMaxBufferLength, 180);
+  assert.equal(P.hls.config.backBufferLength, 300);
   assert.equal(P.setBufferPref('bogus'), 'balanced');
   assert.equal(store.get('vertex.bufferPref'), 'balanced');
 });
@@ -574,9 +584,14 @@ test('watchdog: playing behind live is not a stall; trip 2 never resyncs timeshi
 
 test('_seekTo: VOD clamp; live window-relative seek enters/leaves timeshift', () => {
   const { P, video } = timeshiftSetup();
+  // VOD clamp needs a VOD context: on a live context a finite
+  // duration is the playlist length and _seekTo uses the DVR
+  // window scale instead (player.dvr.test.js).
+  P.ctx.isLive = false;
   video.duration = 600;
   P._seekTo(9999);
   assert.equal(video.currentTime, 600);
+  P.ctx.isLive = true;
   video.duration = NaN;
   P._seekTo(220); // window 1000..1300, live position 1280 -> target 1220
   assert.equal(video.currentTime, 1220);

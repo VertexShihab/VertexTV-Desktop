@@ -153,28 +153,48 @@
   const SPEED_MIN = 0.25, SPEED_MAX = 4, SPEED_STEP = 0.25, SPEED_FINE = 0.1;
 
   // Buffer-size preference (Settings > Buffer size, localStorage
-  // 'vertex.bufferPref': low | balanced | high). BALANCED IS THE
-  // v0.4.2 CONFIG EXACTLY for every engine — HLS { maxBufferLength: 30,
-  // liveSyncDurationCount: 3 }, DASH liveDelay 12 / buffer 30+18,
-  // mpegts with NO config object at all (null below). Low trades
-  // cushion for a faster start / closer live edge; High trades start
-  // latency for a deeper cushion on slow connections. Read at attach
-  // time (P._bufferPref), so a settings change applies to the next
-  // stream; P.setBufferPref also nudges a running DASH/HLS buffer.
+  // 'vertex.bufferPref': low | balanced | high). BALANCED is the
+  // Sportzfy v32 class mapping (inferred constants from analysis,
+  // not exact): ~50 s-class buffer, live offset in the low teens,
+  // no low-latency chase. HLS: maxBufferLength 60 capped by
+  // maxMaxBufferLength 120 and maxBufferSize 90 MB, backBufferLength
+  // 300 so the 5-minute DVR window stays buffered behind the
+  // playhead, liveSyncDuration 16 s, startLevel -1 (auto),
+  // capLevelToPlayerSize, ABR bandwidth factors 0.9 / 0.75,
+  // fragLoadingMaxRetry 6, lowLatencyMode off (regular HLS, no
+  // part-chasing). DASH: liveDelay 16, bufferTimeAtTopQuality 50.
+  // Low trades cushion for a closer live edge; High trades start
+  // latency for a deeper cushion. The DVR/ABR keys are common to
+  // every preset — buffer preference must not silently kill the
+  // seekbar window. Read at attach time (P._bufferPref), so a
+  // settings change applies to the next stream; P.setBufferPref
+  // also nudges a running DASH/HLS buffer.
   const BUFFER_PREF_KEY = 'vertex.bufferPref';
+  const HLS_COMMON = {
+    backBufferLength: 300, // DVR window retention behind playhead
+    startLevel: -1, // auto start level
+    capLevelToPlayerSize: true,
+    abrBandWidthFactor: 0.9,
+    abrBandWidthUpFactor: 0.75,
+    fragLoadingMaxRetry: 6,
+    lowLatencyMode: false, // no low-latency chase
+  };
   const BUFFER_PRESETS = {
     low: {
-      hls: { maxBufferLength: 10, maxMaxBufferLength: 20, liveSyncDurationCount: 2 },
-      dash: { liveDelay: 6, bufferTimeAtTopQuality: 12, bufferTimeDefault: 8 },
+      hls: { ...HLS_COMMON, maxBufferLength: 15, maxMaxBufferLength: 30,
+        maxBufferSize: 30 * 1000 * 1000, liveSyncDuration: 10 },
+      dash: { liveDelay: 8, bufferTimeAtTopQuality: 15, bufferTimeDefault: 10 },
       mpegts: { enableStashBuffer: true, stashInitialSize: 128 * 1024 },
     },
     balanced: {
-      hls: { maxBufferLength: 30, liveSyncDurationCount: 3 },
-      dash: { liveDelay: 12, bufferTimeAtTopQuality: 30, bufferTimeDefault: 18 },
+      hls: { ...HLS_COMMON, maxBufferLength: 60, maxMaxBufferLength: 120,
+        maxBufferSize: 90 * 1000 * 1000, liveSyncDuration: 16 },
+      dash: { liveDelay: 16, bufferTimeAtTopQuality: 50, bufferTimeDefault: 30 },
       mpegts: null, // no config argument: the v0.4.2 createPlayer call
     },
     high: {
-      hls: { maxBufferLength: 60, maxMaxBufferLength: 120, liveSyncDurationCount: 5 },
+      hls: { ...HLS_COMMON, maxBufferLength: 90, maxMaxBufferLength: 180,
+        maxBufferSize: 120 * 1000 * 1000, liveSyncDuration: 24 },
       dash: { liveDelay: 20, bufferTimeAtTopQuality: 60, bufferTimeDefault: 40 },
       mpegts: { enableStashBuffer: true, stashInitialSize: 1024 * 1024 },
     },
@@ -182,6 +202,14 @@
   // Timeshift: resuming this close to the live position is not
   // "behind live" in any way the user can see — just play on.
   const BEHIND_LIVE_MIN_S = 4;
+  // Sportzfy-style DVR seekbar: the live track shows at most the
+  // last 5 minutes of the stream's DVR/timeshift window (HLS
+  // playlist window / DASH timeShiftBufferDepth, via _dvrWindow).
+  // A server whose window holds less shows that smaller window
+  // honestly; under DVR_MIN_S there is nothing useful to seek in,
+  // so the track stays pinned at the live edge, disabled.
+  const DVR_WINDOW_S = 300;
+  const DVR_MIN_S = 10;
   const ZAP_DIGIT_WINDOW_MS = 1500; // digit-entry window for channel numbers
 
   const fmt = (s) => {
@@ -190,6 +218,15 @@
     const m = Math.floor((s % 3600) / 60);
     const sec = Math.floor(s % 60);
     return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
+  };
+
+  // Zero-padded mm:ss for the DVR seekbar labels ("-02:30 / 05:00":
+  // behind-live offset over the displayed window length).
+  const fmtClock = (s) => {
+    if (!isFinite(s) || s < 0) s = 0;
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    return String(m).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
   };
 
   function prefs() {
@@ -319,6 +356,7 @@
     _zapTimer: null,       // digit-entry window timer
     _pausePoint: null,     // { t } live position where the user paused (timeshift)
     _behindLive: false,    // playing behind the live position on purpose (timeshift)
+    _dvrSupported: null,   // last DVR seekbar state painted (null = repaint on next paint)
     _behindPaintedS: -1,   // last behind-live second painted (avoid per-frame text writes)
     _badgeDims: '',        // last videoWidth x videoHeight the quality badge painted
     _paintQueued: false,   // a rAF-coalesced _paintTime is already scheduled
@@ -469,6 +507,7 @@
     P._gen++;
     const gen = P._gen;
     P.ctx = { ...ctx, streamIndex: ctx.streamIndex || 0 };
+    P._manualPick = false;
     P._failoverTried = new Set();
     P.qualityPick = null;
     P._tpSamples = [];
@@ -514,6 +553,26 @@
     P._paintMute();
     P._paintFullscreen();
     P._startWatchdog();
+    // Fastest-server auto-pick (app.js race): the shell is already
+    // visible with its spinner; only the attach waits, bounded at
+    // 900 ms, for the race winner. A manual server switch during
+    // the wait wins over the race; no winner in time (upstream
+    // down / all servers failing) attaches the initial pick and
+    // failover/error handling proceeds honestly.
+    if (ctx.autoPick && P.ctx.streams && P.ctx.streams.length > 1) {
+      try {
+        const pickP = typeof ctx.autoPick === 'function' ? ctx.autoPick() : ctx.autoPick;
+        const winner = await Promise.race([
+          Promise.resolve(pickP).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 900)),
+        ]);
+        if (gen === P._gen && !P._manualPick && winner) {
+          const wi = P.ctx.streams.indexOf(winner);
+          if (wi >= 0 && winner.available !== false) P.ctx.streamIndex = wi;
+        }
+      } catch (_) { /* race is best-effort; initial pick stands */ }
+      if (gen !== P._gen) return; // closed while racing
+    }
     await P._loadStream(gen);
     if (gen !== P._gen) return; // closed while loading
     P._wake();
@@ -965,7 +1024,7 @@
           stream.failReason = raw.slice(0, 60) || 'resolve failed';
       // A hard block proves this server offline right now; other
       // failures keep the prior verdict (inconclusive).
-      if (/\b403\b|\b404\b|forbidden|not found/i.test(raw)) stream.health = 'offline';
+      if (/\b403\b|\b404\b|\b451\b|forbidden|not found/i.test(raw)) stream.health = 'offline';
         }
         if (P._isProgressing()) {
           // Old stream still playing: a failed re-resolve must not
@@ -1096,8 +1155,11 @@
     const v = els.video;
     if (_pHidden() || P._mvSuspended) return;
     // Behind-live indicator keeps counting while paused behind live
-    // (timeupdate stops when paused; this 2 s tick does not).
+    // (timeupdate stops when paused; this 2 s tick does not). The
+    // live seekbar repaints here too: the DVR window slides (and
+    // can grow past the seekable minimum) while paused.
     if (P._behindLive) P._paintBehindLive();
+    if (P.ctx && P.ctx.isLive && !P.scrubbing) P._paintTime();
     // `ended` on a live stream is the same dead-stream state as the
     // EOF self-pause (mpegts.js sets both as the buffer drains) —
     // it must reach the backstop below, not early-return past it.
@@ -1418,16 +1480,44 @@
   P.resortStreams = function () {
     if (!P.ctx || !P.ctx.streams) return;
     const cur = P.ctx.streams[P.ctx.streamIndex];
+    // Failover-tried is index-based: remember the OBJECTS so the
+    // re-sort cannot resurrect a tried server or skip an untried
+    // one. Current (possibly manual) selection is preserved.
+    const triedObjs = new Set([...(P._failoverTried || [])]
+      .map((i) => P.ctx.streams[i]).filter(Boolean));
     const rank = (o) => (o.available === false ? 3
       : o.health === 'offline' ? 2 : o.latencyMs != null ? 0 : 1);
+    // Same quality-adjusted score as the app.js race, so failover
+    // order matches the order the winner was picked in.
+    const score = (o) => {
+      if (o.latencyMs == null) return Infinity;
+      const t = (o.label || '') + ' ' + (o.sub || '');
+      const m = t.match(/\b(2160|1440|1080|720|480|360)\s*p?\b/i);
+      const h = m ? Number(m[1]) : /\b(fhd|full\s*hd)\b/i.test(t) ? 1080
+        : /\bhd\b/i.test(t) ? 720 : /\bsd\b/i.test(t) ? 480 : 0;
+      let f = 0.97;
+      if (P.forceLow) f = h && h <= 480 ? 0.8 : h >= 1080 ? 1.3 : h === 720 ? 1.1 : 1;
+      else if (P.qualityPref && P.qualityPref !== 'auto') {
+        const want = parseInt(P.qualityPref, 10);
+        f = h === want ? 0.78 : h && h < want ? 0.94 : h > want ? 1.08 : 0.97;
+      } else if (h >= 1080) f = 0.88;
+      else if (h === 720) f = 0.94;
+      else if (h && h <= 480) f = 1;
+      return o.latencyMs * f;
+    };
     P.ctx.streams.sort((a, b) => {
       const ra = rank(a);
       const rb = rank(b);
       if (ra !== rb) return ra - rb;
+      const sa = score(a);
+      const sb = score(b);
+      if (sa !== sb) return sa - sb;
       if (a.latencyMs == null || b.latencyMs == null) return 0;
       return a.latencyMs - b.latencyMs;
     });
     P.ctx.streamIndex = Math.max(0, P.ctx.streams.indexOf(cur));
+    P._failoverTried = new Set([...triedObjs]
+      .map((o) => P.ctx.streams.indexOf(o)).filter((i) => i >= 0));
     P._renderMenu();
     P._mvNotify('servers');
   };
@@ -1477,7 +1567,7 @@
       stream.failReason = raw.slice(0, 60) || 'resolve failed';
       // A hard block proves this server offline right now; other
       // failures keep the prior verdict (inconclusive).
-      if (/\b403\b|\b404\b|forbidden|not found/i.test(raw)) stream.health = 'offline';
+      if (/\b403\b|\b404\b|\b451\b|forbidden|not found/i.test(raw)) stream.health = 'offline';
       if (gen !== P._gen || _pHidden()) return; // closed/switched while resolving
       P._loadInFlight = false;
       // Fail over to the next AVAILABLE server in picker order before
@@ -1546,6 +1636,30 @@
     P._showErrorWith(title, body);
   };
 
+  // ABR seed from the server race, when the race measured real
+  // throughput for the winning server (bits/s on the stream
+  // object). Today's race measures manifest latency only and
+  // cancels the body, so no throughput exists to seed from —
+  // latency is NOT converted into an invented bandwidth; the
+  // engine default estimate stands until a race throughput lands
+  // on the stream (throughputBps / bandwidthEstimate).
+  P._raceAbrEstimate = function () {
+    const stream = P.ctx && P.ctx.streams ? P.ctx.streams[P.ctx.streamIndex] : null;
+    if (!stream) return null;
+    const bps = stream.throughputBps || stream.bandwidthEstimate || stream._throughputBps;
+    if (!isFinite(bps) || bps <= 0) return null;
+    return Math.max(200000, Math.min(50000000, Math.round(bps)));
+  };
+
+  // DASH starting rung: the race seed when measured (kbps, the
+  // unit dash.js initialBitrate wants), else the long-standing
+  // 1000 kbps start.
+  P._dashInitialVideoKbps = function () {
+    const seed = P._raceAbrEstimate();
+    if (!seed) return 1000;
+    return Math.max(200, Math.min(20000, Math.round(seed / 1000)));
+  };
+
   P._attachHls = async function (url, gen) {
     // Vendor lazy-load: the engine script may not be in the page yet.
     // Generation + attach-sequence guard the await — a close or a
@@ -1562,9 +1676,14 @@
       // fragLoadingTimeOut is a real hls.js 1.6.x key (default 20 s):
       // a hung fragment fails fast at ~15 s so hls.js retries / drops
       // a level instead of hanging the loader. Other timeouts stay at
-      // their defaults (manifest/level 10 s). Buffer keys come from
-      // the Settings preset; balanced is the v0.4.2 pair exactly.
-      const hls = new Hls({ ...BUFFER_PRESETS[P._bufferPref()].hls, fragLoadingTimeOut: 15000 });
+      // their defaults (manifest/level 10 s). Buffer/ABR keys come
+      // from the Settings preset (balanced = Sportzfy class, see
+      // BUFFER_PRESETS); a measured race throughput, when present,
+      // seeds the ABR estimate (_raceAbrEstimate).
+      const hlsConfig = { ...BUFFER_PRESETS[P._bufferPref()].hls, fragLoadingTimeOut: 15000 };
+      const abrSeed = P._raceAbrEstimate();
+      if (abrSeed) hlsConfig.abrEwmaDefaultEstimate = abrSeed;
+      const hls = new Hls(hlsConfig);
       P.hls = hls;
       hls.loadSource(url);
       hls.attachMedia(v);
@@ -1675,14 +1794,16 @@
     }
     // Buffer/ABR tuning (BUFFERING-DIAGNOSIS.md §2). updateSettings MUST
     // run before initialize — every name below was verified against the
-    // vendored dash.js 5.x bundle. 12 s live delay is ~6 segments of
-    // cushion; live catch-up pulls the player back to the edge after a
+    // vendored dash.js 5.x bundle. Balanced liveDelay 16 s is the
+    // Sportzfy-class low-teens offset; live catch-up pulls the
+    // player back to the edge after a
     // stall instead of drifting further behind. There is NO
     // `stableBufferTime` in dash.js 5.x — do not add it, it is a dead
     // setting here.
     if (typeof player.updateSettings === 'function') {
-      // Buffer keys from the Settings preset; balanced is the v0.4.2
-      // liveDelay 12 / buffer 30+18 exactly. liveCatchup starts ON
+      // Buffer keys from the Settings preset; balanced is the
+      // Sportzfy class (liveDelay 16, top buffer 50). liveCatchup
+      // starts ON
       // and is switched off only while the user is timeshifted
       // behind live (P._setBehindLive) so it cannot drag the
       // playhead back to the edge.
@@ -1694,7 +1815,7 @@
             delay: { liveDelay: preset.liveDelay },
             buffer: { bufferTimeAtTopQuality: preset.bufferTimeAtTopQuality, bufferTimeDefault: preset.bufferTimeDefault },
             liveCatchup: { enabled: true },
-            abr: { initialBitrate: { video: 1000, audio: 128 } },
+            abr: { initialBitrate: { video: P._dashInitialVideoKbps(), audio: 128 } },
           },
         });
       } catch (_) { /* defaults stand if a setting name ever drifts */ }
@@ -1996,6 +2117,27 @@
     els.fullBtn.innerHTML = P._fsOn ? SVG.exitFullscreen : SVG.fullscreen;
   };
 
+  // DVR seekbar state on the existing track: enabled (class dvr)
+  // only when the current server's window supports seeking; a
+  // live server without one is honestly disabled (class no-dvr,
+  // aria-disabled) with the thumb
+  // pinned at the live edge. VOD is always seekable. Painted only
+  // on a state flip — _paintTime runs per timeupdate.
+  P._paintSeekState = function (dvr, live) {
+    const supported = live ? !!dvr : true;
+    if (P._dvrSupported === supported) return;
+    P._dvrSupported = supported;
+    if (!els.track || !els.track.classList) return;
+    els.track.classList.toggle('dvr', supported && live);
+    els.track.classList.toggle('no-dvr', !supported);
+    if (typeof els.track.setAttribute === 'function') {
+      els.track.setAttribute('aria-disabled', supported ? 'false' : 'true');
+      els.track.setAttribute('aria-label', live
+        ? (supported ? 'Seek within the live DVR window' : 'Live, seeking unavailable on this server')
+        : 'Seek');
+    }
+  };
+
   P._paintTime = function () {
     const v = els.video;
     if (P.pendingSeek != null) {
@@ -2004,29 +2146,43 @@
       P.pendingSeek = null;
     }
     if (P.scrubbing) return;
-    // One label, AniStation paintTime: `current / duration`; live has
-    // no duration, so the label reads LIVE (the seek row stays visible
-    // for live — P-03). Timeshifted behind live it reads the offset
-    // instead and the track shows the position inside the seekable
-    // (DVR) window, so the row finally means something on live.
-    const live = !isFinite(v.duration) || !!(P.ctx && P.ctx.isLive);
-    if (live && P._behindLive) {
-      const win = P._liveWindow();
-      const behind = P._behindSeconds();
-      els.time.textContent = '-' + fmt(behind) + ' behind live';
-      const span = win ? P._livePosition(win) - win.start : 0;
-      const ratio = span > 0 ? Math.max(0, Math.min(1, (v.currentTime - win.start) / span)) : 0;
+    // One label, AniStation paintTime: `current / duration`. Live
+    // reads LIVE at the edge and the offset while timeshifted
+    // behind it; the track is the DVR window (up to 5 minutes,
+    // _dvrWindow) with the live position pinned at the far right,
+    // so at live the thumb sits at 100% exactly as the old
+    // non-seekable track did. A server with no usable window keeps
+    // that pinned, disabled state — no fake seek. ctx.isLive
+    // decides, not duration: some engines report a finite duration
+    // for live (EVENT playlists, rolling MSE windows).
+    const live = !!(P.ctx && P.ctx.isLive) || !isFinite(v.duration);
+    if (live) {
+      const dvr = (P.ctx && P.ctx.isLive) ? P._dvrWindow() : null;
+      P._paintSeekState(dvr, true);
+      let ratio = 1; // at the live edge: pinned far right
+      if (P._behindLive) {
+        els.time.textContent = '-' + fmtClock(P._behindSeconds())
+          + (dvr ? ' / ' + fmtClock(dvr.span) : '') + ' behind live';
+        if (dvr) {
+          ratio = Math.max(0, Math.min(1, (v.currentTime - dvr.start) / dvr.span));
+        } else {
+          // Behind live but the window shrank under the minimum
+          // (or expired): keep the raw-window position if one
+          // still exists rather than snapping to an edge.
+          const win = P._liveWindow();
+          const span = win ? P._livePosition(win) - win.start : 0;
+          ratio = span > 0 ? Math.max(0, Math.min(1, (v.currentTime - win.start) / span)) : 0;
+        }
+      } else {
+        els.time.textContent = 'LIVE';
+      }
       els.fill.style.width = (ratio * 100) + '%';
       els.thumb.style.left = (ratio * 100) + '%';
       return;
     }
-    els.time.textContent = live ? 'LIVE' : fmt(v.currentTime) + ' / ' + fmt(v.duration);
-    // Non-seekable live sits AT the live edge: thumb + progress
-    // pinned to the far right. (currentTime / Infinity is 0,
-    // which parked the thumb at the far left on live streams.)
-    // Behind-live timeshift above keeps its window position;
-    // VOD keeps currentTime / duration.
-    const ratio = live ? 1 : (v.duration ? v.currentTime / v.duration : 0);
+    P._paintSeekState(null, false);
+    els.time.textContent = fmt(v.currentTime) + ' / ' + fmt(v.duration);
+    const ratio = v.duration ? v.currentTime / v.duration : 0;
     els.fill.style.width = (ratio * 100) + '%';
     els.thumb.style.left = (ratio * 100) + '%';
   };
@@ -2044,10 +2200,16 @@
 
   P._paintBuffer = function () {
     const v = els.video;
-    // Live at the edge: the buffered bar spans the whole track
-    // too (buffered.end / Infinity would paint 0%).
-    if ((!isFinite(v.duration) || !!(P.ctx && P.ctx.isLive)) && !P._behindLive) {
-      els.buffer.style.width = '100%';
+    if ((P.ctx && P.ctx.isLive) || !isFinite(v.duration)) {
+      // Live: buffered end inside the DVR window scale. At the
+      // live edge the buffer reaches past the live position, so
+      // this clamps to the full track; without a DVR window the
+      // bar spans the whole track too (buffered.end / Infinity
+      // would paint 0%).
+      const dvr = (P.ctx && P.ctx.isLive) ? P._dvrWindow() : null;
+      if (!dvr) { els.buffer.style.width = '100%'; return; }
+      const ratio = Math.max(0, Math.min(1, (P._bufEnd() - dvr.start) / dvr.span));
+      els.buffer.style.width = (ratio * 100) + '%';
       return;
     }
     if (!v.duration || !v.buffered.length) return;
@@ -2071,23 +2233,38 @@
 
   P.nudge = function (delta) {
     const v = els.video;
-    if (!isFinite(v.duration)) {
-      // Live at the edge: nothing to seek in (unchanged). Timeshifted
-      // behind live, the seekable window IS seekable — Left/Right and
-      // the media seek keys move inside it, clamped to the window
-      // start and the live position (never past it into unbuffered
-      // future). Catching up to the live position ends timeshift.
-      if (!P._behindLive) return;
-      const win = P._liveWindow();
+    if (P.ctx && P.ctx.isLive) {
+      // Live DVR: Left/Right and the media seek keys move inside
+      // the DVR window, from the live edge too (seeking back
+      // enters timeshift). Clamped to the window start and the
+      // live position — never past it into unbuffered future.
+      // Catching up to the live position ends timeshift. No
+      // window (raw TS, non-DVR server): no fake seek. Already
+      // behind live with a shrunken window, forward nudges still
+      // walk back to live on the raw window.
+      if (P.mpegts) return;
+      const dvr = P._dvrWindow();
+      if (!dvr && !P._behindLive) return;
+      const win = dvr || P._liveWindow();
       if (!win) return;
-      const livePos = P._livePosition(win);
-      v.currentTime = Math.max(win.start, Math.min(livePos, v.currentTime + delta));
+      const livePos = dvr ? dvr.end : P._livePosition(win);
+      const cur = v.currentTime || 0;
+      // Behind beyond the displayed window (long pause): the
+      // floor is the playhead itself, so Left never jumps
+      // FORWARD to the window start.
+      const floor = Math.min(dvr ? dvr.start : win.start, cur);
+      const target = Math.max(floor, Math.min(livePos, cur + delta));
+      if (target === cur) return; // at live / at the floor: nothing moved
+      v.currentTime = target;
+      if (v.paused) P._pausePoint = { t: target };
       P._flash(delta > 0 ? 'right' : 'left', delta > 0 ? '+' + delta + 's' : delta + 's');
-      if (livePos - v.currentTime < 2) P._setBehindLive(false);
-      else P._paintBehindLive();
+      const behind = livePos - target >= BEHIND_LIVE_MIN_S;
+      if (behind !== P._behindLive) P._setBehindLive(behind);
+      else { P._paintBehindLive(); P._paintTime(); }
       P._rebaselineWatchdog(); // a deliberate seek is not a stall jump
       return;
     }
+    if (!isFinite(v.duration)) return;
     v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + delta));
     P._flash(delta > 0 ? 'right' : 'left', delta > 0 ? '+' + delta + 's' : delta + 's');
   };
@@ -2346,6 +2523,7 @@
     if (s.available === false) return false;
     if (i === P.ctx.streamIndex) return true;
     P.ctx.streamIndex = i;
+    P._manualPick = true; // manual switch beats any late race
     P._failoverTried = new Set();
     P._loadStream(P._gen);
     return true;
@@ -2701,7 +2879,7 @@
   // Settings wiring entry point. Persists the choice and applies it
   // to the NEXT attach for every engine; a running DASH/HLS buffer is
   // also nudged live (buffer sizes only — liveDelay /
-  // liveSyncDurationCount position targets move on next attach, so
+  // liveSyncDuration position targets move on next attach, so
   // changing the setting never seeks the picture). Returns the
   // normalised preference actually stored.
   P.setBufferPref = function (pref) {
@@ -2720,6 +2898,8 @@
       try {
         P.hls.config.maxBufferLength = preset.hls.maxBufferLength;
         if (preset.hls.maxMaxBufferLength) P.hls.config.maxMaxBufferLength = preset.hls.maxMaxBufferLength;
+        if (preset.hls.maxBufferSize) P.hls.config.maxBufferSize = preset.hls.maxBufferSize;
+        if (preset.hls.backBufferLength) P.hls.config.backBufferLength = preset.hls.backBufferLength;
       } catch (_) { /* next attach still applies it */ }
     }
     return pref;
@@ -2824,16 +3004,26 @@
     if (_pHidden() || !P.ctx) return;
     const v = els.video;
     let duration, position;
-    if (isFinite(v.duration) && v.duration > 0) {
+    if (P.ctx.isLive) {
+      // Live: the DVR window scale (capped at 5 minutes, same as
+      // the seekbar and _seekTo). No usable window: report the
+      // raw window if one exists, else nothing — the OS scrubber
+      // must not offer a seek the stream cannot honour.
+      const dvr = P._dvrWindow();
+      if (dvr) {
+        duration = dvr.span;
+        position = (v.currentTime || 0) - dvr.start;
+      } else {
+        const win = P._liveWindow();
+        if (!win) return;
+        duration = P._livePosition(win) - win.start;
+        position = (v.currentTime || 0) - win.start;
+        if (!(duration > 0)) return;
+      }
+    } else if (isFinite(v.duration) && v.duration > 0) {
       duration = v.duration;
       position = v.currentTime || 0;
-    } else {
-      const win = P._liveWindow();
-      if (!win) return;
-      duration = P._livePosition(win) - win.start;
-      position = (v.currentTime || 0) - win.start;
-      if (!(duration > 0)) return;
-    }
+    } else return;
     const now = Date.now();
     if (!force && now - P._mediaPosAt < 1000) return;
     P._mediaPosAt = now;
@@ -2987,17 +3177,106 @@
      filling the stash/MSE buffer exactly as before and resume
      plays from the buffered position. No indicator, no breakage. */
 
-  // The element's seekable range, or null when there is no usable
-  // window (TS, pre-manifest, degenerate ranges).
+  // HLS playlist window from hls.js level details (the parsed
+  // manifest): first fragment start to last fragment end, in the
+  // element timeline (the same timeline liveSyncPosition uses).
+  // Null for missing/degenerate details. This is the server's real
+  // DVR depth — the element seekable range under MSE only reports
+  // the buffered tail, which would hide most of the window.
+  P._hlsManifestWindow = function (details) {
+    try {
+      const frags = details && details.fragments;
+      if (!frags || !frags.length) return null;
+      const first = frags[0];
+      const last = frags[frags.length - 1];
+      if (!isFinite(first.start) || !isFinite(last.start)
+          || !isFinite(last.duration) || last.duration <= 0) return null;
+      const start = first.start;
+      const end = last.start + last.duration;
+      if (end <= start) return null;
+      return { start, end };
+    } catch (_) { return null; }
+  };
+
+  // The stream's raw DVR/timeshift window, or null when there is
+  // no usable window (TS, pre-manifest, degenerate ranges).
+  // HLS reads the manifest window from the current level's
+  // details; DASH and native HLS expose theirs through the
+  // element seekable range (dash.js maps the MPD
+  // timeShiftBufferDepth onto it; dash.js 5.x has no DVR API).
   P._liveWindow = function () {
     const v = els.video;
+    if (P.hls && P.hls.levels && P.hls.levels.length) {
+      const cur = P.hls.levels[P.hls.currentLevel];
+      let win = cur ? P._hlsManifestWindow(cur.details) : null;
+      if (!win) {
+        for (const level of P.hls.levels) {
+          win = level && P._hlsManifestWindow(level.details);
+          if (win) break;
+        }
+      }
+      // Timeline sanity: liveSyncPosition must sit in/near the
+      // manifest window. A details timeline that disagrees with
+      // the element (discontinuity rebase) is discarded in favour
+      // of the seekable range rather than painting a wrong window.
+      if (win && (!isFinite(P.hls.liveSyncPosition)
+          || (P.hls.liveSyncPosition >= win.start - 120
+            && P.hls.liveSyncPosition <= win.end + 120))) {
+        return { start: win.start, end: win.end, source: 'hls-manifest' };
+      }
+    }
     try {
       if (!v.seekable || !v.seekable.length) return null;
       const start = v.seekable.start(0);
       const end = v.seekable.end(v.seekable.length - 1);
       if (!isFinite(start) || !isFinite(end) || end <= start) return null;
-      return { start, end };
+      return { start, end, source: 'seekable' };
     } catch (_) { return null; }
+  };
+
+  // The seekbar's DVR window for the CURRENT server: the raw
+  // window capped to the last DVR_WINDOW_S (5 minutes) behind the
+  // live position, recalculated on every read so a server switch
+  // (or a sliding playlist) is reflected immediately. Null when
+  // seeking is not honestly supported: VOD, raw TS, no window
+  // yet, or a window holding less than DVR_MIN_S behind live.
+  // { start, end: live position, span, rawStart, rawEnd, source,
+  //   capped } — end is the live position, the track's right edge.
+  P._dvrWindow = function () {
+    if (!P.ctx || !P.ctx.isLive || P.mpegts) return null;
+    const win = P._liveWindow();
+    if (!win) return null;
+    const livePos = P._livePosition(win);
+    const start = Math.max(win.start, livePos - DVR_WINDOW_S);
+    const span = livePos - start;
+    if (span < DVR_MIN_S) return null;
+    return {
+      start, end: livePos, span,
+      rawStart: win.start, rawEnd: win.end, source: win.source,
+      capped: start > win.start,
+    };
+  };
+
+  // Scrub the DVR track: ratio 0..1 across the window, clamped;
+  // landing within BEHIND_LIVE_MIN_S of the live position snaps
+  // to live (the right edge IS the return-to-live control).
+  // Returns the seek target, or false when unsupported.
+  P._dvrSeekToRatio = function (ratio) {
+    const dvr = P._dvrWindow();
+    if (!dvr || !isFinite(ratio)) return false;
+    const r = Math.max(0, Math.min(1, ratio));
+    let target = dvr.start + r * dvr.span;
+    const behind = dvr.end - target >= BEHIND_LIVE_MIN_S;
+    if (!behind) target = dvr.end;
+    const v = els.video;
+    P.pendingSeek = target;
+    clearTimeout(P._seekGuard);
+    P._seekGuard = setTimeout(() => { P.pendingSeek = null; P._paintTime(); }, 5000);
+    v.currentTime = target;
+    if (v.paused) P._pausePoint = { t: target };
+    P._setBehindLive(behind);
+    P._rebaselineWatchdog(); // a deliberate seek is not a stall jump
+    return target;
   };
 
   // Where "live" playback sits inside the window: hls.js knows its
@@ -3042,9 +3321,21 @@
     P._pausePoint = null;
     P._behindPaintedS = -1;
     P._liveDelayS = 0;
+    P._dvrSupported = null; // force the seekbar state to repaint
     if (els.liveBadge) els.liveBadge.textContent = 'LIVE';
     P._paintBehindLive();
-    P._paintTime(); // clear any '-x behind live' seek-row label
+    if (P.ctx && P.ctx.isLive) {
+      // Open / server switch: the previous server's DVR window
+      // must not stay painted over the new one. Pin at the live
+      // edge, disabled, until the new stream's own window is
+      // measured on its first paints (timeupdate / watchdog).
+      els.time.textContent = 'LIVE';
+      els.fill.style.width = '100%';
+      els.thumb.style.left = '100%';
+        P._paintSeekState(null, true);
+    } else {
+      P._paintTime(); // clear any '-x behind live' seek-row label
+    }
   };
 
   P._timeshiftPause = function () {
@@ -3119,25 +3410,33 @@
     }
   };
 
-  // Absolute seek for the mediaSession seekto action. VOD: element
-  // timeline. Live: window-relative (the scale _mediaSyncPosition
-  // reports), clamped to [window start, live position]; scrubbing
-  // back from the OS overlay enters timeshift, scrubbing to the end
-  // returns to live. Raw TS has no window: ignored.
+  // Absolute seek for the mediaSession seekto action. Live:
+  // seconds into the DVR window (the scale _mediaSyncPosition
+  // reports), clamped to the window; scrubbing back enters
+  // timeshift, scrubbing to the end returns to live. Raw TS /
+  // no window: ignored. VOD: element timeline. ctx.isLive
+  // decides first — a finite duration on live is the playlist
+  // length, not a VOD timeline.
   P._seekTo = function (t) {
     const v = els.video;
-    if (isFinite(v.duration) && v.duration > 0) {
-      v.currentTime = Math.max(0, Math.min(v.duration, t));
+    if (P.ctx && P.ctx.isLive) {
+      if (P.mpegts || !isFinite(t)) return;
+      const dvr = P._dvrWindow();
+      if (dvr) { P._dvrSeekToRatio(t / dvr.span); return; }
+      if (!P._behindLive) return; // no window: no fake seek
+      const win = P._liveWindow();
+      if (!win) return;
+      const livePos = P._livePosition(win);
+      const target = Math.max(win.start, Math.min(livePos, win.start + t));
+      v.currentTime = target;
+      if (v.paused) P._pausePoint = { t: target };
+      P._setBehindLive(livePos - target >= BEHIND_LIVE_MIN_S);
+      P._rebaselineWatchdog();
       return;
     }
-    if (!P.ctx || !P.ctx.isLive || P.mpegts) return;
-    const win = P._liveWindow();
-    if (!win) return;
-    const livePos = P._livePosition(win);
-    const target = Math.max(win.start, Math.min(livePos, win.start + t));
-    v.currentTime = target;
-    P._setBehindLive(livePos - target >= BEHIND_LIVE_MIN_S);
-    P._rebaselineWatchdog();
+    if (isFinite(v.duration) && v.duration > 0) {
+      v.currentTime = Math.max(0, Math.min(v.duration, t));
+    }
   };
 
   // Deliberate position changes (user resume, timeshift seek, Go
@@ -3563,38 +3862,64 @@
     // nothing in the player now; the browser menu stays suppressed
     // only where the video handlers need it — nowhere.)
 
+    // Hover tip: VOD shows the target time; live DVR shows the
+    // behind-live offset at that point (LIVE at the right edge);
+    // live without a DVR window shows nothing — no fake seek.
+    const dvrTip = (dvr, ratio) => {
+      const behind = (1 - ratio) * dvr.span;
+      return behind < BEHIND_LIVE_MIN_S ? 'LIVE' : '-' + fmtClock(behind);
+    };
     els.track.addEventListener('mousemove', (e) => {
-      if (P.scrubbing || !isFinite(v.duration)) return;
+      if (P.scrubbing) return;
       const ratio = P._seekRatio(e);
-      els.tip.textContent = fmt(ratio * (v.duration || 0));
+      if (P.ctx && P.ctx.isLive) {
+        const dvr = P._dvrWindow();
+        if (!dvr) { els.tip.classList.remove('on'); return; }
+        els.tip.textContent = dvrTip(dvr, ratio);
+      } else {
+        if (!isFinite(v.duration)) return;
+        els.tip.textContent = fmt(ratio * (v.duration || 0));
+      }
       els.tip.style.left = (ratio * 100) + '%';
       els.tip.classList.add('on');
     });
     els.track.addEventListener('mouseleave', () => { if (!P.scrubbing) els.tip.classList.remove('on'); });
     // Seek (AniStation track-pointer pattern): pointerdown on the
-    // track → document pointermove / pointerup, pendingSeek + 5 s
-    // seekGuard. Live has no duration, so the track is display-only
-    // there — pointerdown on it does nothing.
+    // track -> document pointermove / pointerup, pendingSeek + 5 s
+    // seekGuard. Live scrubs inside the DVR window when the
+    // current server supports one (right edge = return to live);
+    // without a window the track is display-only and pointerdown
+    // does nothing.
     els.track.addEventListener('pointerdown', (e) => {
-      if (!isFinite(v.duration)) return;
+      const live = !!(P.ctx && P.ctx.isLive);
+      const dvr = live ? P._dvrWindow() : null;
+      if (live && !dvr) return;
+      if (!live && !isFinite(v.duration)) return;
       P._beginScrub();
-      const ratio = P._seekRatio(e);
-      els.fill.style.width = (ratio * 100) + '%';
-      els.thumb.style.left = (ratio * 100) + '%';
-      els.time.textContent = fmt(ratio * (v.duration || 0)) + ' / ' + fmt(v.duration);
-      const move = (ev) => {
-        const rr = P._seekRatio(ev);
-        els.fill.style.width = (rr * 100) + '%';
-        els.thumb.style.left = (rr * 100) + '%';
-        els.tip.textContent = fmt(rr * (v.duration || 0));
-        els.tip.style.left = (rr * 100) + '%';
+      const paintScrub = (ratio) => {
+        els.fill.style.width = (ratio * 100) + '%';
+        els.thumb.style.left = (ratio * 100) + '%';
+        els.tip.textContent = live ? dvrTip(dvr, ratio) : fmt(ratio * (v.duration || 0));
+        els.tip.style.left = (ratio * 100) + '%';
+        els.time.textContent = live
+          ? (dvrTip(dvr, ratio) === 'LIVE' ? 'LIVE'
+            : dvrTip(dvr, ratio) + ' / ' + fmtClock(dvr.span) + ' behind live')
+          : fmt(ratio * (v.duration || 0)) + ' / ' + fmt(v.duration);
       };
+      paintScrub(P._seekRatio(e));
+      const move = (ev) => paintScrub(P._seekRatio(ev));
       const up = (ev) => {
         document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
         P.scrubbing = false;
         els.track.classList.remove('drag');
         els.tip.classList.remove('on');
+        if (live) {
+          // Window recalculated at release: the playlist slid
+          // during the drag, the ratio is what the user picked.
+          if (P._dvrSeekToRatio(P._seekRatio(ev)) === false) P._paintTime();
+          return;
+        }
         if (!v.duration) return;
         const t = P._seekRatio(ev) * v.duration;
         P.pendingSeek = t;

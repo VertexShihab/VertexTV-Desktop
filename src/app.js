@@ -167,7 +167,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.20');
+      return Promise.resolve('0.4.21');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -340,7 +340,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.20', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.21', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -539,7 +539,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.20',
+  version: '0.4.21',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -1082,6 +1082,7 @@ function shortFailReason(e) {
   if (/widevine/i.test(m)) return 'needs Widevine DRM';
   if (/clearkey/i.test(m)) return 'protected, no keys';
   if (/timed? ?out/i.test(m)) return 'timed out';
+  if (/\b451\b/.test(m)) return 'unavailable (451)';
   if (/403|forbidden/i.test(m)) return 'blocked (403)';
   if (/404|not found/i.test(m)) return 'not found (404)';
   return (m || 'resolve failed').slice(0, 60);
@@ -3439,10 +3440,15 @@ function openPlayerEntry(play) {
   setZapContext(play.zap || null);
   if (P.setQualityPref) P.setQualityPref(state.qualityPref, state.forceLow);
   applyBufferPref();
+  // One-shot fastest-server auto-pick: consumed on first open so
+  // Forward re-opens the server the user ended on (manual switch
+  // preserved), never re-races over their choice.
+  const autoPick = play.autoPick || null;
+  play.autoPick = null;
   P.open({
     title: play.title, sub: play.sub, isLive: play.isLive,
     streams: play.streams, streamIndex: play.index || 0,
-    reconnect: !!play.reconnect, key: play.key,
+    reconnect: !!play.reconnect, key: play.key, autoPick,
   });
 }
 
@@ -3707,7 +3713,7 @@ window.VertexFeatures = {
   normalizeHealth, aggregateHealth, healthChipState, cardOfflineFor,
   healthEntryFor, latEntryStale, noteStreamHealth, ingestLatResult,
   measureLatency, latencyProbeOrder, latBadgeHtml, sortOptionsByLatency, pickPlayableIndex,
-  channelOptions, buildEventOptions, raceStreams,
+  channelOptions, buildEventOptions, raceStreams, optionScore, optionQualityHeight,
   eventMultiViewItem, channelMultiViewItem, customMultiViewItem,
   switchSource, syncSourceUi, openSourceMenu, closeSourceMenu,
   isSourceMenuOpen, sourceName, clearSourceCaches, mockInvoke,
@@ -4332,14 +4338,54 @@ async function loadEvents(force) {
 // --- stream picker + playback -----------------------------------------------
 
 // --- fastest-play race -----------------------------------------------------
-// Rank is measured LATENCY (resolve + manifest first-byte), never feed
-// order. The race runs the first 3 available servers concurrently with
-// a 5 s cap: the first to yield a manifest wins and plays immediately,
-// the rest keep running in the background so their latencies still land
-// for the picker and for failover order. A server with no measurement
-// yet shows no latency value — never a fake number.
-const RACE_CAP_MS = 5000;
-const RACE_SERVERS = 3;
+// Rank is measured LATENCY (resolve + manifest first-byte) adjusted
+// for the quality the server advertises and the user's quality
+// preference — never feed order. Bounded parallel: up to 4 available
+// servers concurrently, 3.5 s cap. The first manifest starts a short
+// 200 ms grace window so a near-as-fast higher-quality (or
+// preference-matching) server can still win; the rest keep running
+// in the background so their latencies still land for the settings
+// server list and for failover order. The player shell opens
+// instantly and only the attach waits (bounded, see player autoPick)
+// for this winner. A server with no measurement yet shows no
+// latency value — never a fake number.
+const RACE_CAP_MS = 3500;
+const RACE_SERVERS = 4;
+const RACE_GRACE_MS = 200;
+
+// Advertised height from the server label/type ("1080p", "FHD",
+// "HD", "SD"), 0 when the feed does not say. Only a ranking hint —
+// the engine still ABR-selects the real level after attach.
+function optionQualityHeight(o) {
+  const t = ((o && o.label) || '') + ' ' + ((o && o.sub) || '');
+  const m = t.match(/\b(2160|1440|1080|720|480|360)\s*p?\b/i);
+  if (m) return Number(m[1]);
+  if (/\b(4k|uhd)\b/i.test(t)) return 2160;
+  if (/\b(fhd|full\s*hd)\b/i.test(t)) return 1080;
+  if (/\bhd\b/i.test(t)) return 720;
+  if (/\bsd\b/i.test(t)) return 480;
+  return 0;
+}
+
+// Effective score (lower wins): raw latency scaled by quality fit.
+// Auto mildly prefers higher quality at near-equal latency; an
+// explicit preference strongly prefers an exact match; Force Low
+// prefers low rungs (they buffer least). Raw latencyMs is untouched
+// so the settings list / Fastest badge stay truthful.
+function optionScore(o) {
+  if (!o || o.latencyMs == null) return Infinity;
+  const h = optionQualityHeight(o);
+  let f = 0.97; // unknown quality
+  if (state.forceLow) {
+    f = h && h <= 480 ? 0.8 : h >= 1080 ? 1.3 : h === 720 ? 1.1 : 1;
+  } else if (state.qualityPref && state.qualityPref !== 'auto') {
+    const want = parseInt(state.qualityPref, 10);
+    f = h === want ? 0.78 : h && h < want ? 0.94 : h > want ? 1.08 : 0.97;
+  } else if (h >= 1080) f = 0.88;
+  else if (h === 720) f = 0.94;
+  else if (h && h <= 480) f = 1;
+  return o.latencyMs * f;
+}
 
 function buildEventOptions(ev) {
   // Capture the source at build time: a queued multi-view tile or
@@ -4377,6 +4423,9 @@ function sortOptionsByLatency(options) {
     const ra = optionHealthRank(a);
     const rb = optionHealthRank(b);
     if (ra !== rb) return ra - rb;
+    const sa = optionScore(a);
+    const sb = optionScore(b);
+    if (sa !== sb) return sa - sb;
     if (a.latencyMs == null || b.latencyMs == null) return 0;
     return a.latencyMs - b.latencyMs;
   });
@@ -4400,6 +4449,14 @@ function markFastest(options) {
 // -1 only when nothing is listed at all.
 function pickPlayableIndex(options) {
   if (!options.length) return -1;
+  // A measured online server (probe/race) outranks feed order even
+  // before sorting: best score wins.
+  let best = -1;
+  options.forEach((o, i) => {
+    if (o.available !== false && o.health !== 'offline' && o.latencyMs != null
+        && (best < 0 || optionScore(o) < optionScore(options[best]))) best = i;
+  });
+  if (best >= 0) return best;
   let i = options.findIndex((o) => o.available !== false && o.health !== 'offline');
   if (i >= 0) return i;
   i = options.findIndex((o) => o.available !== false);
@@ -4414,45 +4471,91 @@ async function raceStreams(options) {
   const racers = pool.filter((o) => o.health !== 'offline')
     .concat(pool.filter((o) => o.health === 'offline'))
     .slice(0, RACE_SERVERS);
-  let winner = null;
+  const successes = [];
+  let settled = 0;
+  let winnerSettled = false;
   let settleWinner = null;
+  let graceTimer = null;
   const winnerP = new Promise((r) => { settleWinner = r; });
+  const pickWinner = () => {
+    if (winnerSettled) return;
+    winnerSettled = true;
+    if (graceTimer) clearTimeout(graceTimer);
+    // Best score among the successes inside the grace window;
+    // null when every racer failed (honest degrade: caller falls
+    // back to least-bad / error, other source unaffected).
+    const best = successes.slice()
+      .sort((a, b) => optionScore(a) - optionScore(b))[0] || null;
+    settleWinner(best);
+  };
+  // Real throughput sample for the ABR seed: read up to 128 KB of
+  // the manifest body in the background (never gates the winner).
+  // Only a substantial sample (>= 16 KB over >= 20 ms) counts —
+  // a tiny playlist arriving instantly would invent bandwidth.
+  const sampleThroughput = async (opt, resp) => {
+    try {
+      if (!resp.body || typeof resp.body.getReader !== 'function') return;
+      const reader = resp.body.getReader();
+      const t0 = performance.now();
+      let bytes = 0;
+      while (bytes < 128 * 1024) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value ? value.byteLength : 0;
+      }
+      try { reader.cancel(); } catch (_) { /* ignore */ }
+      const ms = performance.now() - t0;
+      if (bytes >= 16 * 1024 && ms >= 20) {
+        opt.throughputBps = Math.min(50000000,
+          Math.round(bytes * 8 * 1000 / ms));
+      }
+    } catch (_) { /* sample is best-effort */ }
+  };
   const attempts = racers.map(async (opt) => {
     const start = performance.now();
     try {
       const resolved = await opt.resolve();
+      if (performance.now() - start > RACE_CAP_MS) throw new Error('timed out');
       const url = resolved && (resolved.proxy_url || resolved.url);
       if (!url) throw new Error('no stream URL');
       // Manifest first-byte through the loopback proxy (CORS *):
-      // headers arriving proves the manifest, the body is cancelled
-      // so nothing is downloaded twice.
+      // headers arriving proves the manifest. The body is sampled
+      // for throughput in the background, then cancelled.
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), RACE_CAP_MS);
+      const remaining = Math.max(1, RACE_CAP_MS - (performance.now() - start));
+      const timer = setTimeout(() => ctrl.abort(), remaining);
       try {
         const resp = await fetch(url, { signal: ctrl.signal });
-        if (resp.body && resp.body.cancel) { try { resp.body.cancel(); } catch (_) { /* ignore */ } }
-        if (!resp.ok) throw new Error('manifest HTTP ' + resp.status);
+        if (!resp.ok) {
+          if (resp.body && resp.body.cancel) { try { resp.body.cancel(); } catch (_) { /* ignore */ } }
+          throw new Error('manifest HTTP ' + resp.status);
+        }
+        sampleThroughput(opt, resp);
       } finally { clearTimeout(timer); }
       opt._resolved = resolved;
       opt.health = 'online';
+      opt.failReason = null;
       if (opt._healthKey) {
         noteStreamHealth(opt._healthKey.channelId, opt._healthKey.index,
           opt._healthKey.total, 'online', null);
       }
       opt.latencyMs = Math.round(performance.now() - start);
-      if (!winner) { winner = opt; settleWinner(opt); }
+      successes.push(opt);
+      if (successes.length === 1 && racers.length > 1) {
+        graceTimer = setTimeout(pickWinner, RACE_GRACE_MS);
+      }
       return opt;
     } catch (e) {
       opt.failReason = shortFailReason(e);
-      // A hard block (403/404 on the manifest) means this server is
-      // known-dead for this match: it sorts last and is never picked
-      // as the best while an alternative exists. It is NOT deleted —
-      // when it is the only server, playOptions still tries it in the
-      // player (the probe is a plain fetch, not the player's own
-      // resolve). A timeout or other transient failure keeps the
-      // server listed, sorted last — it may still play when tried
-      // directly.
-      if (/blocked \(403\)|not found \(404\)/.test(opt.failReason)) {
+      // A hard block (403/404, or 451 upstream-unavailable) means
+      // this server is known-dead right now: it sorts last, is
+      // marked offline for the chips/settings list, and is never
+      // picked while an alternative exists. It is NOT deleted —
+      // when it is the only server, playOptions still tries it in
+      // the player (the probe is a plain fetch, not the player's
+      // own resolve). A timeout or other transient failure keeps
+      // the server listed — it may still play when tried directly.
+      if (/blocked \(403\)|not found \(404\)|unavailable \(451\)/.test(opt.failReason)) {
         opt.available = false;
         opt.health = 'offline';
         if (opt._healthKey) {
@@ -4465,8 +4568,12 @@ async function raceStreams(options) {
       // way.
       opt.latencyMs = null;
       return null;
+    } finally {
+      settled++;
+      if (settled >= racers.length) pickWinner();
     }
   });
+  if (!racers.length) pickWinner();
   const done = Promise.allSettled(attempts).then(() => {
     sortOptionsByLatency(options);
     markFastest(options);
@@ -4516,9 +4623,18 @@ async function playOptions(options, playCtx, racePromise) {
     toast('No playable streams listed right now.');
     return;
   }
-  // Open NOW — before the race settles. The player starts resolving
-  // `first` immediately; the race fills in latencies behind it.
-  playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, first, { key: playCtx.key });
+  // Open NOW — before the race settles: the shell/spinner is
+  // instant, and the player waits a bounded 900 ms for the race
+  // winner (autoPick) before attaching, so Watch lands on the
+  // fastest/best server instead of feed order. No winner in time
+  // (or none at all, upstream down) attaches `first` and the
+  // normal failover/error path handles it honestly.
+  playStreams(playCtx.title, playCtx.sub, playCtx.isLive, options, first, {
+    key: playCtx.key,
+    autoPick: racePromise
+      ? () => racePromise.catch(() => null).then((r) => r && r.winner)
+      : null,
+  });
   if (racePromise) {
     racePromise.catch(() => null).then((race) => {
       if (race && race.done) {
@@ -4668,19 +4784,15 @@ function channelPlayDescriptor(ch, feedSource) {
   // All offline/blocked: least-bad still tries in-player (a probe
   // verdict can be stale; the picker marks it Offline meanwhile).
   const first = pickPlayableIndex(opts);
-  let raceStarted = false;
-  return {
-    descriptor: {
-      title: ch.name || 'Channel',
-      sub: opts.length === 1 ? '' : (ch.category || ''),
-      isLive: true, streams: opts, index: first,
-      reconnect: false, key: 'ch:' + chId,
-    },
-    afterOpen: opts.length > 1 ? () => {
-      if (raceStarted) return;
-      raceStarted = true;
+  // One shared race, started lazily by whichever comes first: the
+  // player's bounded autoPick wait on open, or afterOpen (stub /
+  // zap paths). Building a descriptor alone never races, so
+  // multi-view picker lists do not fire dozens of races.
+  let raceP = null;
+  const startRace = () => {
+    if (!raceP) {
       const key = 'ch:' + chId;
-      raceStreams(opts).then((race) => {
+      raceP = raceStreams(opts).then((race) => {
         if (race && race.done) {
           race.done.then(() => {
             if (window.VertexPlayer && playerKeyNow() === key) {
@@ -4688,8 +4800,22 @@ function channelPlayDescriptor(ch, feedSource) {
             }
           });
         }
-      }).catch(() => {});
-    } : null,
+        return race;
+      }).catch(() => null);
+    }
+    return raceP;
+  };
+  return {
+    descriptor: {
+      title: ch.name || 'Channel',
+      sub: opts.length === 1 ? '' : (ch.category || ''),
+      isLive: true, streams: opts, index: first,
+      reconnect: false, key: 'ch:' + chId,
+      autoPick: opts.length > 1
+        ? () => startRace().then((r) => r && r.winner)
+        : null,
+    },
+    afterOpen: opts.length > 1 ? () => { startRace(); } : null,
   };
 }
 
@@ -4724,6 +4850,7 @@ function playStreams(title, sub, isLive, streams, index, opts) {
     // in openPlayerEntry. The descriptor carries it so Forward
     // re-opening restores zapping at the same position.
     zap: (opts && opts.zap) || null,
+    autoPick: (opts && opts.autoPick) || null,
   }));
   if (opts && opts.afterOpen) {
     try { opts.afterOpen(); } catch { /* race is best-effort */ }
@@ -4737,6 +4864,7 @@ function playDescriptor(descriptor, opts) {
       reconnect: descriptor.reconnect,
       zap: (opts && opts.zap) || null,
       afterOpen: opts && opts.afterOpen,
+      autoPick: descriptor.autoPick || null,
     });
 }
 

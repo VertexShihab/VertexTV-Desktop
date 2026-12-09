@@ -239,7 +239,11 @@ test('open: tiles, focus audio, layout, HLS quality cap', async () => {
   assert.equal(els.multiviewLayoutBtn.textContent, '1+1', 'button names the target layout');
   assert.equal(hlsInstances.length, 2);
   assert.equal(hlsInstances[0].config.capLevelToPlayerSize, true);
-  assert.equal(hlsInstances[0].config.startLevel, 0);
+  assert.equal(hlsInstances[0].config.startLevel, -1);
+  assert.equal(hlsInstances[0].config.maxBufferLength, 30);
+  assert.equal(hlsInstances[0].config.liveSyncDuration, 16);
+  assert.equal(hlsInstances[0].config.fragLoadingMaxRetry, 6);
+  assert.equal(hlsInstances[0].config.lowLatencyMode, false);
   hlsInstances.forEach((h) => h.emit('manifest'));
   assert.equal(hlsInstances[0].autoLevelCapping, 1, 'capped at 720p/2.5Mbps level');
   assert.equal(hlsInstances[0].nextLevel, 1, 'drops off the 1080p start level');

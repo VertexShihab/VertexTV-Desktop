@@ -124,7 +124,9 @@ function loadApp() {
     // Manifest fetch stub for the race: ok unless the URL says 403.
     fetch: (url) => Promise.resolve(String(url).includes('blocked')
       ? { ok: false, status: 403, body: { cancel() {} } }
-      : { ok: true, status: 200, body: { cancel() {} } }),
+      : String(url).includes('gone451')
+        ? { ok: false, status: 451, body: { cancel() {} } }
+        : { ok: true, status: 200, body: { cancel() {} } }),
     AbortController,
     addEventListener() {},
     removeEventListener() {},
@@ -472,6 +474,41 @@ test('raceStreams: success online, 403 offline, inconclusive keeps verdict', asy
   assert.equal(flakyOnline.health, 'online');
   assert.equal(flakyOffline.health, 'offline');
   assert.equal(flakyOffline.available, true, 'inconclusive keeps it selectable');
+});
+
+test('raceStreams: quality-scored winner in grace window; 451 offline', async () => {
+  const { F } = loadApp();
+  const mk = (label, ms, url) => ({
+    label, sub: '', available: true, health: 'unknown',
+    latencyMs: null, fastest: false, failReason: null, _resolved: null,
+    resolve: () => new Promise((r) => setTimeout(
+      () => r({ proxy_url: url || 'http://fixture.invalid/ok.m3u8' }), ms)),
+  });
+  // SD lands first (~150 ms); FHD (~160 ms) is inside the grace
+  // window and wins on quality-adjusted score (160*0.88 < 150).
+  const sd = mk('Server SD 480p', 150);
+  const hd = mk('Server HD 720p', 155);
+  const fhd = mk('Server FHD 1080p', 160);
+  const race = await F.raceStreams([sd, hd, fhd]);
+  assert.equal(race.winner, fhd, 'near-as-fast higher quality wins');
+  assert.equal(sd.health, 'online');
+  await race.done;
+  // Raw latency stays truthful; fastest badge is raw-fastest.
+  assert.ok(sd.latencyMs <= hd.latencyMs);
+  assert.equal(sd.fastest, true);
+  // Score: preference for quality at near-equal latency.
+  assert.ok(F.optionScore({ label: '1080p', latencyMs: 300 })
+    < F.optionScore({ label: '480p', latencyMs: 300 }));
+  assert.equal(F.optionQualityHeight({ label: 'FHD' }), 1080);
+  // 451 upstream-unavailable: hard offline, no winner, honest.
+  const gone = mk('gone', 1, 'http://fixture.invalid/gone451.m3u8');
+  gone._healthKey = { channelId: 'c451', index: 0, total: 1 };
+  const race2 = await F.raceStreams([gone]);
+  assert.equal(race2.winner, null);
+  assert.equal(gone.health, 'offline');
+  assert.equal(gone.available, false);
+  assert.equal(gone.failReason, 'unavailable (451)');
+  assert.equal(F.healthEntryFor('krira', '', 'c451').streams[0].health, 'offline');
 });
 
 test('mock fixture: mixed / offline / healthy channels + IPTV host offline', async () => {

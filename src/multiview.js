@@ -792,11 +792,22 @@
       return;
     }
     var hls = new Hls({
-      maxBufferLength: 15, // 4 tiles: half the main player's buffer
-      liveSyncDurationCount: 3,
+      // Main-player Sportzfy-class mapping, halved for 4 tiles:
+      // 30 s buffer / 45 MB cap, 16 s live offset, auto start
+      // level (720p cap applied on manifest), ABR factors and
+      // fragment retries as the main player, no LL chase.
+      maxBufferLength: 30,
+      maxMaxBufferLength: 60,
+      maxBufferSize: 45 * 1000 * 1000,
+      backBufferLength: 60,
+      liveSyncDuration: 16,
       fragLoadingTimeOut: 15000,
+      fragLoadingMaxRetry: 6,
       capLevelToPlayerSize: true,
-      startLevel: 0,
+      startLevel: -1,
+      abrBandWidthFactor: 0.9,
+      abrBandWidthUpFactor: 0.75,
+      lowLatencyMode: false,
     });
     tile.engine = { kind: 'hls', inst: hls };
     tile.kind = 'hls';
@@ -872,8 +883,8 @@
       try {
         player.updateSettings({
           streaming: {
-            delay: { liveDelay: 12 },
-            buffer: { bufferTimeAtTopQuality: 20, bufferTimeDefault: 12 },
+            delay: { liveDelay: 16 },
+            buffer: { bufferTimeAtTopQuality: 30, bufferTimeDefault: 20 },
             liveCatchup: { enabled: true },
             abr: {
               initialBitrate: { video: 800, audio: 128 },
