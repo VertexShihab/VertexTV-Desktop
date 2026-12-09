@@ -1020,6 +1020,7 @@ pub async fn channel_latency(
     app: tauri::AppHandle,
     state: State<'_, crate::AppState>,
     channel_ids: Vec<String>,
+    source: Option<String>,
 ) -> Result<Vec<ChannelLatency>, String> {
     // Distinct ids in caller order, split at the per-call cap.
     let mut distinct: Vec<String> = Vec::new();
@@ -1033,11 +1034,29 @@ pub async fn channel_latency(
         .take(LATENCY_MAX_IDS_PER_CALL)
         .cloned()
         .collect();
+    // Durbar ids are `durbar:`-prefixed, so an omitted `source`
+    // with only prefixed ids still routes to the Durbar prober;
+    // an explicit source always wins. Streamed results keep the
+    // existing `latency:result` shape and `kind: "krira"` (the
+    // prefixed ids cannot collide with Vertex channel ids, so the
+    // frontend's existing ingest path paints them unchanged).
+    let durbar = if source.is_some() {
+        crate::durbar::source_is_durbar(source.as_deref())?
+    } else {
+        !capped.is_empty()
+            && capped
+                .iter()
+                .all(|id| id.starts_with(crate::durbar::ID_PREFIX))
+    };
     let emit_app = app.clone();
-    let results = channel_latency_inner(&state, &capped, move |result| {
+    let emit = move |result| {
         emit_latency_result(&emit_app, "krira", "", result);
-    })
-    .await?;
+    };
+    let results = if durbar {
+        channel_latency_durbar_inner(&state, &capped, emit).await?
+    } else {
+        channel_latency_inner(&state, &capped, emit).await?
+    };
     Ok(channel_ids
         .into_iter()
         .map(|id| {
@@ -1218,6 +1237,218 @@ where
                 // A panicked probe still owes its channels a
                 // snapshot: unchecked, so the frontend retries
                 // instead of leaving the chip probing forever.
+                Err(e) => match task_targets.remove(&e.id()) {
+                    Some(targets) => (targets, None),
+                    None => continue,
+                },
+            };
+            let mut touched: Vec<String> = Vec::new();
+            {
+                let mut cache = latency_cache().lock().unwrap();
+                for (id, index) in targets {
+                    let slot = match outcome {
+                        Some(outcome) => {
+                            latency_cache_put(
+                                &mut cache,
+                                (id.clone(), index),
+                                outcome,
+                                Instant::now(),
+                            );
+                            StreamHealth {
+                                index,
+                                ms: outcome.ms,
+                                health: outcome.health.as_str().to_string(),
+                                checked: true,
+                            }
+                        }
+                        None => StreamHealth {
+                            index,
+                            ms: None,
+                            health: Health::Unknown.as_str().to_string(),
+                            checked: false,
+                        },
+                    };
+                    if let Some(channel_slots) = slots.get_mut(&id) {
+                        channel_slots[index] = Some(slot);
+                    }
+                    if !touched.contains(&id) {
+                        touched.push(id);
+                    }
+                }
+            }
+            for id in touched {
+                if let Some(channel_slots) = slots.get(&id) {
+                    emit(channel_snapshot(&id, channel_slots));
+                }
+            }
+        }
+    }
+
+    let mut results: HashMap<String, ChannelLatency> = HashMap::new();
+    for id in capped {
+        let Some(channel_slots) = slots.remove(id) else {
+            results.insert(id.clone(), ChannelLatency::unknown(id.clone()));
+            continue;
+        };
+        results.insert(id.clone(), channel_snapshot(id, &channel_slots));
+    }
+    Ok(results)
+}
+
+/// The Durbar probe batch: same contract, caps, budgets, cache and
+/// streamed snapshots as [`channel_latency_inner`], but the streams
+/// are already-resolved server URLs from `durbar.rs` (no token
+/// resolve leg), probed directly with each server's own
+/// Referer/User-Agent/Origin headers. The manifest fetch reads
+/// only the first chunk under the same ~6 s timeout, health
+/// classification is the shared conservative one, and `ms` is the
+/// same timed TCP connect. A server listed without a URL is
+/// feed-known offline. Server URLs/headers stay in Rust memory and
+/// are never logged; job dedupe keys on URL + headers in memory
+/// only.
+async fn channel_latency_durbar_inner<F>(
+    state: &crate::AppState,
+    capped: &[String],
+    mut emit: F,
+) -> Result<HashMap<String, ChannelLatency>, String>
+where
+    F: FnMut(ChannelLatency),
+{
+    let client = state.api.client();
+    let channel_servers = crate::durbar::channel_servers_for_latency(&client, capped).await?;
+    let proxy_enabled = proxy_enabled(&state.cache_dir);
+    let now = Instant::now();
+
+    let mut slots: HashMap<String, Vec<Option<StreamHealth>>> = HashMap::new();
+    let mut jobs: Vec<(crate::durbar::DurbarServer, Vec<(String, usize)>)> = Vec::new();
+    let mut job_index: HashMap<String, usize> = HashMap::new();
+    let mut first_stream: HashMap<String, usize> = HashMap::new();
+    {
+        let mut cache = latency_cache().lock().unwrap();
+        for id in capped {
+            let Some(list) = channel_servers.get(id) else {
+                continue;
+            };
+            let mut channel_slots: Vec<Option<StreamHealth>> = Vec::with_capacity(list.len());
+            for (index, server) in list.iter().enumerate() {
+                let Some(server) = server else {
+                    // Listed without a URL: feed-known offline.
+                    channel_slots.push(Some(StreamHealth {
+                        index,
+                        ms: None,
+                        health: Health::Offline.as_str().to_string(),
+                        checked: true,
+                    }));
+                    continue;
+                };
+                first_stream.entry(id.clone()).or_insert(index);
+                if let Some(outcome) = latency_cache_get(&mut cache, &(id.clone(), index), now) {
+                    channel_slots.push(Some(StreamHealth {
+                        index,
+                        ms: outcome.ms,
+                        health: outcome.health.as_str().to_string(),
+                        checked: true,
+                    }));
+                    continue;
+                }
+                channel_slots.push(None);
+                // Same URL + headers listed under several channels
+                // probes once.
+                let dedupe_key = format!(
+                    "{}\n{}\n{}",
+                    server.url.trim(),
+                    server.referer.trim(),
+                    server.user_agent.trim()
+                );
+                match job_index.get(&dedupe_key) {
+                    Some(&at) => jobs[at].1.push((id.clone(), index)),
+                    None => {
+                        job_index.insert(dedupe_key, jobs.len());
+                        jobs.push((server.clone(), vec![(id.clone(), index)]));
+                    }
+                }
+            }
+            slots.insert(id.clone(), channel_slots);
+        }
+    }
+    // Chip-deciding first streams before refinement streams, then
+    // the per-call probe cap (same policy as the Vertex batch).
+    jobs.sort_by_key(|(_, targets)| {
+        if targets
+            .iter()
+            .any(|(id, index)| first_stream.get(id) == Some(index))
+        {
+            0
+        } else {
+            1
+        }
+    });
+    if jobs.len() > HEALTH_MAX_STREAM_PROBES_PER_CALL {
+        for (_, targets) in jobs.drain(HEALTH_MAX_STREAM_PROBES_PER_CALL..) {
+            for (id, index) in targets {
+                if let Some(channel_slots) = slots.get_mut(&id) {
+                    channel_slots[index] = Some(StreamHealth {
+                        index,
+                        ms: None,
+                        health: Health::Unknown.as_str().to_string(),
+                        checked: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // Stream what is already known before any probe runs.
+    for id in capped {
+        if let Some(channel_slots) = slots.get(id) {
+            let any_checked = channel_slots
+                .iter()
+                .any(|s| s.as_ref().is_some_and(|s| s.checked));
+            let all_known = !channel_slots.is_empty() && channel_slots.iter().all(|s| s.is_some());
+            if any_checked || all_known {
+                emit(channel_snapshot(id, channel_slots));
+            }
+        }
+    }
+
+    if !jobs.is_empty() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut task_targets: HashMap<tokio::task::Id, Vec<(String, usize)>> = HashMap::new();
+        for (server, targets) in jobs {
+            let client = client.clone();
+            let budget = probe_budget().clone();
+            let targets_for_task = targets.clone();
+            let handle = tasks.spawn(async move {
+                let permit =
+                    match tokio::time::timeout(LATENCY_QUEUE_TIMEOUT, budget.acquire_owned()).await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        _ => return (targets_for_task, None),
+                    };
+                // A DRM block embedded in the URL is player-side:
+                // strip it before probing, exactly as resolve does,
+                // so the probe fetches what playback would fetch.
+                let (url, _drm) = crate::resolve::extract_drm(server.url.trim());
+                let headers = server.headers();
+                let outcome = probe_resolved_stream(
+                    &client,
+                    &url,
+                    &headers,
+                    proxy_enabled,
+                    HEALTH_MANIFEST_TIMEOUT,
+                )
+                .await;
+                drop(permit);
+                (targets_for_task, Some(outcome))
+            });
+            task_targets.insert(handle.id(), targets);
+        }
+        while let Some(joined) = tasks.join_next_with_id().await {
+            let (targets, outcome) = match joined {
+                Ok((id, pair)) => {
+                    task_targets.remove(&id);
+                    pair
+                }
                 Err(e) => match task_targets.remove(&e.id()) {
                     Some(targets) => (targets, None),
                     None => continue,

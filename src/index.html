@@ -157,6 +157,23 @@ window.__loadVendor = (function () {
       </button>
     </div>
     <div class="side-foot">
+      <!-- Source switch (Design D3, user pick 2026-12-10): swap icon +
+           active source name + chevron above Settings; the menu opens
+           above the button (fixed-positioned by app.js so the
+           collapsed icon rail's overflow cannot clip it) with a dot
+           on the active source. Collapsed rail: icon only + tooltip,
+           menu still works. -->
+      <div class="source-switch" id="sourceSwitch">
+        <div id="sourceMenu" class="source-menu hidden" role="menu" aria-label="Source">
+          <button class="source-menu-item active" data-source="vertex" type="button" role="menuitemradio" aria-checked="true"><span class="source-dot" aria-hidden="true"></span><span>VertexTV</span></button>
+          <button class="source-menu-item" data-source="durbar" type="button" role="menuitemradio" aria-checked="false"><span class="source-dot" aria-hidden="true"></span><span>Durbar Sportz</span></button>
+        </div>
+        <button id="btnSource" class="source-btn" type="button" title="Source: VertexTV — switch source" aria-label="Source: VertexTV — switch source" aria-haspopup="menu" aria-expanded="false">
+          <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h13"/><path d="m13.5 3.5 3.5 3.5-3.5 3.5"/><path d="M20 17H7"/><path d="m10.5 13.5-3.5 3.5 3.5 3.5"/></svg></span>
+          <span class="nav-lbl source-name" id="sourceName">VertexTV</span>
+          <svg class="source-chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
       <!-- Settings takes Refresh's old place at the bottom of the
            sidebar (v0.3.1); it keeps .side-item + data-tab so the tab
            wiring in app.js picks it up unchanged. -->
@@ -164,7 +181,7 @@ window.__loadVendor = (function () {
         <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg></span>
         <span class="nav-lbl">Settings</span>
       </button>
-      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.18</span></span>
+      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.19</span></span>
     </div>
   </aside>
   <div class="app-main">
@@ -599,7 +616,7 @@ window.__loadVendor = (function () {
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.18</span></p>
+          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.19</span></p>
           <p class="muted">Live events, channels, highlights and scores, plus your own IPTV playlists, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>

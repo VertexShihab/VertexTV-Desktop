@@ -1785,6 +1785,53 @@ fn find_event_stream(
     None
 }
 
+/// Resolve one Durbar server (found via `durbar.rs`) to a loopback
+/// proxy URL, through the same registration as Vertex streams. The
+/// server URL stays in Rust memory; its Referer/User-Agent/Origin
+/// headers ride the proxy session, a ClearKey pair from the API
+/// fields (validated hex32 in `durbar.rs`) becomes the `DrmInfo`,
+/// and a DRM block embedded in the URL itself is also parsed out
+/// via `extract_drm` (the explicit API pair wins when both exist).
+/// `stream_type` keeps the frontend-facing type (`hls`/`dash`/
+/// `direct`); `kind` is the sniffed engine kind, with the direct
+/// URL extension refining the sniff hint.
+async fn resolve_durbar_found(
+    state: &crate::AppState,
+    found: crate::durbar::FoundServer,
+) -> Result<ResolveResult, String> {
+    let server = found.server;
+    if !server.has_url() {
+        // Covers both an empty URL and the non-URL placeholder some
+        // direct-type servers carry: neither is playable, and the
+        // placeholder value itself is never echoed back.
+        return Err("Durbar Sportz server has no playable http(s) stream URL".to_string());
+    }
+    let headers = server.headers();
+    let stream_type = server.stream_type();
+    let hint = server.resolve_hint();
+    let (url, drm_from_url) = extract_drm(server.url.trim());
+    let drm = server
+        .clearkey_pair()
+        .map(|(kid, key)| DrmInfo {
+            scheme: "clearkey".to_string(),
+            keys: vec![DrmKeyPair { kid, key }],
+        })
+        .or(drm_from_url);
+    let kind = sniff_kind(&state.api.client(), &url, &headers, &hint).await;
+    Ok(register_resolved(state, url, headers, kind, found.title, stream_type, drm).await)
+}
+
+/// Whether a resolve call targets Durbar: an explicit
+/// `source: "durbar"`, or — when the frontend omits `source` — a
+/// `durbar:`-prefixed id (those ids only ever come from the Durbar
+/// lists, so they cannot collide with Vertex ids).
+fn resolve_is_durbar(source: Option<&str>, id: &str) -> Result<bool, String> {
+    if source.is_some() {
+        return crate::durbar::source_is_durbar(source);
+    }
+    Ok(id.starts_with(crate::durbar::ID_PREFIX))
+}
+
 /// Resolve one event stream to a loopback proxy URL. Tokens are looked
 /// up from the merged live feed (primary + mirror, same feed the list
 /// came from) by (event_id, stream_id) — the frontend never sees them.
@@ -1795,7 +1842,13 @@ pub async fn resolve_stream(
     state: State<'_, crate::AppState>,
     event_id: String,
     stream_id: String,
+    source: Option<String>,
 ) -> Result<ResolveResult, String> {
+    if resolve_is_durbar(source.as_deref(), &event_id)? {
+        let found =
+            crate::durbar::find_event_server(&state.api.client(), &event_id, &stream_id).await?;
+        return resolve_durbar_found(&state, found).await;
+    }
     let (_result, feed) =
         crate::feeds::load_merged_live_feeds(&state.api.client(), &state.cache_dir, false).await?;
     // The primary feed currently lists live streams without tokens;
@@ -1904,7 +1957,14 @@ pub async fn resolve_channel(
     state: State<'_, crate::AppState>,
     channel_id: String,
     stream_index: u32,
+    source: Option<String>,
 ) -> Result<ResolveResult, String> {
+    if resolve_is_durbar(source.as_deref(), &channel_id)? {
+        let found =
+            crate::durbar::find_channel_server(&state.api.client(), &channel_id, stream_index)
+                .await?;
+        return resolve_durbar_found(&state, found).await;
+    }
     let feed =
         crate::feeds::load_merged_channels_feed(&state.api.client(), &state.cache_dir, false)
             .await?;

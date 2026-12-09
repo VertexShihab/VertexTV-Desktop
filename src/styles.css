@@ -226,6 +226,43 @@ a { color: var(--text); }
 .side-match .nav-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .side-count { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
+/* Source switch (Design D3): raised-card button like the active nav
+   row — swap icon, active source name, chevron — with the menu
+   opening above it. The menu is position:fixed (app.js anchors it
+   to the button) so the collapsed rail's overflow-x:hidden cannot
+   clip it; collapsed, the button is icon-only with a tooltip. */
+.source-switch { position: relative; }
+.source-btn {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  background: var(--card); border: 1px solid var(--line); color: var(--text);
+  padding: 11px 12px; border-radius: 12px; font-size: 15px; font-weight: 700;
+  text-align: left; white-space: nowrap; box-shadow: var(--card-shadow);
+}
+.source-btn:hover { background: var(--card2); }
+.source-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.source-chev { flex: 0 0 auto; color: var(--muted); transition: transform var(--fast) var(--ease); }
+.source-btn[aria-expanded="true"] .source-chev { transform: rotate(180deg); }
+.source-menu {
+  position: fixed; z-index: 170; min-width: 220px; padding: 8px;
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: 0 16px 44px var(--shadow);
+}
+.source-menu-item {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  padding: 12px 11px; background: none; border: none; border-radius: 10px;
+  color: var(--muted); text-align: left; font-size: 15px; white-space: nowrap;
+}
+.source-menu-item:hover, .source-menu-item:focus-visible { background: var(--accent-dim); color: var(--text); outline: none; }
+.source-menu-item.active { color: var(--text); font-weight: 700; }
+.source-dot {
+  flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%;
+  border: 1.5px solid var(--muted); background: transparent;
+}
+.source-menu-item.active .source-dot { background: var(--text); border-color: var(--text); }
+body.sidebar-collapsed .source-btn { justify-content: center; padding: 11px 0; }
+body.sidebar-collapsed .source-btn .nav-lbl,
+body.sidebar-collapsed .source-chev { display: none; }
 .side-ver { color: var(--muted); font-size: 12px; padding: 0 6px; }
 /* Collapsed rail (AniStation): 76px, labels / section / counts /
    version hidden, rows centred on the fixed 22px icon box. */
@@ -1299,6 +1336,8 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
   .side-item .nav-lbl, .side-match .nav-lbl, .side-match .side-count,
   .side-sec, .side-ver { display: none; }
   .side-item, .side-match { justify-content: center; padding: 11px 0; }
+  .source-btn { justify-content: center; padding: 11px 0; }
+  .source-btn .nav-lbl, .source-chev { display: none; }
   .tb-brand { margin-right: 8px; }
   .tb-brand .brand-name { display: none; }
   /* Below the 960px min window (browser/dev only) the centred

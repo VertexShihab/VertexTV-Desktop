@@ -27,6 +27,15 @@ const MOCK_CHANNEL_HEALTH = {
   ],
   c2: [{ index: 0, ms: null, health: 'offline', checked: true }],
   c3: [{ index: 0, ms: 140, health: 'online', checked: true }],
+  // Durbar Sportz fixture channels (source: 'durbar').
+  'durbar:c1': [
+    { index: 0, ms: 96, health: 'online', checked: true },
+    { index: 1, ms: null, health: 'offline', checked: true },
+  ],
+  'durbar:c2': [{ index: 0, ms: 118, health: 'online', checked: true }],
+  'durbar:c3': [{ index: 0, ms: null, health: 'offline', checked: true }],
+  'durbar:c4': [{ index: 0, ms: 152, health: 'online', checked: true }],
+  'durbar:c5': [{ index: 0, ms: 210, health: 'online', checked: true }],
 };
 const MOCK_IPTV_HEALTH = {
   'ch-0': { ms: 64, health: 'online' },
@@ -61,7 +70,26 @@ function mockInvoke(cmd, args) {
     streams: (streams || []).map((t, i) => ({ id: 'st-' + id + '-' + i, title: t, stream_type: 'hls', position: i, has_token: true, token_source: 'primary' })),
   });
   switch (cmd) {
-    case 'get_live_events':
+    case 'get_live_events': {
+      // Durbar Sportz fixture: distinct ids (source-prefixed like
+      // the backend), UCL + La Liga live, its own server names.
+      if (args && args.source === 'durbar') {
+        return Promise.resolve({
+          status: 'ok', server_time_utc: new Date(now * 1000).toISOString(),
+          live: [
+            ev('durbar:m1', 'live', -58, 'Real Madrid', 'Girona', 'La Liga', 'Football', ['TNT SPORTS 1 UK FHD', 'CBS SPORTS FHD']),
+            ev('durbar:m2', 'live', -24, 'Bayern Munich', 'Arsenal', 'UEFA Champions League', 'Football', ['beIN SPORTS 1 FHD', 'T SPORTS HD']),
+            ev('durbar:m3', 'live', -70, 'Bangladesh', 'Sri Lanka', 'Asia Cup', 'Cricket', ['T SPORTS HD', 'GTV HD']),
+          ],
+          upcoming: [
+            ev('durbar:m4', 'upcoming', 130, 'Atletico Madrid', 'Sevilla', 'La Liga', 'Football', ['beIN SPORTS 2 FHD']),
+            ev('durbar:m5', 'upcoming', 320, 'Inter', 'Liverpool', 'UEFA Champions League', 'Football', ['TNT SPORTS 2 UK FHD', 'CBS SPORTS FHD']),
+          ],
+          ended: [
+            ev('durbar:m6', 'ended', -200, 'Man United', 'Tottenham', 'Premier League', 'Football', ['SKY SPORTS FHD']),
+          ],
+        });
+      }
       return Promise.resolve({
         status: 'ok', server_time_utc: new Date(now * 1000).toISOString(),
         live: [
@@ -81,7 +109,27 @@ function mockInvoke(cmd, args) {
           })(),
         ],
       });
-    case 'get_channels':
+    }
+    case 'get_channels': {
+      if (args && args.source === 'durbar') {
+        return Promise.resolve({
+          status: 'ok',
+          data: {
+            categories: ['Bangla', 'Sports', 'News'],
+            playlists: [
+              {
+                name: 'Durbar Sportz', channels: [
+                  { id: 'durbar:c1', name: 'T Sports HD', logo: '', category: 'Bangla', streams: [{ title: 'FHD', has_token: true }, { title: 'HD', has_token: true }] },
+                  { id: 'durbar:c2', name: 'GTV', logo: '', category: 'Bangla', streams: [{ title: 'HD', has_token: true }] },
+                  { id: 'durbar:c3', name: 'Somoy TV', logo: '', category: 'News', streams: [{ title: 'HD', has_token: true }] },
+                  { id: 'durbar:c4', name: 'Star Sports 1 HD', logo: '', category: 'Sports', streams: [{ title: 'FHD', has_token: true }] },
+                  { id: 'durbar:c5', name: 'TNT Sports 1', logo: '', category: 'Sports', streams: [{ title: 'FHD', has_token: true }] },
+                ],
+              },
+            ],
+          },
+        });
+      }
       return Promise.resolve({
         status: 'ok',
         data: {
@@ -97,6 +145,7 @@ function mockInvoke(cmd, args) {
           ],
         },
       });
+    }
     case 'get_highlights':
       return Promise.resolve([
         { id: 'hl1', title: 'Real Madrid 3–1 Barcelona — Highlights', team1: { name: 'Real Madrid' }, team2: { name: 'Barcelona' }, tournament: { name: 'LaLiga' }, date: '2026-12-02' },
@@ -118,12 +167,13 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.18');
+      return Promise.resolve('0.4.19');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
       // the race/picker offline treatment can be exercised.
-      if (cmd === 'resolve_channel' && args && args.channelId === 'c1'
+      if (cmd === 'resolve_channel' && args
+          && (args.channelId === 'c1' || args.channelId === 'durbar:c1')
           && args.streamIndex === 1) {
         return Promise.reject(new Error('blocked (403)'));
       }
@@ -290,7 +340,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.18', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.19', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -321,6 +371,9 @@ const els = {
   btnTheme: $('btnTheme'),
   btnSidebarToggle: $('btnSidebarToggle'),
   favFilter: $('btnFavFilter'),
+  btnSource: $('btnSource'),
+  sourceMenu: $('sourceMenu'),
+  sourceName: $('sourceName'),
   refresh: $('btnRefresh'),
   sideMatches: $('sideMatches'),
   countLive: $('countLive'),
@@ -457,8 +510,15 @@ function migrateLegacyKeys(keys) {
 }
 migrateLegacyKeys(['favs', 'quality', 'forceLow', 'theme']);
 
+const SOURCE_NAMES = { vertex: 'VertexTV', durbar: 'Durbar Sportz' };
+function sourceName(src) { return SOURCE_NAMES[src || state.source] || SOURCE_NAMES.vertex; }
+
 const state = {
   tab: 'home',
+  // Active feed source (Design D3 switch above Settings): 'vertex'
+  // (the app's own feed) or 'durbar' (Durbar Sportz). Persisted as
+  // vertex.source; anything else stored falls back to vertex.
+  source: localStorage.getItem('vertex.source') === 'durbar' ? 'durbar' : 'vertex',
   events: { live: [], upcoming: [], ended: [] },
   serverTime: null,
   mirrorServerTime: null,
@@ -479,7 +539,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.18',
+  version: '0.4.19',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -566,6 +626,261 @@ if (els.btnSidebarToggle) {
     try { localStorage.setItem('vertex.sidebarCollapsed', collapsed ? '1' : '0'); } catch { /* private mode */ }
     syncSidebarToggle();
   });
+}
+
+/* --- source switch (Design D3) --------------------------------------------
+   Sidebar bottom, above Settings: swap icon + active source name +
+   chevron; the menu opens above the button (fixed-positioned, so
+   the collapsed icon rail cannot clip it) with a dot on the active
+   source. Switching needs no restart: every source-fed cache
+   (events / channels / highlights / scores, row scores, prefetch,
+   channel health) clears, filters reset, the current tab reloads
+   from the new source, and a toast names it. Highlights and Scores
+   have no Durbar Sportz data, so their sidebar items hide in that
+   source (switching while on one of those tabs lands on Home).
+   IPTV is untouched. Favourites / reminders / multi-view keep
+   working through the existing models — backend ids are already
+   source-prefixed, and resolve closures capture the source they
+   were built under (buildEventOptions / channelOptions), so a
+   playing or queued stream still resolves against its own source
+   after a switch. */
+function syncSourceUi() {
+  const name = sourceName();
+  if (els.sourceName) els.sourceName.textContent = name;
+  if (els.btnSource) {
+    const label = `Source: ${name} — switch source`;
+    els.btnSource.title = label;
+    els.btnSource.setAttribute('aria-label', label);
+  }
+  if (els.sourceMenu) {
+    els.sourceMenu.querySelectorAll('.source-menu-item').forEach((item) => {
+      const active = item.dataset.source === state.source;
+      item.classList.toggle('active', active);
+      item.setAttribute('aria-checked', String(active));
+    });
+  }
+  // No Highlights / Scores data in Durbar Sportz: hide both items.
+  const durbar = state.source === 'durbar';
+  els.sideTabs.forEach((b) => {
+    if (b.dataset.tab === 'highlights' || b.dataset.tab === 'scores') {
+      b.classList.toggle('hidden', durbar);
+    }
+  });
+}
+function isSourceMenuOpen() {
+  return !!(els.sourceMenu && !els.sourceMenu.classList.contains('hidden'));
+}
+function openSourceMenu(focusItem) {
+  if (!els.sourceMenu || !els.btnSource) return;
+  syncSourceUi();
+  // Anchor above the button, fixed so the sidebar's overflow (the
+  // 76px collapsed rail especially) cannot clip the menu.
+  const r = els.btnSource.getBoundingClientRect();
+  els.sourceMenu.style.left = Math.max(8, r.left) + 'px';
+  els.sourceMenu.style.bottom = Math.max(8, window.innerHeight - r.top + 8) + 'px';
+  els.sourceMenu.style.width = Math.max(220, r.width) + 'px';
+  els.sourceMenu.classList.remove('hidden');
+  els.btnSource.setAttribute('aria-expanded', 'true');
+  if (focusItem) {
+    const items = [...els.sourceMenu.querySelectorAll('.source-menu-item')];
+    const active = items.find((i) => i.dataset.source === state.source) || items[0];
+    if (active) active.focus();
+  }
+}
+function closeSourceMenu(refocus) {
+  if (!els.sourceMenu) return;
+  els.sourceMenu.classList.add('hidden');
+  if (els.btnSource) els.btnSource.setAttribute('aria-expanded', 'false');
+  if (refocus && els.btnSource) els.btnSource.focus();
+}
+// Drop everything the old source fed. IPTV state, favourites,
+// reminders and the player/multi-view are deliberately untouched.
+function clearSourceCaches() {
+  state.events = { live: [], upcoming: [], ended: [] };
+  state.serverTime = null;
+  state.mirrorServerTime = null;
+  state.eventsFetchedAt = 0;
+  state.channels = [];
+  state.channelCategories = [];
+  state.highlights = [];
+  state.scoresCache = {};
+  state.heroScores = {};
+  state.rowScoreIndex = {};
+  state.loaded.home = false;
+  state.loaded.channels = false;
+  state.loaded.highlights = false;
+  state.loaded.scores = false;
+  state.dataVersion.home++;
+  state.dataVersion.channels++;
+  state.dataVersion.highlights++;
+  state.dataVersion.scores++;
+  renderedKey.home = null;
+  renderedKey.channels = null;
+  renderedKey.highlights = null;
+  renderedKey.scores = null;
+  // In-flight loads for the old source are abandoned: their
+  // completions are source-guarded and discarded, and clearing the
+  // slots lets the new source's loads start immediately.
+  delete loadInFlight.home;
+  delete loadInFlight.channels;
+  delete loadInFlight.highlights;
+  Object.keys(loadInFlight).forEach((k) => {
+    if (k.startsWith('scores:')) delete loadInFlight[k];
+  });
+  Object.keys(prefetchCache).forEach((k) => delete prefetchCache[k]);
+  // Channel health is source data; IPTV host health stays.
+  [...latCache.keys()].forEach((k) => {
+    if (k.startsWith('krira:')) latCache.delete(k);
+  });
+  latPending = false;
+  if (state.source === 'durbar') durbarLatFirstPass = true;
+  gsLazyDone = false;
+  // Invalidate any in-flight global search and clear its query:
+  // results built from the old source must never render (or be
+  // re-run on focus) under the new one.
+  gsSeq++;
+  gsItems = [];
+  if (els.globalSearchInput) els.globalSearchInput.value = '';
+  gsClose();
+  // Filters reset sensibly for a different catalogue.
+  state.statusFilter = 'live';
+  document.querySelectorAll('.side-match').forEach((x) =>
+    x.classList.toggle('active', x.dataset.status === 'live'));
+  state.sportFilter = 'all';
+  state.channelCategory = 'all';
+  state.hlShown = 400;
+  state.scoreSport = 'football';
+  if (els.scoreSeg) {
+    els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) =>
+      x.classList.toggle('active', x.dataset.sport === 'football'));
+  }
+  state.homeQuery = '';
+  state.channelQuery = '';
+  state.hlQuery = '';
+  state.favOnly = false;
+  state.expandedGroups.clear();
+  if (els.favFilter) {
+    els.favFilter.classList.remove('active');
+    els.favFilter.setAttribute('aria-pressed', 'false');
+  }
+  clearPageSearch(els.homeSearch, $('homeSearchClear'));
+  clearPageSearch(els.channelSearch, els.channelSearchClear);
+  clearPageSearch($('hlSearch'), $('hlSearchClear'));
+  updateMatchCounts();
+  if (els.feedBanner) {
+    els.feedBanner.classList.add('hidden');
+    els.feedBanner.textContent = '';
+  }
+  // Stale DOM from the old source never lingers behind a skeleton.
+  els.eventList.innerHTML = '';
+  els.channelGrid.innerHTML = '';
+  els.hlGrid.innerHTML = '';
+  els.scoreList.innerHTML = '';
+  els.homeError.classList.add('hidden');
+  els.channelError.classList.add('hidden');
+  els.hlError.classList.add('hidden');
+  els.scoreError.classList.add('hidden');
+  buildSportChips();
+  buildChannelChips();
+  // Scroll + nav history reset: old-source entries carry stale
+  // scroll offsets and filter snapshots, so Back must not restore
+  // them. The stack restarts at the current tab (Home when the
+  // tab does not exist in Durbar Sportz); a playing/mini player
+  // entry survives — its descriptor captured its own source.
+  Object.keys(tabScroll).forEach((k) => delete tabScroll[k]);
+  if (els.mainScroll) els.mainScroll.scrollTop = 0;
+  const player = navStack.find((e) => e.kind === 'player');
+  const playerWasCurrent = !!player && navStack[navIdx] === player;
+  const landing = (state.source === 'durbar'
+    && (state.tab === 'highlights' || state.tab === 'scores')) ? 'home' : state.tab;
+  navStack.length = 0;
+  navStack.push(viewEntry(landing));
+  if (player) navStack.push(player);
+  navIdx = playerWasCurrent ? navStack.length - 1 : 0;
+  navSeq++; // pending scroll restores for old entries are void
+  syncNavButtons();
+}
+function switchSource(next) {
+  if (!SOURCE_NAMES[next]) return false;
+  closeSourceMenu(true); // focus returns to the switch button
+  if (next === state.source) { syncSourceUi(); return false; }
+  state.source = next;
+  try { localStorage.setItem('vertex.source', next); } catch { /* private mode */ }
+  syncSourceUi();
+  clearSourceCaches();
+  toast(`Source: ${sourceName()}`);
+  // Highlights / Scores do not exist in Durbar Sportz: land on Home.
+  if (next === 'durbar' && (state.tab === 'highlights' || state.tab === 'scores')) {
+    goTab('home'); // loads the new source's events on entry
+    return true;
+  }
+  // Events always reload (sidebar counts + search read them);
+  // Channels reloads too when it is the tab on screen. Other tabs
+  // lazy-load their source data on entry, as at startup.
+  loadEvents(true);
+  if (state.tab === 'channels') loadChannels(true);
+  else if (state.tab === 'highlights') loadHighlights(true);
+  else if (state.tab === 'scores') loadScores(true);
+  // Visible badges (e.g. a custom list on the IPTV tab) re-probe
+  // now that the health cache cleared.
+  scheduleLatencyMeasure();
+  return true;
+}
+if (els.btnSource && els.sourceMenu) {
+  syncSourceUi();
+  closeSourceMenu(false); // menu starts closed, whatever the markup state
+  els.btnSource.addEventListener('click', () => {
+    if (isSourceMenuOpen()) closeSourceMenu(true);
+    else openSourceMenu(true);
+  });
+  els.btnSource.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      openSourceMenu(true);
+    } else if (e.key === 'Escape' && isSourceMenuOpen()) {
+      e.preventDefault();
+      closeSourceMenu(true);
+    }
+  });
+  els.sourceMenu.querySelectorAll('.source-menu-item').forEach((item) => {
+    item.addEventListener('click', () => switchSource(item.dataset.source));
+  });
+  els.sourceMenu.addEventListener('keydown', (e) => {
+    const items = [...els.sourceMenu.querySelectorAll('.source-menu-item')];
+    const at = items.indexOf(document.activeElement);
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSourceMenu(true);
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      const next = items[(at + step + items.length) % items.length];
+      if (next) next.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      if (items[0]) items[0].focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      if (items.length) items[items.length - 1].focus();
+    } else if (e.key === 'Tab') {
+      closeSourceMenu(false);
+    }
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!isSourceMenuOpen()) return;
+    if (e.target && e.target.closest
+        && e.target.closest('#sourceSwitch')) return;
+    closeSourceMenu(false);
+  });
+  window.addEventListener('resize', () => closeSourceMenu(
+    !!(document.activeElement && els.sourceMenu.contains(document.activeElement))));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isSourceMenuOpen()) {
+      e.stopPropagation();
+      e.preventDefault();
+      closeSourceMenu(true);
+    }
+  }, true);
 }
 
 /* --- page search boxes -----------------------------------------------------
@@ -965,8 +1280,34 @@ function eventKickoffMs(ev) {
 function findReminder(eventId) {
   return reminders.find((r) => String(r.eventId) === String(eventId)) || null;
 }
-function reminderOn(eventId) {
-  const r = findReminder(eventId);
+// The same match carries a different event id per source, so
+// reminders / live notifications also dedupe on the normalized
+// team pair (order-free): setting one in VertexTV and switching
+// to Durbar Sportz must not create or fire a second one.
+function matchPairKey(ev) {
+  const names = eventTeamNames(ev).map(normName).filter(Boolean).sort();
+  return names.length === 2 ? names.join('|') : '';
+}
+function reminderPairKey(rec) {
+  if (!rec) return '';
+  if (rec.pair) return rec.pair;
+  const parts = String(rec.title || '').split(' vs ')
+    .map(normName).filter(Boolean).sort();
+  return parts.length === 2 ? parts.join('|') : '';
+}
+// Same pair + near kickoff = same match. The kickoff window
+// keeps a later fixture between the same teams (or a live match
+// vs tonight's rematch) from being treated as a duplicate.
+const PAIR_KICKOFF_WINDOW_MS = 90 * 60000;
+function findReminderByPair(pair, kickoffMs) {
+  if (!pair) return null;
+  return reminders.find((r) => reminderPairKey(r) === pair
+    && (!isFinite(kickoffMs) || !isFinite(r.kickoffUtc)
+      || Math.abs(r.kickoffUtc - kickoffMs) <= PAIR_KICKOFF_WINDOW_MS)) || null;
+}
+function reminderOn(eventId, ev) {
+  const r = findReminder(eventId)
+    || (ev ? findReminderByPair(matchPairKey(ev), eventKickoffMs(ev)) : null);
   return !!(r && !r.muted);
 }
 function saveReminders() { saveJsonStore(REMIND_KEY, reminders); }
@@ -975,15 +1316,37 @@ function syncAutoReminders() {
   const now = Date.now();
   let changed = false;
   const byId = new Map();
+  const byPair = new Map();
   ['live', 'upcoming', 'ended'].forEach((s) => {
     (state.events[s] || []).forEach((ev) => byId.set(String(ev.id), ev));
+  });
+  // Pair matching only against upcoming: a live/ended match
+  // between the same teams must not hijack a future reminder.
+  (state.events.upcoming || []).forEach((ev) => {
+    const pair = matchPairKey(ev);
+    if (pair && !byPair.has(pair)) byPair.set(pair, ev);
   });
   // Refresh known records from the feed (rescheduled kickoff moves
   // the reminder and re-arms it; a manual reminder is never dropped
   // just because its team was unfollowed).
   reminders = reminders.filter((r) => {
-    const ev = byId.get(String(r.eventId));
+    let ev = byId.get(String(r.eventId));
+    if (!ev) {
+      const pairEv = byPair.get(reminderPairKey(r));
+      const pairKickoff = pairEv ? eventKickoffMs(pairEv) : NaN;
+      if (pairEv && (!isFinite(pairKickoff) || !isFinite(r.kickoffUtc)
+          || Math.abs(pairKickoff - r.kickoffUtc) <= PAIR_KICKOFF_WINDOW_MS)) {
+        ev = pairEv;
+      }
+    }
     if (!ev) return true;
+    // Same match under the other source's id: rekey to this feed
+    // so refresh / unfollow-drop keep working after a switch.
+    if (String(r.eventId) !== String(ev.id)) {
+      r.eventId = String(ev.id);
+      r.pair = matchPairKey(ev);
+      changed = true;
+    }
     const kickoff = eventKickoffMs(ev);
     if (isFinite(kickoff) && Math.abs(kickoff - r.kickoffUtc) > 60000) {
       r.kickoffUtc = kickoff;
@@ -1003,9 +1366,10 @@ function syncAutoReminders() {
     if (!eventFollowed(ev)) return;
     const kickoff = eventKickoffMs(ev);
     if (!isFinite(kickoff) || kickoff < now - 10 * 60000) return;
-    if (findReminder(ev.id)) return; // manual, auto or muted: respect it
+    if (findReminder(ev.id) || findReminderByPair(matchPairKey(ev), kickoff)) return; // manual, auto or muted, either source: respect it
     reminders.push({
       eventId: String(ev.id), title: eventTitleSub(ev).title,
+      pair: matchPairKey(ev),
       kickoffUtc: kickoff, source: 'follow',
       muted: false, firedEarly: false, firedKickoff: false,
     });
@@ -1030,6 +1394,7 @@ function checkReminders(nowMs) {
   const now = nowMs == null ? Date.now() : nowMs;
   let changed = false;
   const fired = [];
+  const firedPairs = new Set();
   reminders = reminders.filter((r) => {
     const action = reminderAction(r, now);
     if (action === 'prune') { changed = true; return false; }
@@ -1038,9 +1403,18 @@ function checkReminders(nowMs) {
     // before kickoff still fires). Manual reminders always fire.
     if (action && r.source === 'follow' && !state.favTeamNotify) return true;
     if (action === 'early' || action === 'kickoff') {
+      const pair = reminderPairKey(r);
+      // Duplicate record for the same match (other source's id):
+      // mark it fired silently instead of notifying twice.
+      const dupe = pair && (firedPairs.has(pair)
+        || reminders.some((o) => o !== r && reminderPairKey(o) === pair
+          && Math.abs((o.kickoffUtc || 0) - r.kickoffUtc) <= PAIR_KICKOFF_WINDOW_MS
+          && (action === 'early' ? o.firedEarly : o.firedKickoff)));
       if (action === 'early') r.firedEarly = true;
       else r.firedKickoff = true;
       changed = true;
+      if (dupe) return true;
+      if (pair) firedPairs.add(pair);
       const mins = Math.max(1, Math.round((r.kickoffUtc - now) / 60000));
       const body = action === 'early'
         ? `${r.title} starts in ${mins} minute${mins === 1 ? '' : 's'}.`
@@ -1073,7 +1447,7 @@ function paintReminderButtons(eventId, on) {
 function toggleReminder(ev) {
   const kickoff = eventKickoffMs(ev);
   if (!isFinite(kickoff)) { toast('This match has no kickoff time to remind about.'); return false; }
-  const existing = findReminder(ev.id);
+  const existing = findReminder(ev.id) || findReminderByPair(matchPairKey(ev), kickoff);
   let on;
   if (existing && !existing.muted) {
     if (existing.source === 'follow' && eventFollowed(ev)) {
@@ -1085,12 +1459,15 @@ function toggleReminder(ev) {
   } else if (existing) {
     existing.muted = false;
     existing.source = 'manual';
+    existing.eventId = String(ev.id);
+    existing.pair = matchPairKey(ev);
     existing.kickoffUtc = kickoff;
     existing.title = eventTitleSub(ev).title;
     on = true;
   } else {
     reminders.push({
       eventId: String(ev.id), title: eventTitleSub(ev).title,
+      pair: matchPairKey(ev),
       kickoffUtc: kickoff, source: 'manual',
       muted: false, firedEarly: false, firedKickoff: false,
     });
@@ -1135,11 +1512,16 @@ function checkLiveFavouriteNotifications(nowMs) {
     (state.events.live || []).forEach((ev) => {
       if (!eventFollowed(ev)) return;
       const id = String(ev.id);
-      if (favLiveNotified[id]) return;
+      const pair = matchPairKey(ev);
+      const pairKey = pair ? 'pair:' + pair : '';
       const kickoff = eventKickoffMs(ev);
+      if (favLiveNotified[id]
+          || (pairKey && favLiveNotified[pairKey]
+            && now - favLiveNotified[pairKey] < 4 * 3600000)) return;
       if (isFinite(kickoff) && now - kickoff > 4 * 3600000) return;
       favLiveNotified[id] = now; changed = true;
-      const rec = findReminder(ev.id);
+      if (pairKey) favLiveNotified[pairKey] = now;
+      const rec = findReminder(ev.id) || findReminderByPair(pair, kickoff);
       if (rec && rec.firedKickoff) return; // already told at kickoff
       const body = `${eventTitleSub(ev).title} is live now.`;
       lastReminderFired = { eventId: id, title: eventTitleSub(ev).title, body, action: 'live', at: now };
@@ -1295,6 +1677,11 @@ function normalizeCustomEntry(raw) {
     if (!channelId) return null;
     return {
       key: 'krira:' + channelId, source: 'krira', channelId,
+      // Which feed source the channel belongs to, so a Durbar
+      // Sportz channel in a league list still resolves (and pings)
+      // against Durbar Sportz after switching back. Entries saved
+      // before the source switch are VertexTV channels.
+      feedSource: raw.feedSource === 'durbar' ? 'durbar' : 'vertex',
       name: cleanCustomStr(raw.name, 200) || 'Channel',
       category: cleanCustomStr(raw.category, 120),
       logo: cleanCustomStr(raw.logo, 2000),
@@ -1399,7 +1786,7 @@ function deleteCustomPlaylist(id) {
 function customEntryForKrira(ch) {
   if (!ch) return null;
   return normalizeCustomEntry({
-    source: 'krira',
+    source: 'krira', feedSource: state.source,
     channelId: ch.id != null ? ch.id : ch.name,
     name: ch.name, category: ch.category, logo: ch.logo,
   });
@@ -1506,6 +1893,10 @@ function refreshCustomFromIptv(item, playlistId, playlistTitle) {
   }
 }
 function liveKriraChannel(entry) {
+  // state.channels is the CURRENT source's list: a custom entry
+  // from the other source must never match a same-id channel here
+  // (it resolves against its own feedSource instead).
+  if ((entry.feedSource || 'vertex') !== state.source) return null;
   return state.channels.find((ch) =>
     String(ch.id != null ? ch.id : ch.name) === String(entry.channelId)) || null;
 }
@@ -1522,14 +1913,16 @@ function customEntryUnavailableReason(entry) {
       + `${entry.playlistTitle ? ` (${entry.playlistTitle})` : ''} was removed.`
       + ' Remove it here, or re-add the source playlist and add the channel again.';
   }
-  if (entry.source === 'krira' && state.loaded.channels && !liveKriraChannel(entry)) {
+  if (entry.source === 'krira' && (entry.feedSource || 'vertex') === state.source
+      && state.loaded.channels && !liveKriraChannel(entry)) {
     return `${entry.name} cannot play — it is no longer listed in Channels.`;
   }
   return null;
 }
 function customEntrySourceLine(entry) {
   if (entry.source === 'krira') {
-    return ['Channels', entry.category].filter(Boolean).join(' · ');
+    const where = entry.feedSource === 'durbar' ? 'Durbar Sportz channels' : 'Channels';
+    return [where, entry.category].filter(Boolean).join(' · ');
   }
   return [entry.playlistTitle || 'IPTV', entry.group].filter(Boolean).join(' · ');
 }
@@ -1558,18 +1951,23 @@ function customPlayBuilt(entry, playlistName) {
         streams: [{
           label: entry.name, available: true, health: 'unknown', latencyMs: null,
           resolve: async () => {
-            try { await loadChannels(false); } catch { /* direct resolve below */ }
-            const nowLive = liveKriraChannel(entry);
-            if (nowLive) {
-              const built = channelPlayDescriptor(nowLive);
-              const opt = built && built.descriptor.streams[built.descriptor.index || 0];
-              if (opt) return opt.resolve();
-            }
-            if (state.loaded.channels) {
-              throw new Error('channel no longer listed in Channels');
+            // Resolve against the source the channel came from,
+            // even if the switch has moved since it was queued.
+            const src = entry.feedSource || 'vertex';
+            if (src === state.source) {
+              try { await loadChannels(false); } catch { /* direct resolve below */ }
+              const nowLive = liveKriraChannel(entry);
+              if (nowLive) {
+                const built = channelPlayDescriptor(nowLive);
+                const opt = built && built.descriptor.streams[built.descriptor.index || 0];
+                if (opt) return opt.resolve();
+              }
+              if (state.loaded.channels) {
+                throw new Error('channel no longer listed in Channels');
+              }
             }
             return invoke('resolve_channel', {
-              channelId: entry.channelId, streamIndex: 0,
+              channelId: entry.channelId, streamIndex: 0, source: src,
             });
           },
         }],
@@ -1948,7 +2346,7 @@ function renderCustomBrowse() {
     const badge = reason
       ? '<span class="lat-badge inline offline" title="Source unavailable">Unavailable</span>'
       : (entry.source === 'krira'
-        ? latBadgeHtml('krira', '', entry.channelId, { inline: true, feedStreams })
+        ? latBadgeHtml('krira', '', entry.channelId, { inline: true, feedStreams, feedSource: entry.feedSource })
         : latBadgeHtml('iptv', entry.playlistId, entry.itemId, { inline: true }));
     const sub = reason
       ? (customSourceMissing(entry) ? 'Source playlist removed' : 'No longer in Channels')
@@ -2163,14 +2561,19 @@ function zapPlayItem(item, index, ctx) {
 }
 
 function channelZapContext(channels, index) {
+  // Capture the list's source at build time: zapping after a
+  // source switch must still resolve this list's channels
+  // against the source they came from, not the new one.
+  const src = state.source;
   return {
     index,
+    source: src,
     items: channels.map((ch) => {
       let built = null;
       return {
         title: ch.name || 'Channel',
         makePlay: () => {
-          built = channelPlayDescriptor(ch);
+          built = channelPlayDescriptor(ch, src);
           return built ? built.descriptor : null;
         },
         afterOpen: () => { if (built && built.afterOpen) built.afterOpen(); },
@@ -2929,6 +3332,9 @@ function restoreScroll(entry, seq) {
 }
 
 function switchTab(tab, navEntry, seq) {
+  // Durbar Sportz has no Highlights / Scores data (items hidden):
+  // a back/forward entry for one lands on Home instead.
+  if (state.source === 'durbar' && (tab === 'highlights' || tab === 'scores')) tab = 'home';
   if (state.tab !== tab && els.mainScroll) {
     tabScroll[state.tab] = els.mainScroll.scrollTop || 0;
   }
@@ -3219,6 +3625,10 @@ if (window.VertexPlayer) window.VertexPlayer.onClose = onPlayerClosed;
 // Transient layers eat the first Back: search dropdown, player
 // settings sheet, multi-view. Only then does history move.
 function closeTransientLayer() {
+  if (isSourceMenuOpen()) {
+    closeSourceMenu(false);
+    return true;
+  }
   if (isCardMenuOpen()) {
     closeCardMenu(false);
     return true;
@@ -3299,6 +3709,8 @@ window.VertexFeatures = {
   measureLatency, latencyProbeOrder, latBadgeHtml, sortOptionsByLatency, pickPlayableIndex,
   channelOptions, buildEventOptions, raceStreams,
   eventMultiViewItem, channelMultiViewItem, customMultiViewItem,
+  switchSource, syncSourceUi, openSourceMenu, closeSourceMenu,
+  isSourceMenuOpen, sourceName, clearSourceCaches, mockInvoke,
 };
 
 // --- home: live events ------------------------------------------------------
@@ -3404,20 +3816,39 @@ function rowScoreFor(ev) {
 // Prefetch the Scores feed for every sport once the events land, so
 // row scores fill in without blocking the first render. Best-effort:
 // a sport that fails just leaves its rows unscored.
+let rowScoresInFlight = null; // { src, promise }
 async function ensureRowScores() {
+  // Row scores come from the VertexTV Scores feed; Durbar Sportz
+  // rows simply show no score.
+  if (state.source === 'durbar') return;
+  const src = state.source;
+  if (rowScoresInFlight && rowScoresInFlight.src === src) {
+    return rowScoresInFlight.promise;
+  }
   let fetched = false;
-  await Promise.all(['football', 'cricket', 'other'].map(async (sport) => {
-    if (state.heroScores[sport]) return;
-    fetched = true;
-    try {
-      const list = asArray(await invoke('get_scores', { sport }));
-      state.heroScores[sport] = list;
-      state.rowScoreIndex[sport] = buildScoreIndex(list);
-    } catch { state.heroScores[sport] = []; }
-  }));
-  // Quiet: scores landing seconds after first paint must swap in
-  // place, not replay the group enter animation (first-open flicker).
-  if (fetched && state.tab === 'home' && state.loaded.home) renderQuiet(els.eventList, renderEvents);
+  const run = (async () => {
+    await Promise.all(['football', 'cricket', 'other'].map(async (sport) => {
+      if (state.heroScores[sport]) return;
+      fetched = true;
+      try {
+        const list = asArray(await invoke('get_scores', { sport }));
+        if (src !== state.source) return; // switched mid-load: discard
+        state.heroScores[sport] = list;
+        state.rowScoreIndex[sport] = buildScoreIndex(list);
+      } catch {
+        if (src === state.source) state.heroScores[sport] = [];
+      }
+    }));
+    // Quiet: scores landing seconds after first paint must swap in
+    // place, not replay the group enter animation (first-open flicker).
+    if (fetched && src === state.source && state.tab === 'home' && state.loaded.home) {
+      renderQuiet(els.eventList, renderEvents);
+    }
+  })();
+  rowScoresInFlight = { src, promise: run };
+  try { await run; } finally {
+    if (rowScoresInFlight && rowScoresInFlight.promise === run) rowScoresInFlight = null;
+  }
 }
 
 function fmtKickoffTime(ev) {
@@ -3634,7 +4065,7 @@ function eventKebabItems(ev) {
   const isEnded = status === 'ended' || status === 'finished' || status === 'ft';
   const kickoffMs = eventKickoffMs(ev);
   if (!isLive && !isEnded && isFinite(kickoffMs) && kickoffMs > Date.now()) {
-    const on = reminderOn(ev.id);
+    const on = reminderOn(ev.id, ev);
     items.push({
       label: on ? 'Reminder on — turn off' : 'Remind me',
       icon: BELL_SVG,
@@ -3672,7 +4103,8 @@ function eventCard(ev) {
   if (isLive) {
     big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
       ? `${esc(rs.s1)} – ${esc(rs.s2)}`
-      : (rs && rs.scoreText ? esc(rs.scoreText) : '– –');
+      : (rs && rs.scoreText ? esc(rs.scoreText)
+        : state.source === 'durbar' ? '' : '– –');
     const parts = ['<span class="mc-live"><span class="live-dot"></span>LIVE</span>'];
     if (rs && rs.clock) parts.push(`<span>${esc(rs.clock)}</span>`);
     parts.push(`<span>${esc(streamsLabel(streams))}</span>`);
@@ -3835,18 +4267,20 @@ function renderEvents() {
 
 async function loadEvents(force) {
   if (loadInFlight.home) return loadInFlight.home;
+  const src = state.source;
   // Cached content on screen: refresh behind it — no skeleton, no
   // status flash. Skeleton only when there is nothing to show yet.
   const cached = state.events.live.length + state.events.upcoming.length
     + state.events.ended.length > 0;
   if (!cached) {
     showSkeletons(els.homeLoading, 6, 'skel-row');
-    els.homeStatus.textContent = 'Loading live events…';
+    els.homeStatus.textContent = `Loading ${sourceName(src)} matches…`;
   }
   els.homeError.classList.add('hidden');
   const run = (async () => {
   try {
-    const res = await invoke('get_live_events', { force: !!force });
+    const res = await invoke('get_live_events', { force: !!force, source: src });
+    if (src !== state.source) return; // switched mid-load: discard
     state.events = {
       live: asArray(res.live),
       upcoming: asArray(res.upcoming),
@@ -3870,23 +4304,25 @@ async function loadEvents(force) {
     const n = state.events.live.length + state.events.upcoming.length + state.events.ended.length;
     els.homeStatus.textContent =
       `${state.events.live.length} live · ${state.events.upcoming.length} upcoming · ${state.events.ended.length} ended` +
-      (state.mirrorServerTime ? ` · token feed ${state.mirrorServerTime}` : ' · token feed unavailable') +
+      (src === 'durbar' ? ' · Durbar Sportz'
+        : state.mirrorServerTime ? ` · token feed ${state.mirrorServerTime}` : ' · token feed unavailable') +
       (MOCK ? ' · demo data (no desktop shell)' : '');
     // Row scores fill in once the Scores feed answers; the first
     // render already happened above, this re-renders with scores.
     ensureRowScores();
   } catch (e) {
+    if (src !== state.source) return; // switched mid-load: discard
     els.homeLoading.classList.add('hidden');
     if (cached) {
       // Keep the cached list; a failed background refresh is a
       // toast, not an error page replacing good content.
-      toast('Could not refresh live events — showing the last loaded list.');
+      toast(`Could not refresh ${sourceName(src)} matches — showing the last loaded list.`);
       return;
     }
-    els.homeError.innerHTML = `Could not load live events: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryEvents" type="button">Retry</button>`;
+    els.homeError.innerHTML = `Could not load ${sourceName(src)} matches: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryEvents" type="button">Retry</button>`;
     els.homeError.classList.remove('hidden');
     $('btnRetryEvents').onclick = () => loadEvents(true);
-    els.homeStatus.textContent = 'Live events failed to load — check your connection and retry.';
+    els.homeStatus.textContent = `Could not load ${sourceName(src)} matches — check your connection and retry.`;
   }
   })();
   loadInFlight.home = run;
@@ -3906,6 +4342,10 @@ const RACE_CAP_MS = 5000;
 const RACE_SERVERS = 3;
 
 function buildEventOptions(ev) {
+  // Capture the source at build time: a queued multi-view tile or
+  // mini player must still resolve against its own source after
+  // the user switches.
+  const src = state.source;
   const streams = Array.isArray(ev.streams) ? ev.streams : [];
   return streams.map((s, i) => ({
     label: s.title || ('Stream ' + (i + 1)),
@@ -3918,7 +4358,7 @@ function buildEventOptions(ev) {
     fastest: false,
     failReason: null,
     _resolved: null,
-    resolve: () => invoke('resolve_stream', { eventId: ev.id, streamId: s.id }),
+    resolve: () => invoke('resolve_stream', { eventId: ev.id, streamId: s.id, source: src }),
   }));
 }
 
@@ -4082,7 +4522,14 @@ async function playOptions(options, playCtx, racePromise) {
   if (racePromise) {
     racePromise.catch(() => null).then((race) => {
       if (race && race.done) {
-        race.done.then(() => { if (window.VertexPlayer) window.VertexPlayer.resortStreams(); });
+        // Only re-sort the player still showing THIS stream: a
+        // late race must not reorder a different match/channel
+        // the user opened (or zapped to) meanwhile.
+        race.done.then(() => {
+          if (window.VertexPlayer && playerKeyNow() === playCtx.key) {
+            window.VertexPlayer.resortStreams();
+          }
+        });
       }
     });
   }
@@ -4158,7 +4605,8 @@ async function playEventFastest(ev) {
   await playOptions(options, playCtx, raceP);
 }
 
-function channelOptions(ch) {
+function channelOptions(ch, feedSource) {
+  const src = feedSource || state.source; // captured: see buildEventOptions
   const streams = Array.isArray(ch.streams) ? ch.streams : [];
   const chId = ch.id != null ? String(ch.id) : ch.name;
   const ordered = streams
@@ -4181,7 +4629,7 @@ function channelOptions(ch) {
       failReason: null,
       _resolved: null,
       _healthKey: { channelId: chId, index: i, total: streams.length },
-      resolve: () => invoke('resolve_channel', { channelId: chId, streamIndex: i }),
+      resolve: () => invoke('resolve_channel', { channelId: chId, streamIndex: i, source: src }),
     };
   });
 }
@@ -4209,11 +4657,11 @@ function channelMultiViewItem(ch) {
 // toasts the reason, zap skips the channel. Multi-stream channels
 // race their servers behind the already-open player shell (the race
 // never gates the shell), then re-sort for failover.
-function channelPlayDescriptor(ch) {
+function channelPlayDescriptor(ch, feedSource) {
   const streams = Array.isArray(ch.streams) ? ch.streams : [];
   if (!streams.length) return null;
   const chId = ch.id != null ? String(ch.id) : ch.name;
-  const opts = channelOptions(ch);
+  const opts = channelOptions(ch, feedSource);
   if (opts.length === 1 && !opts[0].available) return null;
   sortOptionsByLatency(opts);
   markFastest(opts);
@@ -4231,9 +4679,14 @@ function channelPlayDescriptor(ch) {
     afterOpen: opts.length > 1 ? () => {
       if (raceStarted) return;
       raceStarted = true;
+      const key = 'ch:' + chId;
       raceStreams(opts).then((race) => {
         if (race && race.done) {
-          race.done.then(() => { if (window.VertexPlayer) window.VertexPlayer.resortStreams(); });
+          race.done.then(() => {
+            if (window.VertexPlayer && playerKeyNow() === key) {
+              window.VertexPlayer.resortStreams();
+            }
+          });
         }
       }).catch(() => {});
     } : null,
@@ -4246,7 +4699,7 @@ function openChannelStreams(ch, zapCtx) {
     toast('No streams listed for this channel yet.');
     return;
   }
-  const built = channelPlayDescriptor(ch);
+  const built = channelPlayDescriptor(ch, zapCtx && zapCtx.source);
   if (!built) {
     toast('This channel has no playable stream URL in the feed right now.');
     return;
@@ -4349,7 +4802,7 @@ function channelStatusText(shown) {
   const base = shown === total
     ? `${total} channel${total === 1 ? '' : 's'}`
     : `${shown} of ${total} channels`;
-  return base + (MOCK ? ' · demo data (no desktop shell)' : '');
+  return base + ' · ' + sourceName() + (MOCK ? ' · demo data (no desktop shell)' : '');
 }
 
 function renderChannels() {
@@ -4415,15 +4868,17 @@ function renderChannels() {
 
 async function loadChannels(force) {
   if (loadInFlight.channels) return loadInFlight.channels;
+  const src = state.source;
   const cached = state.channels.length > 0;
   if (!cached) {
     showSkeletons(els.channelLoading, 12, 'skel-card');
-    els.channelStatus.textContent = 'Loading channels…';
+    els.channelStatus.textContent = `Loading ${sourceName(src)} channels…`;
   }
   els.channelError.classList.add('hidden');
   const run = (async () => {
   try {
-    const res = await invoke('get_channels');
+    const res = await invoke('get_channels', { source: src });
+    if (src !== state.source) return; // switched mid-load: discard
     const parsed = parseChannels(res);
     state.channels = parsed.channels;
     state.channelCategories = parsed.categories;
@@ -4434,15 +4889,16 @@ async function loadChannels(force) {
     if (cached) renderQuiet(els.channelGrid, renderChannels);
     else renderChannels(); // sets the (filtered) header count
   } catch (e) {
+    if (src !== state.source) return; // switched mid-load: discard
     els.channelLoading.classList.add('hidden');
     if (cached) {
-      toast('Could not refresh channels — showing the last loaded list.');
+      toast(`Could not refresh ${sourceName(src)} channels — showing the last loaded list.`);
       return;
     }
-    els.channelError.innerHTML = `Could not load channels: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryChannels" type="button">Retry</button>`;
+    els.channelError.innerHTML = `Could not load ${sourceName(src)} channels: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryChannels" type="button">Retry</button>`;
     els.channelError.classList.remove('hidden');
     $('btnRetryChannels').onclick = () => loadChannels(true);
-    els.channelStatus.textContent = 'Channels failed to load — check your connection and retry.';
+    els.channelStatus.textContent = `Could not load ${sourceName(src)} channels — check your connection and retry.`;
   }
   })();
   loadInFlight.channels = run;
@@ -4518,6 +4974,8 @@ function renderHighlights() {
 }
 
 async function loadHighlights(force) {
+  if (state.source === 'durbar') return; // no Durbar Sportz highlights
+  const src = state.source;
   if (loadInFlight.highlights) return loadInFlight.highlights;
   const cached = state.highlights.length > 0;
   if (!cached) {
@@ -4528,6 +4986,7 @@ async function loadHighlights(force) {
   const run = (async () => {
   try {
     const res = await invoke('get_highlights');
+    if (src !== state.source) return; // switched mid-load: discard
     state.highlights = asArray(res);
     state.loaded.highlights = true;
     state.dataVersion.highlights++;
@@ -4536,6 +4995,7 @@ async function loadHighlights(force) {
     else renderHighlights();
     els.hlStatus.textContent = `${state.highlights.length} highlights${MOCK ? ' · demo data (no desktop shell)' : ''}`;
   } catch (e) {
+    if (src !== state.source) return; // switched mid-load: discard
     els.hlLoading.classList.add('hidden');
     if (cached) {
       toast('Could not refresh highlights — showing the last loaded list.');
@@ -4608,6 +5068,8 @@ function renderScores() {
 }
 
 async function loadScores(force) {
+  if (state.source === 'durbar') return; // no Durbar Sportz scores
+  const src = state.source;
   const sport = state.scoreSport;
   if (!force && state.scoresCache[sport]) {
     // Instant cached return; skip the rebuild when nothing moved.
@@ -4625,6 +5087,7 @@ async function loadScores(force) {
   const run = (async () => {
   try {
     const res = await invoke('get_scores', { sport });
+    if (src !== state.source) return; // switched mid-load: discard
     let list = asArray(res);
     if (!list.length && res && typeof res === 'object' && !Array.isArray(res)) {
       list = asArray(res[sport]) || asArray(res.matches) || [];
@@ -4636,6 +5099,7 @@ async function loadScores(force) {
     else renderScores();
     els.scoreStatus.textContent = `${list.length} ${sport} score${list.length === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`;
   } catch (e) {
+    if (src !== state.source) return; // switched mid-load: discard
     els.scoreLoading.classList.add('hidden');
     if (cached) {
       toast('Could not refresh scores — showing the last loaded list.');
@@ -5438,6 +5902,10 @@ const LAT_UNKNOWN_RETRY_MS = 60 * 1000;
 const LAT_WATCHDOG_MS = 20 * 1000;
 const latCache = new Map(); // kind:playlistId:id -> { ms, health, streams, at, complete }
 const latInFlight = { krira: false, iptv: false };
+// Durbar Sportz lists ~234 channels: the first probe pass after a
+// switch caps smaller so visible chips land fast; later passes
+// (scroll / periodic) use the normal cap and fill the rest.
+let durbarLatFirstPass = true;
 let latPending = false;
 
 function normalizeHealth(h) {
@@ -5587,7 +6055,13 @@ function latBadgeHtml(kind, playlistId, id, opts) {
   const feed = Array.isArray(o.feedStreams) && o.feedStreams.length
     ? o.feedStreams.map((s) => (streamAvailable(s) ? 'u' : 'f')).join('') : '';
   const cls = 'lat-badge' + (o.inline ? ' inline' : '') + (chip.cls ? ' ' + chip.cls : '');
-  return `<span class="${cls}" data-lat-badge data-lat-kind="${esc(kind)}" data-lat-playlist="${esc(playlistId || '')}" data-lat-id="${esc(id)}" data-lat-feed="${feed}" data-lat-offline="${chip.cardOffline ? '1' : '0'}" title="${esc(chip.title)}">${esc(chip.text)}</span>`;
+  // Which feed source to ping for this badge: the current source
+  // for Channels cards, the entry's own source for a custom-list /
+  // search channel from the other source.
+  const feedSource = kind === 'krira'
+    ? (o.feedSource === 'durbar' || o.feedSource === 'vertex' ? o.feedSource : state.source)
+    : '';
+  return `<span class="${cls}" data-lat-badge data-lat-kind="${esc(kind)}" data-lat-playlist="${esc(playlistId || '')}" data-lat-id="${esc(id)}" data-lat-source="${esc(feedSource)}" data-lat-feed="${feed}" data-lat-offline="${chip.cardOffline ? '1' : '0'}" title="${esc(chip.title)}">${esc(chip.text)}</span>`;
 }
 const latCardCache = new WeakMap(); // badge el -> card el (closest() per paint was measurable at 400 badges)
 function latCardOf(el) {
@@ -5794,8 +6268,7 @@ function paintLatUnknown(kind, ids) {
 async function measureLatency(force) {
   if (document.hidden || isFullOpen()) return;
   const now = Date.now();
-  const kriraVisible = [];
-  const kriraPrefetch = [];
+  const kriraBySource = new Map(); // source -> { visible: [], prefetch: [] }
   const iptvByPlaylist = new Map(); // pid -> { visible: [], prefetch: [] }
   // Read phase first, write phase after: interleaving badge paints
   // (writes) with getBoundingClientRect (reads) forced a fresh
@@ -5820,9 +6293,10 @@ async function measureLatency(force) {
       kind: el.dataset.latKind,
       pid: el.dataset.latPlaylist || '',
       id: el.dataset.latId,
+      feedSource: el.dataset.latSource || state.source,
     });
   });
-  scanned.forEach(({ el, visible, kind, pid, id }) => {
+  scanned.forEach(({ el, visible, kind, pid, id, feedSource }) => {
     const hit = healthEntryFor(kind, pid, id);
     if (hit && !latEntryStale(hit, now, force)) {
       // Fresh cache paints instantly (page revisit) — no probe.
@@ -5832,7 +6306,10 @@ async function measureLatency(force) {
       if (visible) paintLatBadge(el, hit);
       return;
     }
-    if (kind === 'krira') (visible ? kriraVisible : kriraPrefetch).push(id);
+    if (kind === 'krira') {
+      if (!kriraBySource.has(feedSource)) kriraBySource.set(feedSource, { visible: [], prefetch: [] });
+      kriraBySource.get(feedSource)[visible ? 'visible' : 'prefetch'].push(id);
+    }
     else {
       if (!iptvByPlaylist.has(pid)) iptvByPlaylist.set(pid, { visible: [], prefetch: [] });
       iptvByPlaylist.get(pid)[visible ? 'visible' : 'prefetch'].push(id);
@@ -5847,25 +6324,37 @@ async function measureLatency(force) {
   // resolve budgets, which is how visible chips waited behind the
   // whole grid. Results still stream back per card via
   // latency:result events, so no chip waits for a batch to finish.
-  const kriraIds = latencyProbeOrder(kriraVisible, kriraPrefetch, 160);
-  if (kriraIds.length) {
+  // Grouped by feed source: the current source's grid is the bulk,
+  // a custom-list/search badge from the other source pings its own.
+  const kriraWork = [...kriraBySource.entries()]
+    .map(([feedSource, g]) => [feedSource,
+      latencyProbeOrder(g.visible, g.prefetch,
+        feedSource === 'durbar' && durbarLatFirstPass ? 48 : 160),
+      g.visible])
+    .filter(([, ids]) => ids.length);
+  if (kriraWork.some(([feedSource]) => feedSource === 'durbar')) {
+    durbarLatFirstPass = false;
+  }
+  if (kriraWork.length) {
     if (latInFlight.krira) latPending = true;
     else {
       latInFlight.krira = true;
-      const visibleIds = [...new Set(kriraVisible)];
+      const visibleIds = [...new Set(kriraWork.flatMap(([, , v]) => v))];
       setTimeout(() => paintLatUnknown('krira', visibleIds), LAT_WATCHDOG_MS);
       jobs.push((async () => {
         try {
-          for (const chunk of chunks(kriraIds, 64)) {
-            try {
-              const res = await invoke('channel_latency', { channelIds: chunk });
-              (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('krira', '', r));
-            } catch {
-              // Batch failed (feed load): verdict is "Unknown",
-              // not an eternal dash; later chunks would fail the
-              // same way, so stop and let the retry pass re-probe.
-              paintLatUnknown('krira', chunk);
-              break;
+          for (const [feedSource, kriraIds] of kriraWork) {
+            for (const chunk of chunks(kriraIds, 64)) {
+              try {
+                const res = await invoke('channel_latency', { channelIds: chunk, source: feedSource });
+                (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('krira', '', r));
+              } catch {
+                // Batch failed (feed load): verdict is "Unknown",
+                // not an eternal dash; later chunks would fail the
+                // same way, so stop and let the retry pass re-probe.
+                paintLatUnknown('krira', chunk);
+                break;
+              }
             }
           }
         } finally {
@@ -5999,7 +6488,7 @@ function gsEnsureLoaded() {
   if (gsLazyDone) return;
   gsLazyDone = true;
   if (!state.loaded.channels) loadChannels(false);
-  if (!state.loaded.highlights) loadHighlights(false);
+  if (state.source !== 'durbar' && !state.loaded.highlights) loadHighlights(false);
 }
 function gsLocalGroups(q) {
   const groups = [];
@@ -6049,6 +6538,7 @@ function gsLocalGroups(q) {
         healthKey: reason ? null : (entry.source === 'krira'
           ? {
             kind: 'krira', playlistId: '', id: entry.channelId,
+            feedSource: entry.feedSource,
             feedStreams: live && Array.isArray(live.streams) ? live.streams : null,
           }
           : { kind: 'iptv', playlistId: entry.playlistId, id: entry.itemId }),
@@ -6067,6 +6557,7 @@ function gsLocalGroups(q) {
       healthKey: {
         kind: 'krira', playlistId: '',
         id: ch.id != null ? ch.id : ch.name,
+        feedSource: state.source,
         feedStreams: Array.isArray(ch.streams) ? ch.streams : null,
       },
       addEntry: customEntryForKrira(ch),
@@ -6091,7 +6582,7 @@ function gsLocalGroups(q) {
       };
     });
   if (favItems.length) groups.push({ title: 'Favourites', items: favItems });
-  const highlights = state.highlights
+  const highlights = (state.source === 'durbar' ? [] : state.highlights)
     .filter((h) => {
       const f = hlFields(h);
       return [f.title, f.t1, f.t2, f.tourn].join(' ').toLowerCase().includes(q);
@@ -6139,7 +6630,7 @@ function gsRender(groups, query, iptvPending) {
         + '</span>'
         + (hk
           ? latBadgeHtml(hk.kind, hk.playlistId, hk.id,
-            { inline: true, feedStreams: hk.feedStreams })
+            { inline: true, feedStreams: hk.feedStreams, feedSource: hk.feedSource })
           : item.offline
             ? '<span class="lat-badge inline offline">Offline</span>' : '')
         + (item.addEntry ? '<span class="gs-pl"></span>' : '');
@@ -6193,6 +6684,7 @@ function gsActivate(idx) {
 }
 async function gsRun(rawQuery) {
   const seq = ++gsSeq;
+  const src = state.source;
   const q = rawQuery.trim().toLowerCase();
   if (!q) { gsClose(); return; }
   gsEnsureLoaded();
@@ -6201,7 +6693,7 @@ async function gsRun(rawQuery) {
   gsRender(groups, rawQuery, true);
   try {
     const hits = await invoke('search_iptv', { query: rawQuery.trim() });
-    if (seq !== gsSeq) return;
+    if (seq !== gsSeq || src !== state.source) return;
     const iptvItems = (Array.isArray(hits) ? hits : [])
       // Favourites and custom-playlist channels already listed
       // from the local stores: no duplicates.
@@ -6231,7 +6723,7 @@ async function gsRun(rawQuery) {
     }
     gsRender(groups, rawQuery, false);
   } catch {
-    if (seq === gsSeq) gsRender(groups, rawQuery, false);
+    if (seq === gsSeq && src === state.source) gsRender(groups, rawQuery, false);
   }
 }
 function wireGlobalSearch() {
@@ -6363,13 +6855,13 @@ async function refreshAll() {
   els.refresh.disabled = true;
   els.refresh.classList.add('spinning');
   try {
-    await invoke('refresh_feeds').catch(() => {});
+    await invoke('refresh_feeds', { source: state.source }).catch(() => {});
     state.loaded = { home: false, channels: false, highlights: false, scores: false, iptv: state.loaded.iptv };
     await loadEvents(true);
     if (state.tab === 'channels') await loadChannels(true);
-    if (state.tab === 'highlights') await loadHighlights(true);
-    if (state.tab === 'scores') await loadScores(true);
-    toast('Feeds refreshed.');
+    if (state.source !== 'durbar' && state.tab === 'highlights') await loadHighlights(true);
+    if (state.source !== 'durbar' && state.tab === 'scores') await loadScores(true);
+    toast(`${sourceName()} feeds refreshed.`);
   } finally {
     els.refresh.disabled = false;
     els.refresh.classList.remove('spinning');
@@ -6834,6 +7326,15 @@ $('btnXtreamSave').addEventListener('click', async () => {
 
 (() => {
   syncNavButtons();
+  if (MOCK) {
+    const q0 = new URLSearchParams(location.search);
+    const mockSource = q0.get('mockSource');
+    if (SOURCE_NAMES[mockSource] && mockSource !== state.source) {
+      state.source = mockSource;
+      try { localStorage.setItem('vertex.source', mockSource); } catch { /* private mode */ }
+      syncSourceUi();
+    }
+  }
   // app_version must not gate the first events load: fire both,
   // paint the version labels whenever the answer lands.
   invoke('app_version').then((v) => {
@@ -6854,6 +7355,7 @@ $('btnXtreamSave').addEventListener('click', async () => {
     if (mockTab && VIEWS[mockTab]) {
       goTab(mockTab);
     }
+    if (q.get('mockSourceMenu') === '1') openSourceMenu(false);
   }
   applyBufferPref();
   loadProxySettings();

@@ -1351,7 +1351,11 @@ pub async fn load_merged_channels_feed(
 pub async fn get_live_events(
     state: State<'_, crate::AppState>,
     force: bool,
+    source: Option<String>,
 ) -> Result<LiveEventsResult, String> {
+    if crate::durbar::source_is_durbar(source.as_deref())? {
+        return crate::durbar::live_events(&state.api.client(), force).await;
+    }
     let (result, _merged) =
         load_merged_live_feeds(&state.api.client(), &state.cache_dir, force).await?;
     Ok(result)
@@ -1370,7 +1374,14 @@ pub async fn get_live_events(
 /// frontend can rely on `data.playlists` / `data.categories`. A
 /// `data`-wrapped feed is accepted as well.
 #[tauri::command]
-pub async fn get_channels(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
+pub async fn get_channels(
+    state: State<'_, crate::AppState>,
+    source: Option<String>,
+    force: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    if crate::durbar::source_is_durbar(source.as_deref())? {
+        return crate::durbar::channels(&state.api.client(), force.unwrap_or(false)).await;
+    }
     let feed = load_merged_channels_feed(&state.api.client(), &state.cache_dir, false).await?;
     let source = feed.get("data").unwrap_or(&feed);
     let playlists = source
@@ -1513,7 +1524,13 @@ pub async fn get_scores(
 /// invalidation path. Result lists keep the fixed label order
 /// regardless of completion order.
 #[tauri::command]
-pub async fn refresh_feeds(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
+pub async fn refresh_feeds(
+    state: State<'_, crate::AppState>,
+    source: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if crate::durbar::source_is_durbar(source.as_deref())? {
+        return crate::durbar::refresh(&state.api.client()).await;
+    }
     let client = state.api.client();
     let cache_dir = &state.cache_dir;
     // One single-repo feed, force-fetched and cached (disk + memory).
@@ -1912,7 +1929,7 @@ mod tests {
 
     #[test]
     fn app_version_matches_cargo() {
-        assert_eq!(app_version(), "0.4.18");
+        assert_eq!(app_version(), "0.4.19");
     }
 
     #[tokio::test]
