@@ -880,6 +880,9 @@ async function openAdopted(h) {
   });
   await sleep(10);
   assert.equal(calls[0], 1);
+  // Multi-view entry is fullscreen-player only (2026-12-09).
+  h.P._fsOn = true;
+  h.P._applyAspect();
   h.els['p-multiview'].onclick(); // the player multi-view button
   await sleep(10);
   return calls;

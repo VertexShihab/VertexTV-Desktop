@@ -234,8 +234,49 @@ test('multi-view top / mini bottom swap: positions, labels, direct entry', async
     title: 'Team A vs Team B', sub: 'UEFA Champions League', streamIndex: 0,
     streams: [{ label: 'Server 1', resolve: async () => ({ proxy_url: 'x' }) }],
   };
+  // Fullscreen player only (user order 2026-12-09): windowed the
+  // button is hidden and clicking it does nothing.
+  h.P._applyAspect();
+  assert.equal(h.els['p-multiview'].classList.contains('hidden'), true,
+    'multi-view button hidden in windowed player');
   h.els['p-multiview'].onclick();
-  assert.equal(entered, 1, 'button enters multi-view directly (no queue)');
+  assert.equal(entered, 0, 'no multi-view action from windowed player');
+  // Fullscreen: entry shows and enters directly (no queue).
+  h.P._fsOn = true;
+  h.P._applyAspect();
+  assert.equal(h.els['p-multiview'].classList.contains('hidden'), false,
+    'multi-view button shown in fullscreen player');
+  h.els['p-multiview'].onclick();
+  assert.equal(entered, 1, 'fullscreen button enters multi-view directly (no queue)');
+});
+
+test('multi-view entry: none in mini player, no action there', () => {
+  const h = loadPlayer();
+  let entered = 0;
+  h.sandbox.MultiView = { enterFromPlayer: () => { entered++; return true; } };
+  h.P.ctx = { title: 'Team A vs Team B', sub: 'League', streamIndex: 0, streams: [] };
+  // Even coming from fullscreen, mini has no multi-view entry.
+  h.P._fsOn = true;
+  h.sandbox.document.fullscreenElement = h.root;
+  h.P._applyAspect();
+  assert.equal(h.els['p-multiview'].classList.contains('hidden'), false);
+  h.P._enterMini();
+  assert.equal(h.P.mini, true);
+  assert.equal(h.els['p-multiview'].classList.contains('hidden'), true,
+    'multi-view button hidden in mini player');
+  h.els['p-multiview'].onclick();
+  assert.equal(entered, 0, 'no multi-view action from mini player');
+  // The mini bar itself carries no multi-view button at all.
+  const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.html'), 'utf8');
+  const barStart = html.indexOf('id="p-mini-bar"');
+  const bar = html.slice(barStart, html.indexOf('</div>', barStart));
+  assert.doesNotMatch(bar, /multiview|multi-view/i, 'no multi-view in mini bar');
+  // Back to windowed full player: still no entry (fullscreen only).
+  h.P._exitMini();
+  assert.equal(h.els['p-multiview'].classList.contains('hidden'), true,
+    'multi-view button still hidden after leaving mini (windowed)');
+  h.els['p-multiview'].onclick();
+  assert.equal(entered, 0);
 });
 
 test('clean mini: only play/title/expand/close, no seekbar or chrome', () => {

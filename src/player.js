@@ -398,6 +398,12 @@
       els.aspectBtn.textContent = r;
       els.aspectBtn.classList.toggle('hidden', !P._fsOn);
     }
+    // Multi-view entry is FULLSCREEN-player only (user order
+    // 2026-12-09): hidden in the windowed player and in mini
+    // (mini is never fullscreen), shown only while fullscreen.
+    // _applyAspect runs on open and on every fullscreen change,
+    // so this stays in sync with _fsOn.
+    if (els.mvBtn) els.mvBtn.classList.toggle('hidden', !P._fsOn || !!P.mini);
   };
 
   P._cycleAspect = function () {
@@ -2206,6 +2212,7 @@
     if (P._mvAdopted) { P.restoreFromMultiView('mini'); return; }
     if (document.fullscreenElement) P._toggleFullscreen();
     P.mini = true;
+    P._applyAspect(); // multi-view entry hidden in mini, always
     els.root.classList.add('mini');
     P._applySavedMiniPos();
     els.miniTitle.textContent = (P.ctx && P.ctx.title) || '';
@@ -2221,6 +2228,7 @@
   P._exitMini = function () {
     if (P._mvAdopted) { P.restoreFromMultiView('full'); return; }
     P.mini = false;
+    P._applyAspect(); // windowed again: multi-view stays hidden
     els.root.classList.remove('mini');
     els.root.classList.remove('dragging');
     P._clearMiniPosInline();
@@ -3236,6 +3244,10 @@
     // element itself moves; see handoffToMultiView), beside an
     // empty + tile for adding live matches.
     if (els.mvBtn) els.mvBtn.onclick = () => {
+      // Fullscreen player only (user order 2026-12-09): no
+      // multi-view action from the windowed player or the mini
+      // player, even if a click somehow reaches the hidden button.
+      if (!P._fsOn || P.mini) return;
       if (!window.MultiView || typeof window.MultiView.enterFromPlayer !== 'function') {
         P._toast('Multi-view is not available yet.');
         return;

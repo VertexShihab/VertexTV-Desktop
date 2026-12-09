@@ -653,7 +653,10 @@ window.__loadVendor = (function () {
         <div class="p-title-row"><div class="p-title" id="p-title"></div><span id="p-live" class="live-badge" hidden>LIVE</span></div>
         <div class="p-sub" id="p-sub"></div>
       </div>
-      <button id="p-multiview" class="p-btn" type="button" aria-label="Multi-view" title="Multi-view"></button>
+      <!-- Multi-view entry: FULLSCREEN player only (user order
+           2026-12-09) — hidden windowed and in mini, shown by
+           player.js _applyAspect() when fullscreen starts. -->
+      <button id="p-multiview" class="p-btn hidden" type="button" aria-label="Multi-view" title="Multi-view"></button>
       <button id="p-pip-top" class="p-btn" type="button" aria-label="Picture in picture"></button>
       <button id="p-settings-top" class="p-btn" type="button" aria-label="Playback settings"></button>
     </div>
