@@ -228,6 +228,16 @@
   };
   els.shell = els.root.querySelector('.player-shell');
 
+  // Multi-view adoption (Sportzfy-style, 2026-12-09): the actual
+  // #video element moves into a multi-view tile, engines attached,
+  // so entering multi-view never re-resolves or rebuffers. While
+  // adopted the player root is hidden but the stream is still
+  // "open" for recovery/watchdog purposes — _pHidden() is the
+  // guard those paths use instead of els.root.hidden. Chrome,
+  // keyboard and idle stay root-hidden-gated, so they cannot
+  // fight multi-view. See handoffToMultiView/restoreFromMultiView.
+  function _pHidden() { return els.root.hidden && !P._mvAdopted; }
+
   const P = {
     hls: null,
     dash: null,           // dash.js MediaPlayer instance (DASH streams)
@@ -246,6 +256,10 @@
     _wheelAcc: 0, // accumulated wheel delta for the volume gate (§5)
     _downAt: 0, // pointerdown time on the video (hold guard for clicks)
     mini: false,          // mini player: floating corner box over the list
+    _mvAdopted: false,    // #video currently lives in a multi-view tile
+    _mvHome: null,        // { parent, next } slot #video returns to
+    _mvSavedMuted: false, // mute pref to restore after multi-view
+    _mvSuspended: false,  // multi-view minimized ("Add more"): tile paused on purpose
     _diag: null,          // { tOpen, tManifest, tFirstFrame } per open()
     scrubbing: false,
     pendingSeek: null,
@@ -366,7 +380,7 @@
   // routes the app-bar maximise button + title-bar double-click to
   // fullscreen only in this state (AniStation app.js pattern).
   P.isPlayerOpen = function () {
-    return !els.root.hidden && !P.mini;
+    return !els.root.hidden && !P.mini && !P._mvAdopted;
   };
 
   // A-key aspect ratio (AniStation v0.5.2, player.js:672-691).
@@ -434,6 +448,18 @@
   /* ------------------------------ open / close ------------------------------ */
 
   P.open = async function (ctx) {
+    // A new single stream supersedes an adopted multi-view tile:
+    // multi-view drops the adopted tile (other tiles keep their
+    // session), the element comes home, then the open proceeds.
+    if (P._mvAdopted) {
+      const mv = window.MultiView;
+      if (mv && typeof mv._adoptedTakenOver === 'function') {
+        try { mv._adoptedTakenOver(); } catch (_) { /* restore below still runs */ }
+      }
+      P._restoreVideoHome();
+      P._mvAdopted = false;
+      P._mvSuspended = false;
+    }
     P._gen++;
     const gen = P._gen;
     P.ctx = { ...ctx, streamIndex: ctx.streamIndex || 0 };
@@ -488,6 +514,21 @@
   };
 
   P.close = function () {
+    // Closing while adopted (media Stop key, app nav): bring the
+    // element home and unhide synchronously so the normal close
+    // path below runs; multi-view drops the tile via the hook.
+    // (Multi-view's own teardown calls restoreFromMultiView
+    // ('close'), which lands here with adoption already cleared.)
+    if (P._mvAdopted) {
+      const mv = window.MultiView;
+      P._restoreVideoHome();
+      P._mvAdopted = false;
+      P._mvSuspended = false;
+      els.root.hidden = false;
+      if (mv && typeof mv._adoptedTakenOver === 'function') {
+        try { mv._adoptedTakenOver(); } catch (_) { /* close proceeds */ }
+      }
+    }
     // Already closed (e.g. pointerdown + click both fired): nothing to do.
     if (els.root.hidden && !document.fullscreenElement) return;
     P._gen++;
@@ -571,7 +612,7 @@
   // buffered ranges report empty still is.
   P._isProgressing = function (now) {
     const v = els.video;
-    return !els.root.hidden && !!P.ctx && !v.paused && !v.ended
+    return !_pHidden() && !!P.ctx && !v.paused && !v.ended
       && v.readyState >= 2 && !!P._lastProgressAt
       && (now || performance.now()) - P._lastProgressAt <= 3500;
   };
@@ -579,6 +620,18 @@
   P._hideError = function () {
     P._errorVisible = false;
     els.error.classList.add('hidden');
+    P._mvNotify('playing');
+  };
+
+  // While adopted, the player spinner/stage/error card live in the
+  // hidden root — mirror the state onto the multi-view tile
+  // instead (loading / playing / error / server-changed).
+  P._mvNotify = function (kind, msg) {
+    if (!P._mvAdopted) return;
+    const mv = window.MultiView;
+    if (mv && typeof mv._adoptedStatus === 'function') {
+      try { mv._adoptedStatus(kind, msg); } catch (_) { /* tile paint is best-effort */ }
+    }
   };
 
   // One observed playhead advance: clears every loading/error
@@ -592,7 +645,7 @@
     P._loadInFlight = false;
     els.spinner.classList.remove('on');
     P._setStage(null);
-    P._hideError();
+    P._hideError(); // also clears the adopted tile status
     if (P._recoverPhase === 'acted' || P._recoverPhase === 'loading') {
       P._recoverPhase = null;
       P._recoverActive = false;
@@ -650,7 +703,7 @@
     const p = P._pendingRecovery;
     if (!p) return;
     now = now || performance.now();
-    if (els.root.hidden || !P.ctx || p.gen !== P._gen) { P._pendingRecovery = null; return; }
+    if (_pHidden() || !P.ctx || p.gen !== P._gen) { P._pendingRecovery = null; return; }
     // User pause: decide on resume, not over a still frame. An
     // engine/EOF pause (mpegts.js pauses the element when the live
     // connection ends and the buffer drains) is NOT a user pause —
@@ -690,7 +743,7 @@
   // decision is cancelled outright. It surfaces only once progress
   // has genuinely stopped — the full failure ladder, completed.
   P._showErrorWith = function (title, body, force) {
-    if (els.root.hidden) return; // closed already — nothing to report on
+    if (_pHidden()) return; // closed already — nothing to report on
     if (!force && P._isProgressing()) {
       P._deferRecovery('error', { title, body });
       return;
@@ -709,6 +762,7 @@
     if (els.errBody) els.errBody.textContent = body;
     P._errorVisible = true;
     els.error.classList.remove('hidden');
+    P._mvNotify('error', title);
   };
 
   /* ------------------------------ recovery ------------------------------
@@ -771,13 +825,14 @@
     if (!P._isProgressing(now)) {
       els.spinner.classList.add('on');
       P._setStage('Reconnecting…');
+      P._mvNotify('loading', 'Reconnecting…');
     }
   };
 
   // In-place retry with backoff (HLS startLoad / recoverMediaError).
   // `action` runs after the backoff if this stream is still current.
   P._recoverInPlace = function (kind, gen, action) {
-    if (!P.ctx || els.root.hidden) return;
+    if (!P.ctx || _pHidden()) return;
     if (P._recoverBusy()) return; // a retry is already scheduled/deferred
     const cap = kind === 'media' ? RECOVER_MEDIA_MAX : P._recoverBackoffMs.inplace.length;
     if (P._recoverInplace >= cap || !P._recoverWindowOpen()) {
@@ -790,7 +845,7 @@
     P._recoverPhase = 'scheduled';
     P._recoverTimer = setTimeout(() => {
       P._recoverTimer = null;
-      if (gen !== P._gen || els.root.hidden || !P.ctx) return;
+      if (gen !== P._gen || _pHidden() || !P.ctx) return;
       // Data flowing again on its own: startLoad() would abort the
       // in-flight fragment of a stream that already recovered.
       if (P._bufEnd() > P._recoverBufAt + 2 && P._isProgressing()) {
@@ -807,7 +862,7 @@
   // Fail over to stream `next` (already chosen, current already
   // marked tried). Shared by escalation and deferred execution.
   P._doFailover = function (next) {
-    if (!P.ctx || els.root.hidden || next < 0 || !P.ctx.streams[next]) return;
+    if (!P.ctx || _pHidden() || next < 0 || !P.ctx.streams[next]) return;
     const cur = P.ctx.streams[P.ctx.streamIndex];
     P._toast('“' + ((cur && cur.label) || 'Server') + '” is not responding — trying ' + ((P.ctx.streams[next] || {}).label || 'next server') + '…');
     P.ctx.streamIndex = next;
@@ -827,7 +882,7 @@
   // another server exists, re-resolve for reconnect contexts, else
   // the error overlay.
   P._escalateRecovery = function () {
-    if (!P.ctx || els.root.hidden) return;
+    if (!P.ctx || _pHidden()) return;
     if (P._recoverBusy()) return;
     if (P._failoverTried) P._failoverTried.add(P.ctx.streamIndex);
     const next = P._nextAvailableStream(P.ctx.streamIndex);
@@ -855,7 +910,7 @@
   // re-resolve killed a stream that was still playing from buffer
   // (measured: engine destroyed before the resolve result was known).
   P._recoverReResolve = function (forceExecute) {
-    if (!P.ctx || els.root.hidden) return;
+    if (!P.ctx || _pHidden()) return;
     if (!forceExecute && P._recoverBusy()) return; // already reconnecting
     // The window caps repeat attempts, but never blocks the FIRST
     // re-resolve: slow failure shapes (segment stall: 15 s fragment
@@ -883,7 +938,7 @@
     const token = P._recoverToken;
     P._recoverTimer = setTimeout(async () => {
       P._recoverTimer = null;
-      if (els.root.hidden || !P.ctx || token !== P._recoverToken) return;
+      if (_pHidden() || !P.ctx || token !== P._recoverToken) return;
       const stream = P.ctx.streams[P.ctx.streamIndex];
       if (!stream) { P._showError(); return; }
       // Pre-resolve with the old stream untouched. Only a proven
@@ -896,7 +951,7 @@
       let resolveErr = null;
       try { resolved = await stream.resolve(); } catch (e) { resolveErr = e; }
       P._preResolving = false;
-      if (els.root.hidden || !P.ctx || token !== P._recoverToken) return;
+      if (_pHidden() || !P.ctx || token !== P._recoverToken) return;
       if (resolveErr || !resolved || !(resolved.proxy_url || resolved.url)) {
         if (resolveErr) {
           const raw = (resolveErr && resolveErr.message ? resolveErr.message : String(resolveErr || 'resolve failed'))
@@ -947,7 +1002,7 @@
   P._armStallTimer = function (ms) {
     clearTimeout(P._stallTimer);
     P._stallTimer = setTimeout(() => {
-      if (els.root.hidden || !P.ctx) return;
+      if (_pHidden() || P._mvSuspended || !P.ctx) return;
       if (P._errorVisible) return;
       if (P._pendingRecovery) {
         P._checkPendingRecovery();
@@ -1033,7 +1088,7 @@
 
   P._watchdogTick = function () {
     const v = els.video;
-    if (els.root.hidden) return;
+    if (_pHidden() || P._mvSuspended) return;
     // Behind-live indicator keeps counting while paused behind live
     // (timeupdate stops when paused; this 2 s tick does not).
     if (P._behindLive) P._paintBehindLive();
@@ -1368,6 +1423,7 @@
     });
     P.ctx.streamIndex = Math.max(0, P.ctx.streams.indexOf(cur));
     P._renderMenu();
+    P._mvNotify('servers');
   };
 
   P._loadStream = async function (gen) {
@@ -1384,6 +1440,7 @@
       if (!P._recoverActionAt) P._recoverActionAt = performance.now();
     }
     P._loadInFlight = true;
+    P._mvNotify('loading');
     P._loadStartedAt = performance.now();
     P._lastProgressAt = 0; // stale progress must not gate the new load's UI
     P._lastProgressTime = 0;
@@ -1415,7 +1472,7 @@
       // A hard block proves this server offline right now; other
       // failures keep the prior verdict (inconclusive).
       if (/\b403\b|\b404\b|forbidden|not found/i.test(raw)) stream.health = 'offline';
-      if (gen !== P._gen || els.root.hidden) return; // closed/switched while resolving
+      if (gen !== P._gen || _pHidden()) return; // closed/switched while resolving
       P._loadInFlight = false;
       // Fail over to the next AVAILABLE server in picker order before
       // giving up: one dead server must not look like "nothing plays"
@@ -1886,6 +1943,11 @@
   /* ------------------------------ controls paint ------------------------------ */
 
   P._toggle = function () {
+    // OS media keys reach here while adopted; only the focused
+    // (audible) tile answers them, other tiles keep playing.
+    if (P._mvAdopted && window.MultiView
+        && typeof window.MultiView._adoptedFocused === 'function'
+        && !window.MultiView._adoptedFocused()) return;
     const v = els.video;
     if (v.paused) {
       const wasUserPaused = P._userPaused;
@@ -2069,6 +2131,7 @@
   // sync. A failed requestFullscreen MUST reset fsOn (v0.4.2 bug fix).
   // The fullscreen element is #player-root (VertexTV), not the document.
   P._toggleFullscreen = function () {
+    if (P._mvAdopted) return; // tile fullscreen belongs to multi-view
     if (P._fsOn) {
       P._fsOn = false;
       if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
@@ -2140,6 +2203,7 @@
     else P._clearMiniPosInline(); // CSS default: bottom-right corner
   };
   P._enterMini = function () {
+    if (P._mvAdopted) { P.restoreFromMultiView('mini'); return; }
     if (document.fullscreenElement) P._toggleFullscreen();
     P.mini = true;
     els.root.classList.add('mini');
@@ -2155,6 +2219,7 @@
   };
 
   P._exitMini = function () {
+    if (P._mvAdopted) { P.restoreFromMultiView('full'); return; }
     P.mini = false;
     els.root.classList.remove('mini');
     els.root.classList.remove('dragging');
@@ -2164,6 +2229,139 @@
     P._paintBehindLive();
     P._syncPlayerTitlebar();
     P._wake();
+  };
+
+  /* ------------------------------ multi-view handoff ------------------------------
+     Sportzfy-style entry (user order 2026-12-09): the multi-view
+     button moves the ACTUAL #video element into a tile. The
+     engine (hls.js / dash.js / mpegts.js / native) stays attached
+     to the element, so playback continues with no re-resolve and
+     no rebuffer. The player root hides; ctx, recovery and the
+     watchdog keep running against the tile (guards use
+     _pHidden()). Every exit path returns the element to its
+     recorded slot in .player-shell before the surface changes:
+       restoreFromMultiView('full')  expand adopted tile
+       restoreFromMultiView('mini')  exit-dialog Minimize (focused)
+       restoreFromMultiView('close') close all / tile X / replaced
+     Server chips on the adopted tile switch through
+     switchServerForMultiView, i.e. the same ctx.streamIndex +
+     _loadStream path as the settings server list, so player
+     state and tile highlight never desync. */
+
+  P._restoreVideoHome = function () {
+    const home = P._mvHome;
+    P._mvHome = null;
+    const parent = (home && home.parent) || els.shell;
+    if (!parent || els.video.parentNode === parent) return;
+    const next = home && home.next && home.next.parentNode === parent
+      ? home.next : (parent.children && parent.children[0]) || null;
+    if (next && typeof parent.insertBefore === 'function') parent.insertBefore(els.video, next);
+    else parent.appendChild(els.video);
+  };
+
+  // Returns { video, item } for multiview.js to build the adopted
+  // tile from, or null when there is nothing to hand off. The
+  // item's servers array IS ctx.streams (live objects): chip
+  // labels/health and the selected index stay in sync through
+  // failover and latency re-sorts.
+  P.handoffToMultiView = function () {
+    const ctx = P.ctx;
+    if (!ctx || els.root.hidden || P._mvAdopted) return null;
+    const stream = ctx.streams ? ctx.streams[ctx.streamIndex] : null;
+    if (!stream || typeof stream.resolve !== 'function') return null;
+    if (document.fullscreenElement === els.root && document.exitFullscreen) {
+      P._leavingFullscreen = true;
+      document.exitFullscreen().catch(() => {});
+    }
+    P.closeMenu();
+    clearTimeout(P._idle);
+    els.root.classList.remove('idle');
+    P._mvHome = { parent: els.video.parentNode || els.shell, next: els.video.nextSibling || null };
+    P._mvSavedMuted = !!els.video.muted;
+    P._mvAdopted = true;
+    P._mvSuspended = false;
+    P.mini = false;
+    els.root.classList.remove('mini');
+    els.root.classList.remove('dragging');
+    P._clearMiniPosInline();
+    els.miniBar.hidden = true;
+    els.root.hidden = true;
+    P._syncPlayerTitlebar(); // full app bar; multi-view sits under it
+    return {
+      video: els.video,
+      item: {
+        title: ctx.title || 'Stream', sub: ctx.sub || '',
+        key: ctx.key || null, isLive: ctx.isLive !== false,
+        adopted: true,
+        // Error card up at handoff: the tile shows it (with Retry)
+        // instead of a loading spinner over a dead stream.
+        error: P._errorVisible ? ((els.errTitle && els.errTitle.textContent) || 'Stream unavailable') : null,
+        servers: ctx.streams,
+        serverIndex: ctx.streamIndex || 0,
+        resolve: () => {
+          const cur = P.ctx && P.ctx.streams ? P.ctx.streams[P.ctx.streamIndex] : null;
+          if (!cur) return Promise.reject(new Error('No stream to resolve'));
+          return cur._resolved || cur.resolve();
+        },
+      },
+    };
+  };
+
+  P.restoreFromMultiView = function (mode) {
+    if (!P._mvAdopted) return false;
+    P._restoreVideoHome();
+    P._mvAdopted = false;
+    P._mvSuspended = false;
+    els.video.muted = P._mvSavedMuted;
+    els.root.hidden = false;
+    if (mode === 'close') { P.close(); return true; }
+    P._paintMute();
+    P._paintPlay();
+    P._mediaSyncState();
+    if (mode === 'mini') P._enterMini();
+    else {
+      P.mini = false;
+      els.root.classList.remove('mini');
+      els.miniBar.hidden = true;
+      P._syncPlayerTitlebar();
+      P._wake();
+    }
+    return true;
+  };
+
+  // Adopted-tile server chip: same switch as the settings list.
+  // Returns false for an unavailable server (multi-view toasts;
+  // the player toast lives in the hidden root).
+  P.switchServerForMultiView = function (i) {
+    if (!P._mvAdopted || !P.ctx || !P.ctx.streams[i]) return false;
+    const s = P.ctx.streams[i];
+    if (s.available === false) return false;
+    if (i === P.ctx.streamIndex) return true;
+    P.ctx.streamIndex = i;
+    P._failoverTried = new Set();
+    P._loadStream(P._gen);
+    return true;
+  };
+
+  // Adopted-tile Retry button: the error card's Retry, verbatim
+  // semantics (fresh resolve for the current server).
+  P.retryFromMultiView = function () {
+    if (!P.ctx) return false;
+    P._hideError();
+    els.spinner.classList.add('on');
+    P._failoverTried = new Set();
+    const cur = P.ctx.streams[P.ctx.streamIndex];
+    if (cur) { cur._resolved = null; cur.failReason = null; }
+    P._loadStream(P._gen);
+    return true;
+  };
+
+  // Multi-view "Add more" hides the session and pauses tiles on
+  // purpose; the watchdog/stall timer must not read that pause
+  // as a dead live stream and escalate behind the list.
+  P.setMultiViewSuspended = function (on) {
+    P._mvSuspended = !!on;
+    if (!on && P._mvAdopted) P._rebaselineWatchdog();
   };
 
   /* ------------------------------ maximised state ------------------------------ */
@@ -2601,7 +2799,7 @@
     const session = P._mediaSession();
     if (!session) return;
     try {
-      session.playbackState = els.root.hidden ? 'none' : (els.video.paused ? 'paused' : 'playing');
+      session.playbackState = _pHidden() ? 'none' : (els.video.paused ? 'paused' : 'playing');
     } catch (_) { /* read-only in some engines */ }
     P._mediaSyncPosition(true);
   };
@@ -2615,7 +2813,7 @@
   P._mediaSyncPosition = function (force) {
     const session = P._mediaSession();
     if (!session || typeof session.setPositionState !== 'function') return;
-    if (els.root.hidden || !P.ctx) return;
+    if (_pHidden() || !P.ctx) return;
     const v = els.video;
     let duration, position;
     if (isFinite(v.duration) && v.duration > 0) {
@@ -3032,37 +3230,22 @@
     els.pipBtn.onclick = togglePip;
     els.pipTopBtn.onclick = togglePip;
     els.miniBtn.onclick = () => (P.mini ? P._exitMini() : P._enterMini());
-    // Add to multi-view (top cluster, user order 2026-12-09; Mini
-    // moved to the bottom controls): queue the CURRENT match/channel
-    // — same { title, sub, resolve } item shape and queue flow as
-    // the card/row adds in app.js, so the 4-tile cap and its toast
-    // live in multiview.js and playback here is not interrupted.
-    // Resolve reuses the playing server's own resolve closure.
+    // Multi-view (top cluster, Sportzfy-style user order
+    // 2026-12-09): ENTER multi-view directly — the current stream
+    // continues in its tile without restarting (the #video
+    // element itself moves; see handoffToMultiView), beside an
+    // empty + tile for adding live matches.
     if (els.mvBtn) els.mvBtn.onclick = () => {
-      const ctx = P.ctx;
-      const stream = ctx && ctx.streams ? ctx.streams[ctx.streamIndex] : null;
-      if (!ctx || !stream || typeof stream.resolve !== 'function') {
-        P._toast('Nothing to add to multi-view yet.');
-        return;
-      }
-      if (!window.MultiView || typeof window.MultiView.add !== 'function') {
+      if (!window.MultiView || typeof window.MultiView.enterFromPlayer !== 'function') {
         P._toast('Multi-view is not available yet.');
         return;
       }
       try {
-        const r = window.MultiView.add({
-          title: ctx.title || 'Stream', sub: ctx.sub || '',
-          resolve: () => stream.resolve(),
-        }, { queue: true });
-        if (r !== false) {
-          const n = typeof window.MultiView.pendingCount === 'function'
-            ? window.MultiView.pendingCount() : null;
-          P._toast(n
-            ? 'Queued for multi-view (' + n + ') — tap the Multi-view pill to open it.'
-            : 'Queued for multi-view — tap the Multi-view pill to open it.');
+        if (window.MultiView.enterFromPlayer() === false) {
+          P._toast('Nothing to add to multi-view yet.');
         }
       } catch (err) {
-        P._toast('Could not add to multi-view: ' + (err && err.message ? err.message : err));
+        P._toast('Could not open multi-view: ' + (err && err.message ? err.message : err));
       }
     };
     if (els.miniPlay) els.miniPlay.onclick = () => P._toggle();
@@ -3096,6 +3279,7 @@
       // though a recovery was already running behind the buffer.
       els.spinner.classList.add('on');
       if (P._recoverActive) P._setStage('Reconnecting…');
+      P._mvNotify('loading', P._recoverActive ? 'Reconnecting…' : 'Buffering…');
       P._cleanSince = 0; // a stall breaks clean-playback continuity
     });
     v.addEventListener('playing', () => {
@@ -3151,7 +3335,7 @@
     });
     v.addEventListener('progress', () => P._paintBuffer());
     v.addEventListener('error', () => {
-      if (P._stopping || els.root.hidden || !P.ctx) return;
+      if (P._stopping || _pHidden() || !P.ctx) return;
       if (!els.error.classList.contains('hidden')) return; // overlay already up
       if (P.hls || P.dash || P.mpegts) return; // engine fatal path handles it
       P._escalateRecovery();
@@ -3354,7 +3538,7 @@
     // Pinch (ctrlKey) never touches volume. The seekbar and the sheet
     // are separate elements, so a wheel there never reaches the video.
     v.addEventListener('wheel', (e) => {
-      if (P.mini) return; // clean mini: no hidden volume control
+      if (P.mini || P._mvAdopted) return; // clean mini / multi-view tile: no hidden volume control
       if (e.ctrlKey) return;
       const dy = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
       if (Math.abs(dy) < 50) return;

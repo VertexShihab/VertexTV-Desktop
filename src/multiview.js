@@ -80,7 +80,31 @@
  *   is [hidden] (display:none), so it never blocks list clicks;
  *   only the pill itself intercepts taps, in its own corner box.
  * - Keyboard while open (never while typing in a field):
- *   1-4 focus tile, M mute focused, L layout toggle, Esc close.
+ *   1-4 focus tile, M mute focused, L layout toggle, Esc layered
+ *   (fullscreen > picker > exit dialog > request exit).
+ *
+ * Sportzfy-style redesign (user order 2026-12-09):
+ * - enterFromPlayer(): the player's multi-view button enters
+ *   directly. The current stream is ADOPTED — the actual #video
+ *   element moves into the tile (player.js handoffToMultiView),
+ *   engines attached, no re-resolve/rebuffer. Player recovery
+ *   keeps owning that tile; multi-view recovery/watchdog skip it.
+ *   Every exit restores the element to .player-shell first.
+ * - An empty + tile sits beside the tiles whenever tiles < 4
+ *   (layout slots = tiles + empty). + opens the "Add stream"
+ *   picker: live matches from window.__mvLiveItems (app.js),
+ *   "N of 4 added", already-added marked, select adds a tile.
+ * - Per-tile server chips (item.servers, selected highlighted);
+ *   adopted chips switch through the player ctx/_loadStream.
+ * - Per-tile expand-to-single: adopted restores with no restart;
+ *   another tile opens the single player (window.__mvPlaySingle
+ *   hook from app.js for nav correctness, direct VertexPlayer
+ *   fallback) with its servers + selected index.
+ * - Exit (toolbar X / Esc / app Back via requestExit) asks:
+ *   Close all / Minimize (focused tile to mini player) / Cancel.
+ *   close() stays the force-close API (pill x, superseding open).
+ * - Items may carry { key, servers: [{label, resolve, ...}],
+ *   serverIndex, isLive } alongside the original resolve.
  * - No emoji anywhere — inline SVG icons only, like the rest of the app.
  *   Titles/subs/errors go through textContent, never innerHTML.
  */
@@ -104,6 +128,8 @@
     spinner: '<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" opacity="0.25"/><path d="M21 12a9 9 0 0 0-9-9"><animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="0.9s" repeatCount="indefinite"/></path></svg>',
     grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>',
     plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+    expandSingle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
   };
 
   var els = null;          // { root, grid, layoutBtn, closeBtn, addMoreBtn, pill, pillMain, pillLabel, pillClear }
@@ -117,6 +143,8 @@
   var seq = 0;             // tile age counter (oldest = smallest)
   var watchdog = null;
   var toastTimer = null;
+  var pickerOpen = false;
+  var exitDialogOpen = false;
 
   function $(id) { return document.getElementById(id); }
 
@@ -179,6 +207,102 @@
     if (!els.pill.parentNode && document.body && document.body.appendChild) {
       document.body.appendChild(els.pill);
     }
+    if (!els.emptyTile) {
+      var empty = document.createElement('button');
+      empty.type = 'button';
+      empty.className = 'mv-tile mv-empty-tile';
+      empty.setAttribute('aria-label', 'Add a stream to multi-view');
+      var plus = document.createElement('span');
+      plus.className = 'mv-empty-plus';
+      plus.innerHTML = ICON.plus;
+      var emptyLabel = document.createElement('span');
+      emptyLabel.className = 'mv-empty-label';
+      emptyLabel.textContent = 'Add stream';
+      empty.appendChild(plus);
+      empty.appendChild(emptyLabel);
+      empty.addEventListener('click', function () { openPicker(); });
+      els.emptyTile = empty;
+    }
+    if (!els.picker && els.root && els.root.appendChild) {
+      var picker = document.createElement('div');
+      picker.className = 'mv-picker hidden';
+      picker.classList.add('hidden');
+      picker.setAttribute('role', 'dialog');
+      picker.setAttribute('aria-modal', 'true');
+      picker.setAttribute('aria-label', 'Add stream');
+      var card = document.createElement('div');
+      card.className = 'mv-picker-card';
+      var head = document.createElement('div');
+      head.className = 'mv-picker-head';
+      var headText = document.createElement('div');
+      headText.className = 'mv-picker-head-text';
+      var pickerTitle = document.createElement('div');
+      pickerTitle.className = 'mv-picker-title';
+      pickerTitle.textContent = 'Add stream';
+      var pickerCount = document.createElement('div');
+      pickerCount.className = 'mv-picker-count';
+      headText.appendChild(pickerTitle);
+      headText.appendChild(pickerCount);
+      var pickerClose = document.createElement('button');
+      pickerClose.type = 'button';
+      pickerClose.className = 'mv-picker-close';
+      pickerClose.innerHTML = ICON.close;
+      pickerClose.setAttribute('aria-label', 'Close add-stream picker');
+      pickerClose.addEventListener('click', function () { closePicker(); });
+      head.appendChild(headText);
+      head.appendChild(pickerClose);
+      var list = document.createElement('div');
+      list.className = 'mv-picker-list';
+      card.appendChild(head);
+      card.appendChild(list);
+      picker.appendChild(card);
+      picker.addEventListener('click', function (e) {
+        if (e.target === picker) closePicker();
+      });
+      els.root.appendChild(picker);
+      els.picker = picker;
+      els.pickerList = list;
+      els.pickerCount = pickerCount;
+    }
+    if (!els.exitDialog && els.root && els.root.appendChild) {
+      var dialog = document.createElement('div');
+      dialog.className = 'mv-exit hidden';
+      dialog.classList.add('hidden');
+      dialog.setAttribute('role', 'alertdialog');
+      dialog.setAttribute('aria-modal', 'true');
+      dialog.setAttribute('aria-label', 'Leave multi-view');
+      var dCard = document.createElement('div');
+      dCard.className = 'mv-exit-card';
+      var dTitle = document.createElement('div');
+      dTitle.className = 'mv-exit-title';
+      dTitle.textContent = 'Leave multi-view?';
+      var dBody = document.createElement('div');
+      dBody.className = 'mv-exit-body';
+      dBody.textContent = 'Close every stream, or keep the focused stream playing in the mini player.';
+      var dActions = document.createElement('div');
+      dActions.className = 'mv-exit-actions';
+      var mkBtn = function (cls, label, fn) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn ' + cls;
+        b.textContent = label;
+        b.addEventListener('click', fn);
+        dActions.appendChild(b);
+        return b;
+      };
+      mkBtn('mv-exit-closeall', 'Close all', function () { exitCloseAll(); });
+      mkBtn('mv-exit-minimize', 'Minimize', function () { exitMinimize(); });
+      mkBtn('mv-exit-cancel', 'Cancel', function () { closeExitDialog(); });
+      dCard.appendChild(dTitle);
+      dCard.appendChild(dBody);
+      dCard.appendChild(dActions);
+      dialog.appendChild(dCard);
+      dialog.addEventListener('click', function (e) {
+        if (e.target === dialog) closeExitDialog();
+      });
+      els.root.appendChild(dialog);
+      els.exitDialog = dialog;
+    }
   }
 
   function pendingCount() { return tiles.length + queue.length; }
@@ -215,11 +339,12 @@
         layoutBtn: $('multiviewLayoutBtn'),
         closeBtn: $('multiviewClose'),
         addMoreBtn: null, pill: null, pillMain: null, pillLabel: null, pillClear: null,
+        emptyTile: null, picker: null, pickerList: null, pickerCount: null, exitDialog: null,
       };
     }
     if (els.root && !wired) {
       wired = true;
-      if (els.closeBtn) els.closeBtn.addEventListener('click', function () { close(); });
+      if (els.closeBtn) els.closeBtn.addEventListener('click', function () { requestExit(); });
       if (els.layoutBtn) els.layoutBtn.addEventListener('click', function () { toggleLayout(); });
       document.addEventListener('keydown', onKeydown);
     }
@@ -266,6 +391,7 @@
 
   function closeMainPlayer() {
     var p = window.VertexPlayer;
+    if (p && p._mvAdopted) return; // adopted tile owns the element
     if (p && typeof p.close === 'function'
         && ((typeof p.isPlayerOpen === 'function' && p.isPlayerOpen()) || p.mini)) {
       try { p.close(); } catch (_) { /* multi-view still opens */ }
@@ -286,6 +412,8 @@
       el: null, video: null, statusEl: null, statusText: null,
       spinnerEl: null, retryBtn: null, muteBtn: null, titleEl: null,
       engine: null, kind: null, gen: 0, retries: 0,
+      adopted: !!item.adopted, key: item.key || null,
+      chipsEl: null, pausedByUser: false,
       status: 'loading', userMuted: false, hasPlayed: false,
       lastTime: 0, lastProgressAt: 0, loadStartedAt: 0,
       retryTimer: null, deferTimer: null,
@@ -296,9 +424,17 @@
     el.dataset.tileId = String(tile.id);
     tile.el = el;
 
-    var video = document.createElement('video');
+    // Adopted tile: the player's actual #video element moves in
+    // (engines attached, playback uninterrupted). Other tiles get
+    // a fresh element. appendChild performs the move.
+    var video = (tile.adopted && item.video) ? item.video : document.createElement('video');
     video.setAttribute('playsinline', '');
-    video.muted = true; // every tile starts muted; applyAudio unmutes one
+    if (tile.adopted) {
+      tile.pausedByUser = !!video.paused;
+      tile.hasPlayed = (video.readyState || 0) >= 2;
+    } else {
+      video.muted = true; // every tile starts muted; applyAudio unmutes one
+    }
     tile.video = video;
     el.appendChild(video);
 
@@ -331,6 +467,14 @@
     retry.addEventListener('click', function (e) {
       e.stopPropagation();
       tile.retries = 0;
+      if (tile.adopted) {
+        // Player owns adopted recovery; Retry is its error-card
+        // Retry (fresh resolve for the current server).
+        setStatus(tile, 'loading', 'Reconnecting…');
+        var vp = window.VertexPlayer;
+        if (vp && typeof vp.retryFromMultiView === 'function') vp.retryFromMultiView();
+        return;
+      }
       loadTile(tile);
     });
     status.appendChild(spinner);
@@ -352,11 +496,26 @@
 
     tile.muteBtn = tileButton(ICON.muted, 'Mute or unmute tile', function () { toggleMute(tile); });
     bar.appendChild(tile.muteBtn);
+    bar.appendChild(tileButton(ICON.expandSingle, 'Expand to single player', function () { expandTile(tile); }));
     bar.appendChild(tileButton(ICON.expand, 'Fullscreen tile', function () { fullscreenTile(tile); }));
     bar.appendChild(tileButton(ICON.close, 'Close tile', function () { removeTile(tile); }));
     el.appendChild(bar);
 
-    el.addEventListener('click', function () { focusTile(tile); });
+    var chips = document.createElement('div');
+    chips.className = 'mv-chips';
+    tile.chipsEl = chips;
+    el.appendChild(chips);
+    paintChips(tile);
+    if (tile.adopted) {
+      if (item.error) setStatus(tile, 'error', item.error);
+      else setStatus(tile, tile.hasPlayed ? 'playing' : 'loading',
+        tile.hasPlayed ? null : 'Loading…');
+    }
+
+    el.addEventListener('click', function () {
+      tile.pausedByUser = false; // a deliberate tap resumes an adopted pause
+      focusTile(tile);
+    });
     el.addEventListener('dblclick', function () { onTileDblClick(tile); });
 
     video.addEventListener('playing', function () {
@@ -378,6 +537,7 @@
       if (!tile.hasPlayed && tile.status === 'playing') setStatus(tile, 'loading', 'Buffering…');
     });
     video.addEventListener('error', function () {
+      if (tile.adopted) return; // player recovery owns the adopted element
       // MSE engines report through their own events; the native
       // element error is the fatal signal for mp4 / native HLS.
       if (tile.kind === 'mp4' || tile.kind === 'native') onFatal(tile, 'Stream failed to load');
@@ -388,6 +548,72 @@
 
   function paintTitle(tile, titleEl) {
     titleEl.textContent = tile.sub ? tile.title + '  ·  ' + tile.sub : tile.title;
+  }
+
+  function serverIndexOf(tile) {
+    if (tile.adopted) {
+      var vp = window.VertexPlayer;
+      if (vp && vp.ctx && vp.ctx.streamIndex != null) return vp.ctx.streamIndex;
+    }
+    return tile.item.serverIndex || 0;
+  }
+
+  // Server chips: every server for the match/channel, selected
+  // highlighted. Rebuilt on paint (few chips; labels/health move
+  // with failover and latency re-sorts on the adopted tile).
+  function paintChips(tile) {
+    if (!tile.chipsEl) return;
+    var servers = Array.isArray(tile.item.servers) ? tile.item.servers : [];
+    tile.chipsEl.style.display = servers.length ? '' : 'none';
+    while (tile.chipsEl.children && tile.chipsEl.children.length) {
+      tile.chipsEl.removeChild(tile.chipsEl.children[0]);
+    }
+    if (tile.chipsEl.replaceChildren) tile.chipsEl.replaceChildren();
+    var selected = serverIndexOf(tile);
+    servers.forEach(function (srv, i) {
+      var chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'mv-chip' + (i === selected ? ' active' : '')
+        + (srv && srv.available === false ? ' is-offline' : '');
+      if (i === selected) chip.classList.add('active');
+      chip.textContent = (srv && srv.label) || ('Server ' + (i + 1));
+      chip.setAttribute('aria-label', 'Switch to ' + chip.textContent);
+      chip.setAttribute('aria-pressed', i === selected ? 'true' : 'false');
+      chip.addEventListener('click', function (e) {
+        e.stopPropagation();
+        switchServer(tile, i);
+      });
+      chip.addEventListener('dblclick', function (e) { e.stopPropagation(); });
+      tile.chipsEl.appendChild(chip);
+    });
+  }
+
+  function switchServer(tile, i) {
+    var servers = Array.isArray(tile.item.servers) ? tile.item.servers : [];
+    var srv = servers[i];
+    if (!srv) return false;
+    if (i === serverIndexOf(tile)) return true;
+    if (srv.available === false) {
+      toast('“' + (srv.label || 'Server') + '” has no stream URL in the feed right now.');
+      return false;
+    }
+    tile.pausedByUser = false;
+    if (tile.adopted) {
+      // Through the player ctx/_loadStream so its state (and the
+      // chip highlight, read back from ctx) stays in sync.
+      var vp = window.VertexPlayer;
+      var ok = vp && typeof vp.switchServerForMultiView === 'function'
+        && vp.switchServerForMultiView(i);
+      if (!ok) toast('Could not switch server right now.');
+      paintChips(tile);
+      return !!ok;
+    }
+    tile.item.serverIndex = i;
+    tile._directServer = true;
+    tile.retries = 0;
+    paintChips(tile);
+    loadTile(tile);
+    return true;
   }
 
   function tileButton(icon, label, onClick) {
@@ -417,8 +643,9 @@
 
   function safePlay(tile) {
     if (minimized) return; // hidden tiles stay paused until show()
+    if (tile.pausedByUser) return; // adopted stream the user had paused
     var v = tile.video;
-    if (!tile.engine && !v.src) return;
+    if (!tile.adopted && !tile.engine && !v.src) return;
     var p;
     try { p = v.play(); } catch (_) { return; }
     if (p && typeof p.catch === 'function') {
@@ -475,7 +702,14 @@
 
   function applyLayout() {
     if (!els) return;
-    var n = tiles.length;
+    // Slots = tiles + the empty + tile (shown whenever tiles < 4
+    // and a session is visible).
+    var showEmpty = openState && !minimized && tiles.length < MAX_TILES && !!els.emptyTile;
+    if (showEmpty) els.grid.appendChild(els.emptyTile); // always last
+    else if (els.emptyTile && els.emptyTile.parentNode) {
+      els.emptyTile.parentNode.removeChild(els.emptyTile);
+    }
+    var n = tiles.length + (showEmpty ? 1 : 0);
     els.grid.classList.toggle('mv-layout-2x2', layout === '2x2');
     els.grid.classList.toggle('mv-layout-1p1', layout === '1p1');
     if (els.layoutBtn) els.layoutBtn.textContent = layout === '2x2' ? '1+1' : '2x2';
@@ -483,14 +717,15 @@
       tile.el.style.gridRow = '';
       tile.el.style.gridColumn = '';
     });
-    if (layout === '1p1' && n > 1) {
+    if (layout === '1p1' && n > 1 && tiles.length) {
       els.grid.style.gridTemplateColumns = '2fr 1fr';
       els.grid.style.gridTemplateRows = n === 2 ? '1fr' : n === 3 ? '1fr 1fr' : '1fr 1fr 1fr';
       tiles[0].el.style.gridRow = '1 / span ' + (n - 1);
     } else {
       els.grid.style.gridTemplateColumns = n <= 1 ? '1fr' : '1fr 1fr';
       els.grid.style.gridTemplateRows = n <= 2 ? '1fr' : '1fr 1fr';
-      if (n === 3) tiles[2].el.style.gridColumn = '1 / span 2';
+      // 3 slots: two on top, third bottom-left (the empty + tile
+      // or third stream) — no full-width span.
     }
   }
 
@@ -530,6 +765,7 @@
   /* ------------------------------ engines ------------------------------ */
 
   function destroyEngine(tile) {
+    if (tile.adopted) return; // player engine/element: never torn down here
     var eng = tile.engine;
     tile.engine = null;
     tile.kind = null;
@@ -700,6 +936,7 @@
   /* ------------------------------ load / recovery-lite ------------------------------ */
 
   function loadTile(tile) {
+    if (tile.adopted) return; // adopted stream never re-resolves here
     var gen = ++tile.gen;
     clearTimeout(tile.retryTimer);
     tile.retryTimer = null;
@@ -715,7 +952,16 @@
 
     var resolvedPromise;
     try {
-      resolvedPromise = tile.item.resolve();
+      // After a chip switch (or a recovery retry of a chosen
+      // server) resolve THAT server directly; the item resolve
+      // (latency race) only picks the initial server.
+      var servers = Array.isArray(tile.item.servers) ? tile.item.servers : null;
+      var srv = tile._directServer && servers ? servers[tile.item.serverIndex || 0] : null;
+      if (srv && typeof srv.resolve === 'function') {
+        resolvedPromise = srv._resolved ? Promise.resolve(srv._resolved) : srv.resolve();
+      } else {
+        resolvedPromise = tile.item.resolve();
+      }
     } catch (e) {
       fail(tile, cleanMsg(e), gen, false);
       return;
@@ -731,6 +977,12 @@
         tile.title = resolved.title;
         paintTitle(tile, tile.titleEl);
       }
+      // The race may have picked the server: highlight follows.
+      var svrs = Array.isArray(tile.item.servers) ? tile.item.servers : null;
+      if (svrs && svrs[tile.item.serverIndex || 0]) {
+        svrs[tile.item.serverIndex || 0]._resolved = resolved;
+      }
+      paintChips(tile);
       var kind = String(resolved.kind || 'hls').toLowerCase();
       tile.kind = kind;
       if (kind === 'mp4') { attachNative(tile, url); return; }
@@ -749,6 +1001,7 @@
   // Fatal engine error: if frames are still advancing the buffer is
   // covering the failure — defer, and drop it if progress continues.
   function onFatal(tile, msg) {
+    if (tile.adopted) return; // player recovery owns it
     if (tiles.indexOf(tile) === -1 || tile.retryTimer) return;
     if (tile.hasPlayed && Date.now() - tile.lastProgressAt < 4000) {
       if (tile.deferTimer) return;
@@ -764,7 +1017,14 @@
   }
 
   function fail(tile, msg, gen, nonRetryable) {
+    if (tile.adopted) return;
     if (gen !== tile.gen || tiles.indexOf(tile) === -1) return;
+    // A failed chosen server re-resolves fresh on retry, not from
+    // the stale cached session that just died.
+    var svrs = Array.isArray(tile.item.servers) ? tile.item.servers : null;
+    if (svrs && svrs[tile.item.serverIndex || 0]) {
+      svrs[tile.item.serverIndex || 0]._resolved = null;
+    }
     clearTimeout(tile.deferTimer);
     tile.deferTimer = null;
     destroyEngine(tile);
@@ -788,6 +1048,7 @@
     watchdog = setInterval(function () {
       var now = Date.now();
       tiles.slice().forEach(function (tile) {
+        if (tile.adopted) return; // player watchdog owns the adopted tile
         if (tile.retryTimer || tile.status === 'error') return;
         if (tile.hasPlayed && !tile.video.paused && !tile.video.ended
             && tile.lastProgressAt && now - tile.lastProgressAt > STALL_MS) {
@@ -808,11 +1069,23 @@
 
   /* ------------------------------ tile lifecycle ------------------------------ */
 
-  function teardownTile(tile) {
+  // adoptedMode: 'close' (default) closes the player stream,
+  // 'full'/'mini' restore it as the single/mini player, 'detach'
+  // leaves the element to the player (takeover paths).
+  function teardownTile(tile, adoptedMode) {
     tile.gen++;
     clearTimeout(tile.retryTimer);
     clearTimeout(tile.deferTimer);
-    destroyEngine(tile);
+    if (tile.adopted) {
+      if (adoptedMode !== 'detach') {
+        var vp = window.VertexPlayer;
+        if (vp && typeof vp.restoreFromMultiView === 'function') {
+          vp.restoreFromMultiView(adoptedMode || 'close');
+        }
+      }
+    } else {
+      destroyEngine(tile);
+    }
     if (tile.el.parentNode) tile.el.parentNode.removeChild(tile.el);
     else if (typeof tile.el.remove === 'function') tile.el.remove();
   }
@@ -847,6 +1120,264 @@
     return tile;
   }
 
+  /* ------------------------------ picker / exit / expand ------------------------------ */
+
+  function liveItems() {
+    try {
+      var src = window.__mvLiveItems;
+      var list = typeof src === 'function' ? src() : src;
+      return (Array.isArray(list) ? list : []).filter(validItem);
+    } catch (_) { return []; }
+  }
+
+  function keyAdded(key) {
+    if (!key) return false;
+    return tiles.some(function (t) { return t.key === key; })
+      || queue.some(function (item) { return item.key === key; });
+  }
+
+  function openPicker() {
+    if (!isVisible()) return false;
+    if (tiles.length >= MAX_TILES) {
+      toast('Multi-view is full (' + MAX_TILES + ' streams).');
+      return false;
+    }
+    ensureChrome();
+    renderPicker(); // refreshed on every open
+    pickerOpen = true;
+    if (els.picker) els.picker.classList.remove('hidden');
+    return true;
+  }
+
+  function closePicker() {
+    pickerOpen = false;
+    if (els && els.picker) els.picker.classList.add('hidden');
+  }
+
+  function renderPicker() {
+    if (!els || !els.pickerList) return;
+    if (els.pickerCount) {
+      els.pickerCount.textContent = tiles.length + ' of ' + MAX_TILES + ' added';
+    }
+    var list = els.pickerList;
+    while (list.children && list.children.length) list.removeChild(list.children[0]);
+    if (list.replaceChildren) list.replaceChildren();
+    var items = liveItems();
+    if (!items.length) {
+      var empty = document.createElement('div');
+      empty.className = 'mv-picker-empty';
+      empty.textContent = 'No live matches right now.';
+      list.appendChild(empty);
+      return;
+    }
+    items.forEach(function (item) {
+      var added = keyAdded(item.key);
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'mv-picker-row' + (added ? ' is-added' : '');
+      if (added) row.classList.add('is-added');
+      row.disabled = added;
+      var text = document.createElement('span');
+      text.className = 'mv-picker-row-text';
+      var title = document.createElement('span');
+      title.className = 'mv-picker-row-title';
+      title.textContent = item.title || 'Live match';
+      var sub = document.createElement('span');
+      sub.className = 'mv-picker-row-sub';
+      sub.textContent = item.sub || '';
+      text.appendChild(title);
+      text.appendChild(sub);
+      row.appendChild(text);
+      if (added) {
+        var badge = document.createElement('span');
+        badge.className = 'mv-picker-added';
+        badge.innerHTML = ICON.check + '<span>Added</span>';
+        row.appendChild(badge);
+      } else {
+        var plus = document.createElement('span');
+        plus.className = 'mv-picker-plus';
+        plus.innerHTML = ICON.plus;
+        row.appendChild(plus);
+      }
+      row.addEventListener('click', function () {
+        if (added || tiles.length >= MAX_TILES) return;
+        var tile = insertTile(item);
+        applyLayout();
+        applyAudio(); // focus/audio stays where it was
+        loadTile(tile);
+        updatePill();
+        renderPicker(); // count + Added marks update in place
+        if (tiles.length >= MAX_TILES) closePicker();
+      });
+      list.appendChild(row);
+    });
+  }
+
+  function openExitDialog() {
+    ensureChrome();
+    exitDialogOpen = true;
+    if (els.exitDialog) els.exitDialog.classList.remove('hidden');
+  }
+
+  function closeExitDialog() {
+    exitDialogOpen = false;
+    if (els && els.exitDialog) els.exitDialog.classList.add('hidden');
+  }
+
+  // Toolbar X / Esc / app Back: layered — picker first, then the
+  // exit dialog (Back there cancels), then ask.
+  function requestExit() {
+    if (!isVisible()) return false;
+    if (pickerOpen) { closePicker(); return true; }
+    if (exitDialogOpen) { closeExitDialog(); return true; }
+    openExitDialog();
+    return true;
+  }
+
+  function exitCloseAll() {
+    closeExitDialog();
+    closePicker();
+    close();
+  }
+
+  // End the session shell without tearing down `keep` (already
+  // removed from tiles by the caller): hide overlay, drop the
+  // empty tile, stop the watchdog, clear queue/pill.
+  function endSessionShell() {
+    openState = false;
+    minimized = false;
+    queue = [];
+    focusedId = null;
+    closePicker();
+    closeExitDialog();
+    stopWatchdog();
+    if (els) {
+      els.root.hidden = true;
+      els.grid.style.gridTemplateColumns = '';
+      els.grid.style.gridTemplateRows = '';
+      if (els.emptyTile && els.emptyTile.parentNode) {
+        els.emptyTile.parentNode.removeChild(els.emptyTile);
+      }
+    }
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(function () {});
+      }
+    } catch (_) {}
+    updatePill();
+  }
+
+  // Open a tile as the single player. app.js hook keeps nav
+  // history correct; the direct fallback keeps multiview usable
+  // standalone (tests / no app hook).
+  function openSingle(item, mini) {
+    if (typeof window.__mvPlaySingle === 'function') {
+      window.__mvPlaySingle(item, { mini: !!mini });
+      return true;
+    }
+    var vp = window.VertexPlayer;
+    if (!vp || typeof vp.open !== 'function') return false;
+    var servers = Array.isArray(item.servers) && item.servers.length
+      ? item.servers
+      : [{ label: 'Stream', resolve: item.resolve }];
+    vp.open({
+      title: item.title || 'Stream', sub: item.sub || '',
+      isLive: item.isLive !== false,
+      streams: servers, streamIndex: item.serverIndex || 0,
+      key: item.key || null,
+    });
+    if (mini && typeof vp._enterMini === 'function') vp._enterMini();
+    return true;
+  }
+
+  // Expand one tile to the single player; every other tile
+  // closes (an adopted other-tile closes its player stream).
+  function expandTile(tile) {
+    if (tiles.indexOf(tile) === -1) return false;
+    var item = tile.item;
+    var adopted = tile.adopted;
+    tiles.slice().forEach(function (t) {
+      if (t !== tile) teardownTile(t);
+    });
+    tiles = [];
+    endSessionShell();
+    if (adopted) {
+      // Element returns to .player-shell, playback uninterrupted.
+      teardownTile(tile, 'full');
+    } else {
+      teardownTile(tile);
+      openSingle(item, false);
+    }
+    return true;
+  }
+
+  // Exit-dialog Minimize: the focused tile continues as the mini
+  // player (adopted: no restart; otherwise open single, then
+  // enter mini), every other tile closes.
+  function exitMinimize() {
+    closeExitDialog();
+    var focus = focusedTile();
+    if (!focus) { close(); return; }
+    var item = focus.item;
+    var adopted = focus.adopted;
+    tiles.slice().forEach(function (t) {
+      if (t !== focus) teardownTile(t);
+    });
+    tiles = [];
+    endSessionShell();
+    if (adopted) teardownTile(focus, 'mini');
+    else {
+      teardownTile(focus);
+      openSingle(item, true);
+    }
+  }
+
+  // Player button: enter multi-view directly with the current
+  // stream adopted (no restart) beside the empty + tile. Queued
+  // items and a minimized session are honoured, not dropped.
+  function enterFromPlayer() {
+    if (!ensureDom()) return false;
+    if (isVisible()) return true;
+    var vp = window.VertexPlayer;
+    if (!vp || typeof vp.handoffToMultiView !== 'function') return false;
+    var ctxKey = vp.ctx && vp.ctx.key;
+    if (ctxKey && tiles.some(function (t) { return t.key === ctxKey; })) {
+      return show(); // this match is already a tile; just surface it
+    }
+    if (tiles.length >= MAX_TILES) {
+      toast('Multi-view is full (' + MAX_TILES + ' streams) — close a tile first.');
+      return true; // stay in the player
+    }
+    var handoff = vp.handoffToMultiView();
+    if (!handoff) return false;
+    var wasMinimized = openState && minimized;
+    openState = true;
+    minimized = false;
+    els.root.hidden = false;
+    if (!wasMinimized && !tiles.length) layout = '2x2';
+    var adoptedTile = insertTile(Object.assign({}, handoff.item, { video: handoff.video }));
+    var queued = queue;
+    queue = [];
+    var created = [];
+    var dropped = 0;
+    queued.forEach(function (item) {
+      if (tiles.length < MAX_TILES) created.push(insertTile(item));
+      else dropped++;
+    });
+    if (dropped) toast('Multi-view is full — ' + dropped + ' queued stream(s) dropped.');
+    if (typeof vp.setMultiViewSuspended === 'function') vp.setMultiViewSuspended(false);
+    focusedId = adoptedTile.id;
+    tiles.forEach(function (t) { t.el.classList.toggle('focused', t === adoptedTile); });
+    applyLayout();
+    applyAudio();
+    tiles.forEach(safePlay); // resume minimized tiles; adopted keeps playing
+    startWatchdog();
+    created.forEach(loadTile);
+    paintChips(adoptedTile);
+    updatePill();
+    return true;
+  }
+
   /* ------------------------------ public API ------------------------------ */
 
   function validItem(item) {
@@ -857,9 +1388,11 @@
     if (!ensureDom()) return false;
     var list = (Array.isArray(items) ? items : [items]).filter(validItem).slice(0, MAX_TILES);
     if (!list.length) return false;
-    closeMainPlayer();
-    tiles.slice().forEach(teardownTile);
+    closePicker();
+    closeExitDialog();
+    tiles.slice().forEach(function (t) { teardownTile(t); });
     tiles = [];
+    closeMainPlayer();
     queue = []; // an explicit open supersedes anything queued
     minimized = false;
     focusedId = null;
@@ -897,8 +1430,15 @@
   function minimize() {
     if (!ensureDom() || !isVisible()) return false;
     minimized = true;
+    closePicker();
+    closeExitDialog();
     els.root.hidden = true;
     stopWatchdog();
+    var vp = window.VertexPlayer;
+    if (vp && typeof vp.setMultiViewSuspended === 'function'
+        && tiles.some(function (t) { return t.adopted; })) {
+      vp.setMultiViewSuspended(true);
+    }
     tiles.forEach(function (tile) {
       tile.video.muted = true;
       try { tile.video.pause(); } catch (_) {}
@@ -927,6 +1467,10 @@
     closeMainPlayer();
     minimized = false;
     els.root.hidden = false;
+    var vp = window.VertexPlayer;
+    if (vp && typeof vp.setMultiViewSuspended === 'function') {
+      vp.setMultiViewSuspended(false);
+    }
     var queued = queue;
     queue = [];
     var created = queued.map(function (item) { return insertTile(item); });
@@ -997,14 +1541,19 @@
     openState = false;
     minimized = false;
     queue = [];
+    closePicker();
+    closeExitDialog();
     stopWatchdog();
-    tiles.slice().forEach(teardownTile);
+    tiles.slice().forEach(function (t) { teardownTile(t); });
     tiles = [];
     focusedId = null;
     if (els) {
       els.root.hidden = true;
       els.grid.style.gridTemplateColumns = '';
       els.grid.style.gridTemplateRows = '';
+      if (els.emptyTile && els.emptyTile.parentNode) {
+        els.emptyTile.parentNode.removeChild(els.emptyTile);
+      }
     }
     try {
       if (document.fullscreenElement && document.exitFullscreen) {
@@ -1033,14 +1582,16 @@
   function onKeydown(e) {
     if (!isOpen() || isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === 'Escape') {
-      // In tile fullscreen the browser owns Esc (exits fullscreen);
-      // closing multi-view too would need a second press to recover.
+      // Layered: fullscreen (browser owns Esc) > picker > exit
+      // dialog (Esc cancels) > request exit (dialog asks).
       if (document.fullscreenElement) return;
       e.preventDefault();
-      close();
+      requestExit();
+    } else if (pickerOpen || exitDialogOpen) {
+      return; // tiles behind a layer do not take keys
     } else if (e.key >= '1' && e.key <= '4') {
       var tile = tiles[Number(e.key) - 1];
-      if (tile) { e.preventDefault(); focusTile(tile); }
+      if (tile) { e.preventDefault(); tile.pausedByUser = false; focusTile(tile); }
     } else if (e.key === 'm' || e.key === 'M') {
       var focus = focusedTile();
       if (focus) { e.preventDefault(); toggleMute(focus); }
@@ -1057,6 +1608,54 @@
     isOpen: isOpen,
     minimize: minimize,
     show: show,
+    enterFromPlayer: enterFromPlayer,
+    requestExit: requestExit,
+    openPicker: openPicker,
+    closePicker: closePicker,
+    // Player hooks (adopted tile): status mirror, takeover when a
+    // new single stream supersedes it, media-key focus check.
+    _adoptedFocused: function () {
+      var f = focusedTile();
+      return !!(f && f.adopted);
+    },
+    _adoptedStatus: function (kind, msg) {
+      var tile = null;
+      tiles.forEach(function (t) { if (t.adopted) tile = t; });
+      if (!tile) return;
+      if (kind === 'servers') { paintChips(tile); return; }
+      if (kind === 'error') {
+        tile.hasPlayed = false;
+        setStatus(tile, 'error', msg || 'Stream unavailable');
+        paintChips(tile);
+        return;
+      }
+      if (kind === 'loading') {
+        if (tile.status !== 'error') setStatus(tile, 'loading', msg || 'Loading…');
+        paintChips(tile);
+        return;
+      }
+      if (kind === 'playing') {
+        tile.hasPlayed = true;
+        if (tile.status !== 'playing') setStatus(tile, 'playing');
+        paintChips(tile);
+      }
+    },
+    _adoptedTakenOver: function () {
+      var tile = null;
+      tiles.forEach(function (t) { if (t.adopted) tile = t; });
+      if (!tile) return;
+      var wasFocused = tile.id === focusedId;
+      tiles.splice(tiles.indexOf(tile), 1);
+      teardownTile(tile, 'detach'); // player reclaims the element
+      if (!tiles.length) {
+        if (openState) close();
+        return;
+      }
+      if (wasFocused) focusTile(tiles[0]);
+      applyLayout();
+      applyAudio();
+      updatePill();
+    },
     clearQueue: clearQueue,
     queueCount: function () { return queue.length; },
     pendingCount: pendingCount,
@@ -1072,9 +1671,16 @@
         pillCount: pendingCount(),
         pillVisible: !!(els && els.pill && !els.pill.classList.contains('hidden')),
         layout: layout,
+        pickerOpen: pickerOpen,
+        exitDialogOpen: exitDialogOpen,
+        emptyTile: !!(els && els.emptyTile && els.emptyTile.parentNode === els.grid),
         tiles: tiles.map(function (tile) {
           return {
             title: tile.title, sub: tile.sub, kind: tile.kind,
+            key: tile.key, adopted: tile.adopted,
+            serverIndex: serverIndexOf(tile),
+            servers: (Array.isArray(tile.item.servers) ? tile.item.servers : [])
+              .map(function (srv) { return (srv && srv.label) || 'Server'; }),
             status: tile.status, retries: tile.retries,
             focused: tile === focus, muted: !!tile.video.muted,
             paused: !!tile.video.paused,

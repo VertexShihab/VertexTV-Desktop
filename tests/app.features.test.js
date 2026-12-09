@@ -574,3 +574,38 @@ test('favourite notifications: goes-live once, settings toggle gates follow remi
   assert.equal(storage.get('vertex.favTeamNotify'), '1');
   assert.ok(F.reminders().find((r) => r.eventId === 'up1').firedEarly, 'held reminder fires when re-enabled');
 });
+
+test('multi-view items carry key/servers/serverIndex/isLive; picker source lists live', async () => {
+  const { F, nav, sandbox } = loadApp();
+  await sleep(10);
+  const liveEv = {
+    ...ev('mv1', 'Arsenal', 'Chelsea', -10), status: 'live',
+    streams: [
+      { id: 's1', title: 'Server One', stream_type: 'hls', url: 'x' },
+      { id: 's2', title: 'Server Two', stream_type: 'hls', url: 'y' },
+    ],
+  };
+  const item = F.eventMultiViewItem(liveEv);
+  assert.equal(item.key, 'ev:mv1');
+  assert.equal(item.isLive, true);
+  assert.equal(item.servers.length, 2);
+  assert.deepEqual([...item.servers].map((s) => s.label), ['Server One', 'Server Two']);
+  assert.equal(typeof item.servers[0].resolve, 'function');
+  assert.equal(item.serverIndex, 0);
+  assert.equal(typeof item.resolve, 'function');
+
+  const chItem = F.channelMultiViewItem({
+    id: 'ch9', name: 'Sports HD', category: 'Sports',
+    streams: [{ title: 'Main', stream_type: 'hls', url: 'z' }],
+  });
+  assert.equal(chItem.key, 'ch:ch9');
+  assert.equal(chItem.isLive, true);
+  assert.equal(chItem.servers.length, 1);
+  assert.equal(chItem.serverIndex, 0);
+
+  nav.state.events.live = [liveEv, { ...ev('mv2', 'A', 'B', -5), status: 'live', streams: [] }];
+  const pickerItems = sandbox.__mvLiveItems();
+  assert.equal(pickerItems.length, 1, 'only live matches with streams listed');
+  assert.equal(pickerItems[0].key, 'ev:mv1');
+  assert.equal(typeof sandbox.__mvPlaySingle, 'function');
+});

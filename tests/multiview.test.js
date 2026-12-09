@@ -46,6 +46,13 @@ function makeEl(tag) {
       child.parentNode = null; return child;
     },
     remove() { if (el.parentNode) el.parentNode.removeChild(el); },
+    replaceChildren() { el.children.forEach((c) => { c.parentNode = null; }); el.children = []; },
+    querySelector() { return makeEl(); },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+    closest() { return null; },
+    disabled: false, nextSibling: null, offsetWidth: 0, offsetHeight: 0,
+    getBoundingClientRect() { return { width: 1280, height: 720, left: 0, top: 0, right: 1280, bottom: 720 }; },
     addEventListener(type, fn) { (el._listeners[type] = el._listeners[type] || []).push(fn); },
     removeEventListener() {},
     setAttribute(k, v) { el._attrs[k] = v; },
@@ -166,6 +173,8 @@ function loadMultiView(opts) {
   sandbox.__loadVendor = (kind) => Promise.resolve(
     { hls: FakeHls, dash: FakeDash, mpegts: FakeMpegts }[kind]);
   if (opts.vertexPlayer) sandbox.VertexPlayer = opts.vertexPlayer;
+  if (opts.liveItems) sandbox.__mvLiveItems = opts.liveItems;
+  if (opts.playSingle) sandbox.__mvPlaySingle = opts.playSingle;
   vm.createContext(sandbox);
   vm.runInContext(
     fs.readFileSync(path.join(__dirname, '..', 'src', 'multiview.js'), 'utf8'),
@@ -195,6 +204,21 @@ const col = (MV, fn) => Array.from(MV._state().tiles, fn);
 const pillOf = (els) => els.body.children.find((c) => String(c.className).includes('mv-pill'));
 const pillLabel = (els) => pillOf(els).children[0].children[0].textContent;
 const addMoreOf = (els) => els.toolbar.children.find((c) => String(c.className).includes('mv-add-more'));
+function findByClass(el, cls) {
+  if (!el) return null;
+  if (String(el.className).split(/\s+/).includes(cls)) return el;
+  for (const c of el.children || []) {
+    const hit = findByClass(c, cls);
+    if (hit) return hit;
+  }
+  return null;
+}
+const emptyTileOf = (els) => findByClass(els.multiviewGrid, 'mv-empty-tile');
+const tileEls = (els) => els.multiviewGrid.children.filter(
+  (c) => String(c.className).includes('mv-tile') && !String(c.className).includes('mv-empty-tile'));
+const barBtn = (tileEl, label) => tileEl.children[2].children.find(
+  (b) => b.getAttribute && b.getAttribute('aria-label') === label);
+const chipsOf = (tileEl) => tileEl.children[3].children;
 
 test('open: tiles, focus audio, layout, HLS quality cap', async () => {
   const { MV, els, hlsInstances } = loadMultiView();
@@ -208,7 +232,10 @@ test('open: tiles, focus audio, layout, HLS quality cap', async () => {
   assert.equal(st.layout, '2x2');
   assert.deepEqual(col(MV, (t) => t.focused), [true, false]);
   assert.deepEqual(col(MV, (t) => t.muted), [false, true], 'only focused unmuted');
-  assert.equal(els.multiviewGrid.style.gridTemplateRows, '1fr', '2 tiles side by side');
+  assert.equal(els.multiviewGrid.style.gridTemplateRows, '1fr 1fr',
+    '2 tiles + empty + tile = 3 slots');
+  assert.equal(MV._state().emptyTile, true, 'empty + tile shown while tiles < 4');
+  assert.ok(emptyTileOf(els), 'empty tile is in the grid');
   assert.equal(els.multiviewLayoutBtn.textContent, '1+1', 'button names the target layout');
   assert.equal(hlsInstances.length, 2);
   assert.equal(hlsInstances[0].config.capLevelToPlayerSize, true);
@@ -282,7 +309,7 @@ test('click focuses + unmutes; mute button semantics; M key', async () => {
   assert.equal(MV._state().tiles[1].userMuted, true);
   // Mute button on the non-focused tile focuses it unmuted.
   const barA = els.multiviewGrid.children[0].children[2];
-  barA.children[1].fire('click'); // [title, mute, expand, close]
+  barA.children[1].fire('click'); // [title, mute, expand-single, fullscreen, close]
   assert.deepEqual(col(MV, (t) => t.focused), [true, false]);
   assert.deepEqual(col(MV, (t) => t.muted), [false, true]);
   MV.close();
@@ -302,6 +329,13 @@ test('keyboard: 1-4, L, Esc; typing guard; inert when closed', async () => {
   key('1', { tagName: 'TEXTAREA' });
   assert.deepEqual(col(MV, (t) => t.focused), [false, false, true]);
   key('Escape');
+  assert.equal(MV.isOpen(), true, 'Esc asks first (exit dialog)');
+  assert.equal(MV._state().exitDialogOpen, true);
+  key('Escape');
+  assert.equal(MV._state().exitDialogOpen, false, 'Esc in dialog = Cancel');
+  assert.equal(MV.isOpen(), true);
+  key('Escape');
+  findByClass(els.multiview, 'mv-exit-closeall').fire('click');
   assert.equal(MV.isOpen(), false);
   assert.equal(els.multiview.hidden, true);
   assert.equal(els.multiviewGrid.children.length, 0);
@@ -409,12 +443,12 @@ test('ts and mp4 tiles attach; close-tile button; last tile closes view', async 
   const mp4Video = els.multiviewGrid.children[1].children[0];
   assert.equal(mp4Video.src, 'u.mp4');
   // Close focused tile (TS): focus moves to MP4, ts engine destroyed.
-  els.multiviewGrid.children[0].children[2].children[3].fire('click');
+  barBtn(tileEls(els)[0], 'Close tile').fire('click');
   assert.deepEqual(titles(MV), ['MP4']);
   assert.equal(tsPlayers[0].destroyed, true);
   assert.deepEqual(col(MV, (t) => t.muted), [false]);
   // Close the last tile: whole multi-view closes.
-  els.multiviewGrid.children[0].children[2].children[3].fire('click');
+  barBtn(tileEls(els)[0], 'Close tile').fire('click');
   assert.equal(MV.isOpen(), false);
   assert.equal(els.multiview.hidden, true);
 });
@@ -570,4 +604,397 @@ test('direct add compat: opens queued set plus item; queue-while-visible adds ti
   assert.equal(MV.isOpen(), true);
   assert.deepEqual(titles(MV), ['A', 'B', 'C', 'D']);
   MV.close();
+});
+
+// --- Sportzfy-style redesign (2026-12-09) ---
+
+const serverItem = (title, key, labels) => {
+  const calls = labels.map(() => 0);
+  const servers = labels.map((label, i) => ({
+    label, available: true,
+    resolve: () => {
+      calls[i]++;
+      return Promise.resolve({ proxy_url: 'http://127.0.0.1:9/' + title + i + '.m3u8', kind: 'hls' });
+    },
+  }));
+  return {
+    title, sub: 'Live', key, servers, serverIndex: 0, isLive: true, calls,
+    resolve: () => servers[0].resolve(),
+  };
+};
+
+test('picker: count, Added marks, add tiles, max 4 closes picker, empty state', async () => {
+  const live = ['A', 'B', 'C', 'D'].map((t) => serverItem(t, 'ev:' + t, ['S1', 'S2']));
+  const { MV, els, key } = loadMultiView({ liveItems: () => live });
+  MV.open([live[0]]);
+  await sleep(10);
+  assert.equal(MV._state().emptyTile, true);
+  emptyTileOf(els).fire('click');
+  assert.equal(MV._state().pickerOpen, true);
+  assert.equal(findByClass(els.multiview, 'mv-picker-count').textContent, '1 of 4 added');
+  let rows = findByClass(els.multiview, 'mv-picker-list').children;
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0].disabled, true, 'already-added match marked + disabled');
+  assert.match(rows[0].children[1].innerHTML, /<svg/, 'Added badge is SVG');
+  rows[1].fire('click');
+  await sleep(10);
+  assert.deepEqual(titles(MV), ['A', 'B']);
+  assert.equal(MV._state().pickerOpen, true, 'picker stays for more adds');
+  assert.equal(findByClass(els.multiview, 'mv-picker-count').textContent, '2 of 4 added');
+  rows = findByClass(els.multiview, 'mv-picker-list').children;
+  assert.equal(rows[1].disabled, true, 'newly added marked in place');
+  key('Escape');
+  assert.equal(MV._state().pickerOpen, false, 'Esc closes picker only');
+  assert.equal(MV.isOpen(), true);
+  assert.equal(MV._state().exitDialogOpen, false);
+  // Fill to 4: picker auto-closes, empty tile disappears.
+  emptyTileOf(els).fire('click');
+  findByClass(els.multiview, 'mv-picker-list').children[2].fire('click');
+  await sleep(10);
+  findByClass(els.multiview, 'mv-picker-list').children[3].fire('click');
+  await sleep(10);
+  assert.deepEqual(titles(MV), ['A', 'B', 'C', 'D']);
+  assert.equal(MV._state().pickerOpen, false, 'max 4 closes the picker');
+  assert.equal(MV._state().emptyTile, false, 'no empty tile at 4');
+  assert.equal(MV.openPicker(), false, 'picker refuses at max');
+  MV.close();
+
+  const none = loadMultiView({ liveItems: () => [] });
+  none.MV.open([hlsItem('Solo')]);
+  await sleep(10);
+  emptyTileOf(none.els).fire('click');
+  const empty = findByClass(none.els.multiview, 'mv-picker-empty');
+  assert.equal(empty.textContent, 'No live matches right now.');
+  none.MV.close();
+});
+
+test('server chips: labels, highlight, switch resolves that server; offline refused', async () => {
+  const item = serverItem('Match', 'ev:m', ['Alpha', 'Beta']);
+  item.servers.push({ label: 'Dead', available: false, resolve: () => Promise.reject(new Error('x')) });
+  const { MV, els } = loadMultiView();
+  MV.open([item]);
+  await sleep(10);
+  let chips = chipsOf(tileEls(els)[0]);
+  assert.deepEqual(chips.map((c) => c.textContent), ['Alpha', 'Beta', 'Dead']);
+  assert.deepEqual(chips.map((c) => c.classList.contains('active')), [true, false, false]);
+  assert.equal(item.calls[0], 1);
+  chips[1].fire('click');
+  await sleep(10);
+  assert.equal(item.calls[1], 1, 'chip switch resolves the chosen server');
+  assert.equal(MV._state().tiles[0].serverIndex, 1);
+  chips = chipsOf(tileEls(els)[0]);
+  assert.deepEqual(chips.map((c) => c.classList.contains('active')), [false, true, false]);
+  chips[2].fire('click');
+  await sleep(10);
+  assert.equal(MV._state().tiles[0].serverIndex, 1, 'unavailable server refused');
+  assert.match(els.toast.textContent, /no stream URL/);
+  MV.close();
+});
+
+test('exit dialog: toolbar X asks, Cancel stays, Minimize focused to mini, Close all', async () => {
+  const played = [];
+  const { MV, els } = loadMultiView({
+    playSingle: (item, opts) => played.push({ title: item.title, mini: opts.mini, idx: item.serverIndex }),
+  });
+  const a = serverItem('A', 'ev:a', ['S1', 'S2']);
+  a.serverIndex = 1;
+  MV.open([a, hlsItem('B')]);
+  await sleep(10);
+  els.multiviewClose.fire('click');
+  assert.equal(MV._state().exitDialogOpen, true, 'toolbar X asks first');
+  assert.equal(MV.isOpen(), true);
+  findByClass(els.multiview, 'mv-exit-cancel').fire('click');
+  assert.equal(MV._state().exitDialogOpen, false);
+  assert.equal(MV.isOpen(), true, 'Cancel stays in multi-view');
+  // Minimize: focused tile (A) continues as mini, B closed.
+  els.multiviewClose.fire('click');
+  findByClass(els.multiview, 'mv-exit-minimize').fire('click');
+  assert.equal(MV.isOpen(), false);
+  assert.deepEqual(played, [{ title: 'A', mini: true, idx: 1 }]);
+
+  MV.open([hlsItem('X'), hlsItem('Y')]);
+  await sleep(10);
+  assert.equal(MV.requestExit(), true, 'app Back path asks too');
+  findByClass(els.multiview, 'mv-exit-closeall').fire('click');
+  assert.equal(MV.isOpen(), false);
+  assert.deepEqual(titles(MV), []);
+});
+
+test('expand other tile: single player with servers+index, rest closed', async () => {
+  const played = [];
+  const { MV, els, hlsInstances } = loadMultiView({
+    playSingle: (item, opts) => played.push({ item, mini: opts.mini }),
+  });
+  const b = serverItem('B', 'ev:b', ['S1', 'S2']);
+  b.serverIndex = 1;
+  MV.open([hlsItem('A'), b]);
+  await sleep(10);
+  barBtn(tileEls(els)[1], 'Expand to single player').fire('click');
+  assert.equal(MV.isOpen(), false);
+  assert.equal(played.length, 1);
+  assert.equal(played[0].item.title, 'B');
+  assert.equal(played[0].item.serverIndex, 1);
+  assert.equal(played[0].item.servers.length, 2);
+  assert.equal(played[0].mini, false);
+  assert.ok(hlsInstances[0].destroyed, 'other tile engine destroyed');
+});
+
+test('Esc layering: fullscreen > picker > dialog > request exit', async () => {
+  const live = [serverItem('B', 'ev:b', ['S1'])];
+  const { MV, els, document, key } = loadMultiView({ liveItems: () => live });
+  MV.open([hlsItem('A')]);
+  await sleep(10);
+  document.fullscreenElement = tileEls(els)[0];
+  key('Escape');
+  assert.equal(MV._state().exitDialogOpen, false, 'fullscreen Esc belongs to the browser');
+  assert.equal(MV.isOpen(), true);
+  document.fullscreenElement = null;
+  emptyTileOf(els).fire('click');
+  assert.equal(MV._state().pickerOpen, true);
+  key('1');
+  assert.equal(MV._state().tiles[0].focused, true, 'keys inert behind picker');
+  key('Escape');
+  assert.equal(MV._state().pickerOpen, false);
+  assert.equal(MV._state().exitDialogOpen, false, 'picker Esc does not also ask exit');
+  key('Escape');
+  assert.equal(MV._state().exitDialogOpen, true);
+  key('Escape');
+  assert.equal(MV._state().exitDialogOpen, false, 'dialog Esc = Cancel');
+  assert.equal(MV.isOpen(), true);
+  MV.close();
+});
+
+// Integration: REAL player.js + multiview.js in one vm. The
+// adopted tile must be the actual #video element, moved without
+// re-resolving, and every exit must put it back in .player-shell.
+function loadPlayerAndMultiView(opts) {
+  opts = opts || {};
+  const els = {};
+  ['multiview', 'multiviewGrid', 'multiviewLayoutBtn', 'multiviewClose', 'toast']
+    .forEach((id) => { els[id] = makeEl('div'); });
+  els.multiview.hidden = true;
+  els.toast.classList.add('hidden');
+  els.toolbar = makeEl('div');
+  els.toolbar.appendChild(els.multiviewLayoutBtn);
+  els.toolbar.appendChild(els.multiviewClose);
+  els.multiview.appendChild(els.toolbar);
+  els.multiview.appendChild(els.multiviewGrid);
+  els.body = makeEl('body');
+  els.body.appendChild(els.multiview);
+
+  const video = makeEl('video');
+  video.readyState = 4; video.paused = false; video.muted = false;
+  video.volume = 0.8; video.duration = NaN; video.currentTime = 42;
+  video.buffered = { length: 0, start: () => 0, end: () => 0 };
+  video.seekable = { length: 0, start: () => 0, end: () => 0 };
+  const shell = makeEl('div');
+  shell.className = 'player-shell';
+  const chrome = makeEl('div');
+  shell.appendChild(video);
+  shell.appendChild(chrome);
+  video.nextSibling = chrome;
+  const root = makeEl('div');
+  root.hidden = true;
+  root.querySelector = () => shell;
+  root.appendChild(shell);
+  els.body.appendChild(root);
+
+  const docListeners = {};
+  const document = {
+    body: els.body, fullscreenElement: null, documentElement: { dataset: {} },
+    exitFullscreen() { document.fullscreenElement = null; return Promise.resolve(); },
+    getElementById(id) {
+      if (id === 'video') return video;
+      if (id === 'player-root') return root;
+      if (!els[id]) els[id] = makeEl('div');
+      return els[id];
+    },
+    createElement: (tag) => makeEl(tag),
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    removeEventListener() {},
+  };
+  const hlsInstances = [];
+  class FakeHls {
+    constructor(config) { this.config = config; this._on = {}; this.levels = []; hlsInstances.push(this); }
+    static isSupported() { return true; }
+    loadSource(url) { this.url = url; }
+    attachMedia(v) { this.video = v; }
+    on(ev, fn) { this._on[ev] = fn; }
+    destroy() { this.destroyed = true; }
+  }
+  FakeHls.Events = { MANIFEST_PARSED: 'manifest', ERROR: 'error', FRAG_LOADED: 'frag', LEVEL_SWITCHED: 'level' };
+  const store = new Map();
+  const unref = (fn) => (t) => t;
+  const sandbox = {
+    console,
+    setTimeout: (fn, ms, ...a) => { const t = setTimeout(fn, ms, ...a); t.unref(); return t; },
+    clearTimeout,
+    setInterval: (fn, ms, ...a) => { const t = setInterval(fn, ms, ...a); t.unref(); return t; },
+    clearInterval,
+    performance: { now: () => Date.now() },
+    requestAnimationFrame: () => 1,
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: (k) => store.delete(k),
+    },
+    navigator: {},
+    document,
+    addEventListener() {}, removeEventListener() {},
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.Hls = FakeHls;
+  sandbox.__loadVendor = () => Promise.resolve(FakeHls);
+  if (opts.liveItems) sandbox.__mvLiveItems = opts.liveItems;
+  if (opts.playSingle) sandbox.__mvPlaySingle = opts.playSingle;
+  vm.createContext(sandbox);
+  for (const f of ['player.js', 'multiview.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8'),
+      sandbox, { filename: f });
+  }
+  const key = (k, code) => (docListeners.keydown || []).forEach((fn) => fn({
+    key: k, code: code || ('Key' + k.toUpperCase()),
+    target: { tagName: 'BODY' }, ctrlKey: false, metaKey: false, altKey: false,
+    preventDefault() {},
+  }));
+  return {
+    P: sandbox.VertexPlayer, MV: sandbox.MultiView, els, video, shell, chrome,
+    root, hlsInstances, key, sandbox,
+  };
+}
+
+async function openAdopted(h) {
+  const calls = [0, 0];
+  const streams = ['Alpha', 'Beta'].map((label, i) => ({
+    label, available: true,
+    resolve: () => {
+      calls[i]++;
+      return Promise.resolve({ proxy_url: 'http://127.0.0.1:9/s' + i + '.m3u8', kind: 'hls' });
+    },
+  }));
+  await h.P.open({
+    title: 'Team A vs Team B', sub: 'League', isLive: true,
+    streams, streamIndex: 0, key: 'ev:1',
+  });
+  await sleep(10);
+  assert.equal(calls[0], 1);
+  h.els['p-multiview'].onclick(); // the player multi-view button
+  await sleep(10);
+  return calls;
+}
+
+test('enter from player: #video adopted, no re-resolve, empty tile beside it', async () => {
+  const h = loadPlayerAndMultiView();
+  const calls = await openAdopted(h);
+  assert.equal(h.MV.isOpen(), true, 'enters multi-view directly');
+  assert.equal(h.root.hidden, true, 'player chrome/root hidden');
+  const st = h.MV._state();
+  assert.equal(st.tiles.length, 1);
+  assert.equal(st.tiles[0].adopted, true);
+  assert.equal(st.tiles[0].key, 'ev:1');
+  assert.deepEqual(Array.from(st.tiles[0].servers), ['Alpha', 'Beta']);
+  assert.equal(st.emptyTile, true, 'empty + tile beside the adopted tile');
+  const tileEl = tileEls(h.els)[0];
+  assert.equal(h.video.parentNode, tileEl, 'the actual #video element moved into the tile');
+  assert.equal(calls[0], 1, 'resolve NOT called again on entry');
+  assert.equal(h.hlsInstances.length, 1, 'same engine, no re-attach');
+  assert.equal(h.hlsInstances[0].destroyed, undefined);
+  // Player keyboard must not fight multi-view: Esc asks exit,
+  // it does not close the adopted player stream.
+  h.key('Escape', 'Escape');
+  assert.equal(h.MV._state().exitDialogOpen, true);
+  assert.equal(h.P._mvAdopted, true, 'player stream still adopted');
+  assert.equal(h.video.parentNode, tileEl);
+  findByClass(h.els.multiview, 'mv-exit-cancel').fire('click');
+  h.MV.close();
+});
+
+test('adopted server chip switches through player ctx; expand restores without restart', async () => {
+  const h = loadPlayerAndMultiView();
+  const calls = await openAdopted(h);
+  const chips = chipsOf(tileEls(h.els)[0]);
+  assert.deepEqual(chips.map((c) => c.textContent), ['Alpha', 'Beta']);
+  assert.deepEqual(chips.map((c) => c.classList.contains('active')), [true, false]);
+  chips[1].fire('click');
+  await sleep(10);
+  assert.equal(h.P.ctx.streamIndex, 1, 'player ctx stays in sync');
+  assert.equal(calls[1], 1, 'chosen server resolved once');
+  assert.equal(h.MV._state().tiles[0].serverIndex, 1);
+  assert.deepEqual(chipsOf(tileEls(h.els)[0]).map((c) => c.classList.contains('active')),
+    [false, true], 'highlight follows ctx');
+  // Expand adopted: element home, root visible, no re-resolve.
+  barBtn(tileEls(h.els)[0], 'Expand to single player').fire('click');
+  await sleep(10);
+  assert.equal(h.MV.isOpen(), false);
+  assert.equal(h.root.hidden, false, 'single player back');
+  assert.equal(h.video.parentNode, h.shell, '#video restored to .player-shell');
+  assert.equal(h.shell.children[0], h.video, 'restored to its original slot');
+  assert.equal(h.P._mvAdopted, false);
+  assert.deepEqual(calls, [1, 1], 'expand did not restart the stream');
+  h.P.close();
+});
+
+test('adopted exit paths: Minimize to mini, Close all, tile X, expand other', async () => {
+  // Minimize focused adopted -> mini player, no restart.
+  let h = loadPlayerAndMultiView();
+  let calls = await openAdopted(h);
+  h.MV.requestExit();
+  findByClass(h.els.multiview, 'mv-exit-minimize').fire('click');
+  await sleep(10);
+  assert.equal(h.MV.isOpen(), false);
+  assert.equal(h.root.hidden, false);
+  assert.equal(h.P.mini, true, 'focused adopted stream continues as mini');
+  assert.equal(h.video.parentNode, h.shell);
+  assert.deepEqual(calls, [1, 0], 'minimize did not restart');
+  h.P.close();
+
+  // Close all -> player closed, element home.
+  h = loadPlayerAndMultiView();
+  calls = await openAdopted(h);
+  h.MV.requestExit();
+  findByClass(h.els.multiview, 'mv-exit-closeall').fire('click');
+  await sleep(10);
+  assert.equal(h.MV.isOpen(), false);
+  assert.equal(h.root.hidden, true, 'back to the app list');
+  assert.equal(h.video.parentNode, h.shell, '#video restored before close');
+  assert.equal(h.P._mvAdopted, false);
+
+  // Tile X on adopted (other tile remains): player stream closes,
+  // session continues, empty tile returns.
+  const live = [serverItem('Other', 'ev:2', ['S1'])];
+  h = loadPlayerAndMultiView({ liveItems: () => live });
+  await openAdopted(h);
+  emptyTileOf(h.els).fire('click');
+  findByClass(h.els.multiview, 'mv-picker-list').children[0].fire('click');
+  await sleep(10);
+  assert.deepEqual(titles(h.MV), ['Team A vs Team B', 'Other']);
+  h.key('Escape', 'Escape'); // close picker
+  barBtn(tileEls(h.els)[0], 'Close tile').fire('click');
+  await sleep(10);
+  assert.deepEqual(titles(h.MV), ['Other']);
+  assert.equal(h.video.parentNode, h.shell);
+  assert.equal(h.root.hidden, true, 'adopted player stream closed cleanly');
+  assert.equal(h.MV._state().emptyTile, true);
+  h.MV.close();
+
+  // Expand the OTHER tile: adopted closes cleanly, single opens.
+  const played = [];
+  h = loadPlayerAndMultiView({
+    liveItems: () => live,
+    playSingle: (item, opts) => played.push({ title: item.title, mini: opts.mini }),
+  });
+  await openAdopted(h);
+  emptyTileOf(h.els).fire('click');
+  findByClass(h.els.multiview, 'mv-picker-list').children[0].fire('click');
+  await sleep(10);
+  h.key('Escape', 'Escape');
+  barBtn(tileEls(h.els)[1], 'Expand to single player').fire('click');
+  await sleep(10);
+  assert.equal(h.MV.isOpen(), false);
+  assert.deepEqual(played, [{ title: 'Other', mini: false }]);
+  assert.equal(h.video.parentNode, h.shell, 'adopted element restored');
+  assert.equal(h.P._mvAdopted, false);
+  assert.equal(h.root.hidden, true, 'adopted stream closed, not left playing');
 });

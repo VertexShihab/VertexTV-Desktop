@@ -219,29 +219,23 @@ test('drag, hold and two-finger press do not toggle chrome', async () => {
   assert.equal(h.root.classList.contains('idle'), false, 'two-finger does not hide');
 });
 
-test('multi-view top / mini bottom swap: positions, labels, queue add', async () => {
+test('multi-view top / mini bottom swap: positions, labels, direct entry', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.html'), 'utf8');
   const top = html.slice(html.indexOf('p-top'), html.indexOf('p-bottom'));
   const bottom = html.slice(html.indexOf('p-bottom'), html.indexOf('p-mini-bar'));
-  assert.match(top, /id="p-multiview"[^>]*aria-label="Add to multi-view"[^>]*title="Add to multi-view"/);
+  assert.match(top, /id="p-multiview"[^>]*aria-label="Multi-view"[^>]*title="Multi-view"/);
   assert.doesNotMatch(top, /id="p-mini"/);
   assert.match(bottom, /id="p-mini"[^>]*aria-label="Mini player"[^>]*title="Mini player"/);
   assert.ok(bottom.indexOf('id="p-pip"') < bottom.indexOf('id="p-mini"'), 'mini in bottom-right cluster');
   const h = loadPlayer();
-  let captured = null;
-  h.sandbox.MultiView = {
-    add: (item, opts) => { captured = { item, opts }; return true; },
-    pendingCount: () => 2,
-  };
+  let entered = 0;
+  h.sandbox.MultiView = { enterFromPlayer: () => { entered++; return true; } };
   h.P.ctx = {
     title: 'Team A vs Team B', sub: 'UEFA Champions League', streamIndex: 0,
     streams: [{ label: 'Server 1', resolve: async () => ({ proxy_url: 'x' }) }],
   };
   h.els['p-multiview'].onclick();
-  assert.equal(captured.item.title, 'Team A vs Team B');
-  assert.equal(captured.opts.queue, true);
-  assert.deepEqual(await captured.item.resolve(), { proxy_url: 'x' });
-  assert.match(h.els['p-toast'].textContent, /Queued for multi-view \(2\)/);
+  assert.equal(entered, 1, 'button enters multi-view directly (no queue)');
 });
 
 test('clean mini: only play/title/expand/close, no seekbar or chrome', () => {

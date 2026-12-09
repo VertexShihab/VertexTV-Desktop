@@ -1619,6 +1619,101 @@ body.player-mode #multiview { top: 40px; }
   color: var(--muted); font-size: 13.5px; font-weight: 600; text-align: center; padding: 16px;
 }
 
+/* --- multi-view redesign (Sportzfy-style, 2026-12-09): empty +
+   tile, per-tile server chips, add-stream picker, exit dialog.
+   Theme tokens for surfaces; chips/bar stay white-on-video like
+   the single player chrome. No emoji, SVG only. --- */
+.mv-empty-tile {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 14px; font: inherit; cursor: pointer;
+  background: var(--surface); color: var(--muted);
+  border: 1.5px dashed var(--line); outline: none;
+}
+.mv-empty-tile:hover { color: var(--text); border-color: var(--muted); background: var(--card); }
+.mv-empty-plus {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 72px; height: 72px; border-radius: 50%;
+  background: var(--card2); color: var(--text);
+}
+.mv-empty-tile:hover .mv-empty-plus { background: var(--pill); color: var(--pill-text); }
+.mv-empty-plus svg { width: 34px; height: 34px; }
+.mv-empty-label { font-size: 14px; font-weight: 700; }
+.mv-chips {
+  position: absolute; top: 10px; left: 10px; right: 10px; z-index: 4;
+  display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
+}
+.mv-chip {
+  flex: none; font: inherit; font-size: 12px; font-weight: 700;
+  padding: 5px 12px; border-radius: 999px; cursor: pointer;
+  background: rgba(0,0,0,.55); color: #fff;
+  border: 1px solid rgba(255,255,255,.28);
+  text-shadow: 0 1px 3px rgba(0,0,0,.85);
+}
+.mv-chip:hover { background: rgba(0,0,0,.75); }
+.mv-chip.active { background: #fff; color: #000; border-color: transparent; text-shadow: none; }
+.mv-chip.is-offline { opacity: .55; }
+.mv-picker, .mv-exit {
+  position: absolute; inset: 0; z-index: 10;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px; background: rgba(0,0,0,.5);
+}
+.mv-picker.hidden, .mv-exit.hidden { display: none; }
+.mv-picker-card, .mv-exit-card {
+  background: var(--card); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 18px 48px var(--shadow);
+  width: min(520px, 100%); max-height: 100%;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.mv-picker-head {
+  flex: none; display: flex; align-items: flex-start; gap: 12px;
+  padding: 18px 20px 12px; border-bottom: 1px solid var(--line);
+}
+.mv-picker-head-text { flex: 1; min-width: 0; }
+.mv-picker-title { font-size: 17px; font-weight: 800; }
+.mv-picker-count { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.mv-picker-close {
+  flex: none; width: 32px; height: 32px; border: none; border-radius: 50%;
+  background: var(--card2); color: var(--text); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.mv-picker-close svg { width: 15px; height: 15px; }
+.mv-picker-list { overflow-y: auto; padding: 8px; }
+.mv-picker-row {
+  width: 100%; font: inherit; text-align: left; cursor: pointer;
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px; border: none; border-radius: 10px;
+  background: transparent; color: var(--text);
+}
+.mv-picker-row:hover:not(:disabled) { background: var(--card2); }
+.mv-picker-row:disabled { cursor: default; opacity: .55; }
+.mv-picker-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mv-picker-row-title {
+  font-size: 14px; font-weight: 700;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mv-picker-row-sub {
+  font-size: 12.5px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mv-picker-plus {
+  flex: none; width: 30px; height: 30px; border-radius: 50%;
+  background: var(--card2); color: var(--text);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.mv-picker-plus svg { width: 15px; height: 15px; }
+.mv-picker-added {
+  flex: none; display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; font-weight: 700; color: var(--muted);
+}
+.mv-picker-added svg { width: 14px; height: 14px; }
+.mv-picker-empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 14px; font-weight: 600; }
+.mv-exit-card { width: min(420px, 100%); padding: 22px; }
+.mv-exit-title { font-size: 17px; font-weight: 800; }
+.mv-exit-body { font-size: 13.5px; color: var(--muted); line-height: 1.5; margin: 8px 0 18px; }
+.mv-exit-actions { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
+.mv-exit-closeall { background: var(--pill); color: var(--pill-text); border-color: transparent; font-weight: 700; }
+
 /* --- optimization: skip rendering off-screen cards/rows.
    contain-intrinsic-size keeps scroll height stable; Design B
    cards are fixed-height so their estimate is exact. `auto`

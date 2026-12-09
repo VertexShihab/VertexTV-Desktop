@@ -118,7 +118,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.17');
+      return Promise.resolve('0.4.18');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -290,7 +290,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.17', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.18', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -479,7 +479,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.17',
+  version: '0.4.18',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -1587,16 +1587,35 @@ function customPlayBuilt(entry, playlistName) {
 // A custom entry as a multi-view queue item: same resolve the play
 // path uses (live Krira object / source playlist), never a stored URL.
 function customMultiViewItem(entry) {
-  return {
+  // Servers/key for the tile chips + picker Added marks; built
+  // fresh here for the chip list, while resolve rebuilds at play
+  // time (the live object may have moved since queueing).
+  let servers = [];
+  let serverIndex = 0;
+  let key = null;
+  try {
+    const built = customPlayBuilt(entry, null);
+    if (built) {
+      servers = built.descriptor.streams || [];
+      serverIndex = built.descriptor.index || 0;
+      key = built.descriptor.key || null;
+    }
+  } catch { /* resolve below reports the real failure */ }
+  const item = {
     title: entry.name || 'Channel',
     sub: customEntrySourceLine(entry),
+    key, servers, serverIndex, isLive: true,
     resolve: async () => {
       const built = customPlayBuilt(entry, null);
       const opt = built && built.descriptor.streams[built.descriptor.index || 0];
       if (!opt) throw new Error('This channel cannot play right now.');
-      return opt.resolve();
+      item.servers = built.descriptor.streams || item.servers;
+      item.serverIndex = built.descriptor.index || 0;
+      if (built.descriptor.key) item.key = built.descriptor.key;
+      return opt._resolved || opt.resolve();
     },
   };
+  return item;
 }
 function customZapContext(playlist, index) {
   return {
@@ -3222,7 +3241,10 @@ function closeTransientLayer() {
     return true;
   }
   if (window.MultiView && typeof window.MultiView.isOpen === 'function' && window.MultiView.isOpen()) {
-    window.MultiView.close();
+    // Back asks first (Close all / Minimize / Cancel); with the
+    // add-stream picker up, Back closes only the picker.
+    if (typeof window.MultiView.requestExit === 'function') window.MultiView.requestExit();
+    else window.MultiView.close();
     return true;
   }
   return false;
@@ -3276,6 +3298,7 @@ window.VertexFeatures = {
   healthEntryFor, latEntryStale, noteStreamHealth, ingestLatResult,
   measureLatency, latencyProbeOrder, latBadgeHtml, sortOptionsByLatency, pickPlayableIndex,
   channelOptions, buildEventOptions, raceStreams,
+  eventMultiViewItem, channelMultiViewItem, customMultiViewItem,
 };
 
 // --- home: live events ------------------------------------------------------
@@ -4077,16 +4100,40 @@ function eventTitleSub(ev) {
 function eventMultiViewItem(ev) {
   const { title, sub } = eventTitleSub(ev);
   const options = buildEventOptions(ev);
-  return {
+  const item = {
     title, sub,
+    key: 'ev:' + ev.id,
+    servers: options,
+    serverIndex: Math.max(0, pickPlayableIndex(options)),
+    isLive: (ev.status || '').toLowerCase() === 'live',
     resolve: async () => {
       const race = await raceStreams(options);
       const pick = race.winner || options[pickPlayableIndex(options)];
       if (!pick) throw new Error('No streams listed for this match yet.');
+      item.serverIndex = options.indexOf(pick);
       return pick._resolved || pick.resolve();
     },
   };
+  return item;
 }
+
+// Multi-view add-stream picker source (multiview.js calls this on
+// every picker open): the current live matches as multi-view
+// items, reusing the same server options/race as card adds.
+window.__mvLiveItems = () => (state.events.live || [])
+  .filter((ev) => Array.isArray(ev.streams) && ev.streams.length)
+  .map((ev) => eventMultiViewItem(ev));
+
+// Multi-view expand-to-single / exit-minimize: open through the
+// nav-aware play path so Back/Forward stay correct.
+window.__mvPlaySingle = (item, opts) => {
+  const servers = Array.isArray(item.servers) && item.servers.length
+    ? item.servers
+    : [{ label: 'Stream', resolve: item.resolve }];
+  playStreams(item.title || 'Stream', item.sub || '', item.isLive !== false,
+    servers, item.serverIndex || 0, { key: item.key || undefined });
+  if (opts && opts.mini) enterMiniPlayer();
+};
 
 async function playEventFastest(ev) {
   const streams = Array.isArray(ev.streams) ? ev.streams : [];
@@ -4140,15 +4187,21 @@ function channelOptions(ch) {
 }
 function channelMultiViewItem(ch) {
   const options = channelOptions(ch);
-  return {
+  const item = {
     title: ch.name || 'Channel', sub: ch.category || '',
+    key: 'ch:' + (ch.id != null ? ch.id : ch.name),
+    servers: options,
+    serverIndex: Math.max(0, pickPlayableIndex(options)),
+    isLive: true,
     resolve: async () => {
       const race = await raceStreams(options);
       const pick = race.winner || options[pickPlayableIndex(options)];
       if (!pick) throw new Error('No streams listed for this channel yet.');
+      item.serverIndex = options.indexOf(pick);
       return pick._resolved || pick.resolve();
     },
   };
+  return item;
 }
 
 // A channel as a player descriptor (shared by click-to-play and
@@ -5021,6 +5074,13 @@ function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx) {
         onSelect: () => addToMultiView({
           title: ch.name || 'Channel',
           sub: playlistTitle + (ch.group ? ' · ' + ch.group : ''),
+          key: 'iptv:' + playlistId + ':' + ch.id,
+          servers: [{
+            label: ch.name || 'Stream', available: true,
+            resolve: () => invoke('iptv_resolve_channel', { playlistId, itemId: ch.id, kind }),
+          }],
+          serverIndex: 0,
+          isLive: live,
           resolve: () => invoke('iptv_resolve_channel', { playlistId, itemId: ch.id, kind }),
         }) });
       if (live) {
