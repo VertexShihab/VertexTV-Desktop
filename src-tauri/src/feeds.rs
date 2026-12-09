@@ -399,6 +399,37 @@ fn feed_mem_get(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)
     }
 }
 
+/// Any in-memory entry regardless of age (stale-cache fallback when
+/// a refetch fails outright: old matches beat an error screen).
+fn feed_mem_get_stale(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+    let cache = feed_mem_cache().lock().unwrap();
+    cache
+        .get(&(cache_dir.to_path_buf(), file.to_string()))
+        .map(|(data, fetched_at)| (data.clone(), *fetched_at))
+}
+
+/// Stale copy of a feed from memory or disk, any age.
+fn stale_cache(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+    feed_mem_get_stale(cache_dir, file).or_else(|| read_cache(cache_dir, file))
+}
+
+/// Fetch result, or the stale copy when the fetch failed and one
+/// exists. The stale fetch time is preserved, so the next load
+/// retries the network instead of trusting the stale copy afresh.
+fn stale_or_error(
+    result: Result<(serde_json::Value, u64), String>,
+    stale: Option<(serde_json::Value, u64)>,
+) -> Result<(serde_json::Value, u64), String> {
+    match (result, stale) {
+        (Ok(v), _) => Ok(v),
+        (Err(e), Some(stale)) => {
+            eprintln!("[vertex] feed fetch failed, serving stale cache: {e}");
+            Ok(stale)
+        }
+        (Err(e), None) => Err(e),
+    }
+}
+
 fn feed_mem_put(cache_dir: &Path, file: &str, data: &serde_json::Value, fetched_at: u64) {
     feed_mem_cache().lock().unwrap().insert(
         (cache_dir.to_path_buf(), file.to_string()),
@@ -451,43 +482,141 @@ fn clear_feed_mem_caches() {
     merged_channels_mem_cache().lock().unwrap().clear();
 }
 
+/// Classify a reqwest failure without its Display text, which
+/// embeds the request URL. Classes: timeout / body / decode /
+/// connect / status / redirect / request / network. The v0.4.20
+/// field failure was `decode` ("error decoding response body") on
+/// the ~0.7 MB gzip live.json body on every CDN host while smaller
+/// bodies worked — hence the identity-encoding retry below.
+fn classify_reqwest_error(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_decode() {
+        "body/decode"
+    } else if e.is_body() {
+        "body"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_status() {
+        "status"
+    } else if e.is_redirect() {
+        "redirect"
+    } else if e.is_request() {
+        "request"
+    } else {
+        "network"
+    }
+}
+
+/// Join every host/repo failure into one message (error unmasking:
+/// the old code reported only the last failure, hiding that all
+/// hosts failed the same way). Inputs are already URL/secret-free.
+fn join_feed_errors(context: &str, errors: &[String]) -> String {
+    format!("{context}: {}", errors.join("; "))
+}
+
+/// Run `fetch(false)` (normal gzip negotiation); on failure retry
+/// once with `fetch(true)` (Accept-Encoding: identity, so the body
+/// arrives uncompressed). Both failures are reported together.
+async fn fetch_with_identity_retry<F, Fut>(mut fetch: F) -> Result<serde_json::Value, String>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    match fetch(false).await {
+        Ok(v) => Ok(v),
+        Err(first) => match fetch(true).await {
+            Ok(v) => Ok(v),
+            Err(second) => Err(join_feed_errors(
+                "gzip and identity-encoding fetches failed",
+                &[first, second],
+            )),
+        },
+    }
+}
+
+/// Sequential identity-encoding pass over the CDN hosts: first
+/// success wins, later hosts are not tried. All failures collected.
+async fn fetch_identity_sequential<F, Fut>(mut fetch: F) -> Result<serde_json::Value, String>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    let mut errors = Vec::new();
+    for (host_name, _) in CDN_HOSTS {
+        match fetch(host_name).await {
+            Ok(v) => return Ok(v),
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(join_feed_errors(
+        "identity-encoding retry failed on all CDN hosts",
+        &errors,
+    ))
+}
+
 /// Fetch one feed file from the CDN (primary repo, mirror on failure),
-/// decrypt it, and return the JSON. `cache_file` is `None` for
-/// uncached fetches (scores via VPS).
+/// decrypt it, and return the JSON. Both repos failing reports both
+/// failures, not just the last.
 async fn fetch_feed(client: &reqwest::Client, path: &str) -> Result<serde_json::Value, String> {
-    let mut last_err = String::new();
+    let mut errors = Vec::new();
     for repo in [FEED_PRIMARY_REPO, FEED_MIRROR_REPO] {
         match fetch_feed_from_repo(client, repo, path).await {
             Ok(json) => return Ok(json),
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
+            Err(e) => errors.push(e),
         }
     }
-    Err(last_err)
+    Err(join_feed_errors(
+        &format!("feed {path} failed from primary and mirror repos"),
+        &errors,
+    ))
 }
 
-/// Fetch + decrypt one feed file from ONE repo (no fallback).
+/// Fetch + decrypt one feed file from ONE repo (no repo fallback),
+/// with the identity-encoding retry on failure.
 async fn fetch_feed_from_repo(
     client: &reqwest::Client,
     repo: &str,
     path: &str,
 ) -> Result<serde_json::Value, String> {
+    fetch_with_identity_retry(|identity| async move {
+        fetch_feed_from_repo_once(client, repo, path, identity).await
+    })
+    .await
+}
+
+/// One attempt against one repo on the default CDN host.
+async fn fetch_feed_from_repo_once(
+    client: &reqwest::Client,
+    repo: &str,
+    path: &str,
+    identity: bool,
+) -> Result<serde_json::Value, String> {
     let url = format!("{CDN_BASE}{repo}@main{path}");
-    match client.get(&url).send().await {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                return Err(format!("feed {path} HTTP {} from {repo}", resp.status()));
-            }
-            match resp.text().await {
-                Ok(body) => decrypt_feed(&body)
-                    .map_err(|e| format!("feed {path} decrypt failed ({repo}): {e}")),
-                Err(e) => Err(format!("feed {path} read failed ({repo}): {e}")),
-            }
-        }
-        Err(e) => Err(format!("feed {path} request failed ({repo}): {e}")),
+    let encoding = if identity { "identity" } else { "gzip" };
+    let mut req = client.get(&url);
+    if identity {
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
     }
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "feed {path} request failed ({repo}, {encoding}): {}",
+            classify_reqwest_error(&e)
+        )
+    })?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "feed {path} HTTP {} from {repo} ({encoding}): status",
+            resp.status().as_u16()
+        ));
+    }
+    let body = resp.text().await.map_err(|e| {
+        format!(
+            "feed {path} read failed ({repo}, {encoding}): {}",
+            classify_reqwest_error(&e)
+        )
+    })?;
+    decrypt_feed(&body).map_err(|e| format!("feed {path} decrypt failed ({repo}, {encoding}): {e}"))
 }
 
 /// CDN hosts that serve the same GitHub repo files. Step 0 (2026-12-03)
@@ -504,11 +633,14 @@ const CDN_HOSTS: [(&str, &str); 3] = [
 ];
 
 /// Fetch + decrypt one feed file from ONE repo on ONE CDN host.
+/// `identity` sends `Accept-Encoding: identity` so the body arrives
+/// uncompressed (the retry for gzip body-transfer failures).
 async fn fetch_feed_from_repo_host(
     client: &reqwest::Client,
     host_name: &str,
     repo: &str,
     path: &str,
+    identity: bool,
 ) -> Result<serde_json::Value, String> {
     let base = CDN_HOSTS
         .iter()
@@ -522,23 +654,32 @@ async fn fetch_feed_from_repo_host(
     } else {
         format!("{base}{repo}@main{path}")
     };
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("feed {path} request failed ({repo} via {host_name}): {e}"))?;
+    let encoding = if identity { "identity" } else { "gzip" };
+    let mut req = client.get(&url);
+    if identity {
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+    }
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "feed {path} request failed ({repo} via {host_name}, {encoding}): {}",
+            classify_reqwest_error(&e)
+        )
+    })?;
     if !resp.status().is_success() {
         return Err(format!(
-            "feed {path} HTTP {} from {repo} via {host_name}",
-            resp.status()
+            "feed {path} HTTP {} from {repo} via {host_name} ({encoding}): status",
+            resp.status().as_u16()
         ));
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("feed {path} read failed ({repo} via {host_name}): {e}"))?;
-    decrypt_feed(&body)
-        .map_err(|e| format!("feed {path} decrypt failed ({repo} via {host_name}): {e}"))
+    let body = resp.text().await.map_err(|e| {
+        format!(
+            "feed {path} read failed ({repo} via {host_name}, {encoding}): {}",
+            classify_reqwest_error(&e)
+        )
+    })?;
+    decrypt_feed(&body).map_err(|e| {
+        format!("feed {path} decrypt failed ({repo} via {host_name}, {encoding}): {e}")
+    })
 }
 
 /// The feed's own timestamp, for freshness comparison. Feeds carry
@@ -550,23 +691,14 @@ fn feed_server_time(feed: &serde_json::Value) -> &str {
         .unwrap_or("")
 }
 
-/// Fetch one repo's feed file from every CDN host concurrently and
-/// return the newest copy by `server_time_utc` (first host wins ties).
-/// A host that fails or returns undecryptable data is ignored; all
-/// hosts failing is an error naming the last failure.
-async fn fetch_feed_freshest(
-    client: &reqwest::Client,
-    repo: &str,
-    path: &str,
-) -> Result<serde_json::Value, String> {
-    let (fastly, raw, jsdelivr) = tokio::join!(
-        fetch_feed_from_repo_host(client, "fastly", repo, path),
-        fetch_feed_from_repo_host(client, "raw", repo, path),
-        fetch_feed_from_repo_host(client, "jsdelivr", repo, path),
-    );
+/// Newest successful copy by `server_time_utc` (first wins ties),
+/// or every failure collected for the error message.
+fn pick_freshest(
+    results: Vec<Result<serde_json::Value, String>>,
+) -> Result<serde_json::Value, Vec<String>> {
     let mut best: Option<serde_json::Value> = None;
-    let mut last_err = String::new();
-    for r in [fastly, raw, jsdelivr] {
+    let mut errors = Vec::new();
+    for r in results {
         match r {
             Ok(feed) => {
                 let newer = match &best {
@@ -577,10 +709,49 @@ async fn fetch_feed_freshest(
                     best = Some(feed);
                 }
             }
-            Err(e) => last_err = e,
+            Err(e) => errors.push(e),
         }
     }
-    best.ok_or_else(|| format!("all CDN hosts failed for {path} ({repo}): {last_err}"))
+    best.ok_or(errors)
+}
+
+/// Fetch one repo's feed file from every CDN host concurrently and
+/// return the newest copy by `server_time_utc` (first host wins
+/// ties). If the whole concurrent gzip pass fails (the v0.4.20
+/// field failure: body/decode errors on all hosts), retry the
+/// hosts sequentially with `Accept-Encoding: identity`, first
+/// success wins. Total failure reports every host error from both
+/// passes, classified, with no URLs.
+async fn fetch_feed_freshest(
+    client: &reqwest::Client,
+    repo: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let (fastly, raw, jsdelivr) = tokio::join!(
+        fetch_feed_from_repo_host(client, "fastly", repo, path, false),
+        fetch_feed_from_repo_host(client, "raw", repo, path, false),
+        fetch_feed_from_repo_host(client, "jsdelivr", repo, path, false),
+    );
+    match pick_freshest(vec![fastly, raw, jsdelivr]) {
+        Ok(feed) => Ok(feed),
+        Err(gzip_errors) => {
+            eprintln!(
+                "[vertex] feed {path} gzip pass failed on all CDN hosts ({repo}), identity retry: {}",
+                gzip_errors.join("; ")
+            );
+            match fetch_identity_sequential(|host| async move {
+                fetch_feed_from_repo_host(client, host, repo, path, true).await
+            })
+            .await
+            {
+                Ok(feed) => Ok(feed),
+                Err(identity_error) => Err(join_feed_errors(
+                    &format!("all CDN hosts failed for {path} ({repo})"),
+                    &[gzip_errors.join("; "), identity_error],
+                )),
+            }
+        }
+    }
 }
 
 /// Live feed from the mirror repo only, uncached. Used by
@@ -620,11 +791,13 @@ async fn load_feed_at(
             }
         }
     }
-    let json = fetch_feed(client, path).await?;
-    write_cache(cache_dir, cache_file, &json);
-    let fetched_at = now_secs();
-    feed_mem_put(cache_dir, cache_file, &json, fetched_at);
-    Ok((json, fetched_at))
+    let fetched = fetch_feed(client, path).await.map(|json| {
+        write_cache(cache_dir, cache_file, &json);
+        let fetched_at = now_secs();
+        feed_mem_put(cache_dir, cache_file, &json, fetched_at);
+        (json, fetched_at)
+    });
+    stale_or_error(fetched, stale_cache(cache_dir, cache_file))
 }
 
 /// Load a feed, using the 1-hour caches unless `force`.
@@ -690,11 +863,13 @@ async fn load_repo_feed_freshest(
             }
         }
     }
-    let json = fetch_feed_freshest(client, repo, path).await?;
-    write_cache(cache_dir, cache_file, &json);
-    let fetched_at = now_secs();
-    feed_mem_put(cache_dir, cache_file, &json, fetched_at);
-    Ok((json, fetched_at))
+    let fetched = fetch_feed_freshest(client, repo, path).await.map(|json| {
+        write_cache(cache_dir, cache_file, &json);
+        let fetched_at = now_secs();
+        feed_mem_put(cache_dir, cache_file, &json, fetched_at);
+        (json, fetched_at)
+    });
+    stale_or_error(fetched, stale_cache(cache_dir, cache_file))
 }
 
 pub async fn load_highlights_feed(
@@ -948,6 +1123,11 @@ fn merge_live_feed_json(
     mirror: &serde_json::Value,
 ) -> serde_json::Value {
     let mut out = primary.clone();
+    if out.get("status").is_none() {
+        if let Some(status) = mirror.get("status") {
+            out["status"] = status.clone();
+        }
+    }
     let newer_time = feed_server_time(mirror) > feed_server_time(primary);
     if newer_time {
         if let Some(t) = mirror.get("server_time_utc") {
@@ -1056,6 +1236,20 @@ pub fn merge_live_feeds(
     }
 }
 
+/// Mirror-only live result (primary fetch failed, mirror worked):
+/// merging against an empty primary keeps token sources honestly
+/// labelled "mirror" and the mirror timestamp reported.
+fn mirror_only_live(mirror: &serde_json::Value) -> (LiveEventsResult, serde_json::Value) {
+    let empty = serde_json::json!({"status": true, "live": [], "upcoming": [], "ended": []});
+    merge_live_feeds(&empty, Some(mirror))
+}
+
+/// Mirror-only channels result (same idea as `mirror_only_live`).
+fn mirror_only_channels(mirror: &serde_json::Value) -> serde_json::Value {
+    let empty = serde_json::json!({"status": true, "playlists": [], "categories": []});
+    merge_channels_feeds(&empty, Some(mirror))
+}
+
 /// Load both repos' live feeds (newest copy per repo across CDN hosts,
 /// 1-hour disk cache unless `force`) and merge them. The mirror is a
 /// soft failure: when it cannot be fetched, the primary alone is
@@ -1094,22 +1288,46 @@ pub async fn load_merged_live_feeds(
             force,
         ),
     );
-    let (primary, primary_fetched_at) = primary?;
-    let (mirror, mirror_fetched_at) = match mirror {
-        Ok((m, at)) => (Some(m), Some(at)),
-        Err(e) => {
+    let (result, feed, expiry) = match (primary, mirror) {
+        (Ok((primary, primary_at)), Ok((mirror, mirror_at))) => {
+            let (result, feed) = merge_live_feeds(&primary, Some(&mirror));
+            (result, feed, merged_expiry(primary_at, Some(mirror_at)))
+        }
+        (Ok((primary, primary_at)), Err(e)) => {
             eprintln!("[vertex] mirror live feed unavailable, primary only: {e}");
-            (None, None)
+            let (result, feed) = merge_live_feeds(&primary, None);
+            (result, feed, merged_expiry(primary_at, None))
+        }
+        // Mirror-as-fallback: a primary outage no longer blanks Home
+        // when the mirror copy loaded fine.
+        (Err(e), Ok((mirror, mirror_at))) => {
+            eprintln!("[vertex] primary live feed unavailable, mirror only: {e}");
+            let (result, feed) = mirror_only_live(&mirror);
+            (result, feed, merged_expiry(mirror_at, None))
+        }
+        (Err(primary_err), Err(mirror_err)) => {
+            // Stale merged copy beats an error screen.
+            let stale = {
+                let cache = merged_live_mem_cache().lock().unwrap();
+                cache
+                    .get(cache_dir)
+                    .map(|(result, feed, _)| (result.clone(), feed.clone()))
+            };
+            if let Some(stale) = stale {
+                eprintln!(
+                    "[vertex] live feeds failed, serving stale merged cache: primary: {primary_err}; mirror: {mirror_err}"
+                );
+                return Ok(stale);
+            }
+            return Err(join_feed_errors(
+                "live feed failed from primary and mirror repos",
+                &[primary_err, mirror_err],
+            ));
         }
     };
-    let (result, feed) = merge_live_feeds(&primary, mirror.as_ref());
     merged_live_mem_cache().lock().unwrap().insert(
         cache_dir.to_path_buf(),
-        (
-            result.clone(),
-            feed.clone(),
-            merged_expiry(primary_fetched_at, mirror_fetched_at),
-        ),
+        (result.clone(), feed.clone(), expiry),
     );
     Ok((result, feed))
 }
@@ -1130,6 +1348,30 @@ pub fn merge_channels_feeds(
         None => std::collections::HashMap::new(),
     };
     let mut out = primary.clone();
+    if let Some(m) = mirror {
+        // Mirror-only result: keep the mirror's playlists/status/time
+        // when the (empty) primary side carries none.
+        let playlists_empty = out
+            .get("playlists")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true);
+        if playlists_empty {
+            if let Some(playlists) = m.get("playlists") {
+                out["playlists"] = playlists.clone();
+            }
+        }
+        if out.get("status").is_none() {
+            if let Some(status) = m.get("status") {
+                out["status"] = status.clone();
+            }
+        }
+        if feed_server_time(m) > feed_server_time(&out) {
+            if let Some(t) = m.get("server_time_utc") {
+                out["server_time_utc"] = t.clone();
+            }
+        }
+    }
     let Some(m) = mirror else {
         annotate_channel_tokens(&mut out, &sources);
         return out;
@@ -1317,22 +1559,46 @@ pub async fn load_merged_channels_feed(
             force,
         ),
     );
-    let (primary, primary_fetched_at) = primary?;
-    let (mirror, mirror_fetched_at) = match mirror {
-        Ok((m, at)) => (Some(m), Some(at)),
-        Err(e) => {
+    let (feed, expiry) = match (primary, mirror) {
+        (Ok((primary, primary_at)), Ok((mirror, mirror_at))) => (
+            merge_channels_feeds(&primary, Some(&mirror)),
+            merged_expiry(primary_at, Some(mirror_at)),
+        ),
+        (Ok((primary, primary_at)), Err(e)) => {
             eprintln!("[vertex] mirror channels feed unavailable, primary only: {e}");
-            (None, None)
+            (
+                merge_channels_feeds(&primary, None),
+                merged_expiry(primary_at, None),
+            )
+        }
+        (Err(e), Ok((mirror, mirror_at))) => {
+            eprintln!("[vertex] primary channels feed unavailable, mirror only: {e}");
+            (
+                mirror_only_channels(&mirror),
+                merged_expiry(mirror_at, None),
+            )
+        }
+        (Err(primary_err), Err(mirror_err)) => {
+            let stale = {
+                let cache = merged_channels_mem_cache().lock().unwrap();
+                cache.get(cache_dir).map(|(feed, _)| feed.clone())
+            };
+            if let Some(stale) = stale {
+                eprintln!(
+                    "[vertex] channels feeds failed, serving stale merged cache: primary: {primary_err}; mirror: {mirror_err}"
+                );
+                return Ok(stale);
+            }
+            return Err(join_feed_errors(
+                "channels feed failed from primary and mirror repos",
+                &[primary_err, mirror_err],
+            ));
         }
     };
-    let feed = merge_channels_feeds(&primary, mirror.as_ref());
-    merged_channels_mem_cache().lock().unwrap().insert(
-        cache_dir.to_path_buf(),
-        (
-            feed.clone(),
-            merged_expiry(primary_fetched_at, mirror_fetched_at),
-        ),
-    );
+    merged_channels_mem_cache()
+        .lock()
+        .unwrap()
+        .insert(cache_dir.to_path_buf(), (feed.clone(), expiry));
     Ok(feed)
 }
 
@@ -1929,7 +2195,7 @@ mod tests {
 
     #[test]
     fn app_version_matches_cargo() {
-        assert_eq!(app_version(), "0.4.19");
+        assert_eq!(app_version(), "0.4.20");
     }
 
     #[tokio::test]
@@ -2466,6 +2732,188 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn pick_freshest_newest_wins_and_collects_all_errors() {
+        let older = serde_json::json!({"server_time_utc": "2026-12-10 00:00:00"});
+        let newer = serde_json::json!({"server_time_utc": "2026-12-10 01:00:00"});
+        let picked = pick_freshest(vec![
+            Ok(older.clone()),
+            Err("fastly: body/decode".to_string()),
+            Ok(newer.clone()),
+        ])
+        .expect("a success wins");
+        assert_eq!(picked, newer);
+        let errors = pick_freshest(vec![
+            Err("fastly: body/decode".to_string()),
+            Err("raw: timeout".to_string()),
+            Err("jsdelivr: status".to_string()),
+        ])
+        .expect_err("all failing collects every error");
+        assert_eq!(errors.len(), 3);
+        let joined = join_feed_errors("all CDN hosts failed", &errors);
+        for part in ["fastly: body/decode", "raw: timeout", "jsdelivr: status"] {
+            assert!(joined.contains(part), "{joined}");
+        }
+        assert!(!joined.contains("https://"), "no URLs in errors: {joined}");
+    }
+
+    #[tokio::test]
+    async fn identity_retry_runs_only_after_gzip_failure() {
+        // Gzip success: no identity attempt.
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = attempts.clone();
+        let ok = fetch_with_identity_retry(|identity| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(identity);
+                Ok(serde_json::json!({"ok": true}))
+            }
+        })
+        .await
+        .expect("gzip success");
+        assert_eq!(ok["ok"], serde_json::json!(true));
+        assert_eq!(*attempts.lock().unwrap(), vec![false]);
+        // Gzip body/decode failure: identity retry succeeds.
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = attempts.clone();
+        let ok = fetch_with_identity_retry(|identity| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(identity);
+                if identity {
+                    Ok(serde_json::json!({"ok": "identity"}))
+                } else {
+                    Err("read failed (gzip): body/decode".to_string())
+                }
+            }
+        })
+        .await
+        .expect("identity retry succeeds");
+        assert_eq!(ok["ok"], serde_json::json!("identity"));
+        assert_eq!(*attempts.lock().unwrap(), vec![false, true]);
+        // Both fail: both classified errors reported, no URL.
+        let err = fetch_with_identity_retry(|identity| async move {
+            Err::<serde_json::Value, String>(format!(
+                "read failed ({}): body/decode",
+                if identity { "identity" } else { "gzip" }
+            ))
+        })
+        .await
+        .expect_err("both fail");
+        assert!(err.contains("gzip") && err.contains("identity"), "{err}");
+        assert!(!err.contains("https://"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn identity_sequential_first_success_wins() {
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = attempts.clone();
+        let ok = fetch_identity_sequential(|host| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(host);
+                if host == "raw" {
+                    Ok(serde_json::json!({"host": host}))
+                } else {
+                    Err(format!("{host}: body/decode"))
+                }
+            }
+        })
+        .await
+        .expect("second host succeeds");
+        assert_eq!(ok["host"], serde_json::json!("raw"));
+        // jsdelivr never tried after raw succeeded.
+        assert_eq!(*attempts.lock().unwrap(), vec!["fastly", "raw"]);
+        let err = fetch_identity_sequential(|host| async move {
+            Err::<serde_json::Value, String>(format!("{host}: timeout"))
+        })
+        .await
+        .expect_err("all hosts fail");
+        for host in ["fastly", "raw", "jsdelivr"] {
+            assert!(err.contains(host), "{err}");
+        }
+    }
+
+    #[test]
+    fn mirror_only_results_keep_events_tokens_and_playlists() {
+        let mirror_live = serde_json::json!({
+            "status": true, "server_time_utc": "2026-12-10 01:00:00",
+            "live": [{
+                "id": 1, "status": "live", "start_time_utc": "", "start_timestamp": 0,
+                "tournament": {"id": 7, "name": "LaLiga", "logo": ""},
+                "sport": {"id": 1, "name": "Football"},
+                "team1": {"id": 10, "name": "A", "logo": ""},
+                "team2": {"id": 11, "name": "B", "logo": ""},
+                "match_type": {"id": 2, "name": "League"},
+                "streams": [{"id": 5, "title": "HD", "stream_type": "hls", "position": 1, "stream_url": "TOKEN-M"}]
+            }],
+            "upcoming": [], "ended": []
+        });
+        let (result, _raw) = mirror_only_live(&mirror_live);
+        assert!(result.status);
+        assert_eq!(result.live.len(), 1);
+        assert_eq!(result.mirror_server_time_utc, "2026-12-10 01:00:00");
+        assert!(result.live[0].streams[0].has_token);
+        assert_eq!(result.live[0].streams[0].token_source, "mirror");
+
+        let mirror_channels = serde_json::json!({
+            "status": true, "server_time_utc": "2026-12-10 01:00:00",
+            "playlists": [{"name": "P1"}],
+            "categories": [{"name": "SPORTS", "channels": [
+                {"id": 9, "name": "CH", "streams": [{"id": 3, "title": "HD", "stream_url": "TOKEN-M"}]}
+            ]}]
+        });
+        let merged = mirror_only_channels(&mirror_channels);
+        assert_eq!(merged["playlists"][0]["name"], serde_json::json!("P1"));
+        assert_eq!(
+            merged["server_time_utc"],
+            serde_json::json!("2026-12-10 01:00:00")
+        );
+        let stream = &merged["categories"][0]["channels"][0]["streams"][0];
+        assert_eq!(stream["has_token"], serde_json::json!(true));
+        assert_eq!(stream["token_source"], serde_json::json!("mirror"));
+    }
+
+    #[test]
+    fn stale_cache_served_on_fetch_error_with_original_time() {
+        clear_feed_mem_caches();
+        let dir = std::env::temp_dir().join("vertex-feeds-test-stale");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_at = now_secs() - CACHE_TTL_SECS - 500;
+        let envelope = serde_json::json!({"fetched_at": old_at, "data": {"status": true}});
+        std::fs::write(
+            dir.join(LIVE_CACHE_FILE),
+            serde_json::to_string(&envelope).unwrap(),
+        )
+        .unwrap();
+        // Too old for the fresh path, still there for stale fallback.
+        assert!(read_cache(&dir, LIVE_CACHE_FILE).is_some());
+        let stale = stale_cache(&dir, LIVE_CACHE_FILE).expect("stale disk cache");
+        assert_eq!(stale.1, old_at);
+        let served = stale_or_error(
+            Err("all CDN hosts failed: body/decode".to_string()),
+            Some(stale),
+        )
+        .expect("stale beats error");
+        assert_eq!(served.0["status"], serde_json::json!(true));
+        assert_eq!(
+            served.1, old_at,
+            "stale time preserved so next load retries"
+        );
+        // No stale copy: the error surfaces unchanged.
+        assert!(stale_or_error(Err("boom".to_string()), None).is_err());
+        // A fresh fetch always wins over stale.
+        let fresh = stale_or_error(
+            Ok((serde_json::json!({"status": false}), now_secs())),
+            Some((serde_json::json!({"status": true}), old_at)),
+        )
+        .expect("fresh wins");
+        assert_eq!(fresh.0["status"], serde_json::json!(false));
+        clear_feed_mem_caches();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn edge_host_prepends_https_to_bare_primary_origin() {
         // Bare host (the measured config shape): scheme prepended.
