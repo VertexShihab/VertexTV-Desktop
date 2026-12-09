@@ -167,7 +167,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.21');
+      return Promise.resolve('0.4.22');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -340,7 +340,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.21', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.22', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -539,7 +539,7 @@ const state = {
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
   scoreSport: 'football',
-  version: '0.4.21',
+  version: '0.4.22',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -659,10 +659,12 @@ function syncSourceUi() {
       item.setAttribute('aria-checked', String(active));
     });
   }
-  // No Highlights / Scores data in Durbar Sportz: hide both items.
+  // Highlights has no Durbar data: hide it there. Scores always
+  // reads the VertexTV feed (Android parity), so it stays visible
+  // in both sources.
   const durbar = state.source === 'durbar';
   els.sideTabs.forEach((b) => {
-    if (b.dataset.tab === 'highlights' || b.dataset.tab === 'scores') {
+    if (b.dataset.tab === 'highlights') {
       b.classList.toggle('hidden', durbar);
     }
   });
@@ -703,21 +705,18 @@ function clearSourceCaches() {
   state.channels = [];
   state.channelCategories = [];
   state.highlights = [];
-  state.scoresCache = {};
+  // scoresCache survives: Scores is always the VertexTV feed.
   state.heroScores = {};
   state.rowScoreIndex = {};
   state.loaded.home = false;
   state.loaded.channels = false;
   state.loaded.highlights = false;
-  state.loaded.scores = false;
   state.dataVersion.home++;
   state.dataVersion.channels++;
   state.dataVersion.highlights++;
-  state.dataVersion.scores++;
   renderedKey.home = null;
   renderedKey.channels = null;
   renderedKey.highlights = null;
-  renderedKey.scores = null;
   // In-flight loads for the old source are abandoned: their
   // completions are source-guarded and discarded, and clearing the
   // slots lets the new source's loads start immediately.
@@ -809,8 +808,9 @@ function switchSource(next) {
   syncSourceUi();
   clearSourceCaches();
   toast(`Source: ${sourceName()}`);
-  // Highlights / Scores do not exist in Durbar Sportz: land on Home.
-  if (next === 'durbar' && (state.tab === 'highlights' || state.tab === 'scores')) {
+  // Highlights does not exist in Durbar Sportz: land on Home.
+  // Scores stays (always VertexTV feed).
+  if (next === 'durbar' && state.tab === 'highlights') {
     goTab('home'); // loads the new source's events on entry
     return true;
   }
@@ -1539,6 +1539,24 @@ function checkLiveFavouriteNotifications(nowMs) {
 // still reminds). Honest limit: only while the app runs.
 setInterval(() => checkReminders(), 30000);
 checkReminders();
+
+// Auto-refresh (parity with Android): every 90 s, while the window is
+// visible and the full player is not open, quietly revalidate the
+// current source's matches + channels and the IPTV playlist list.
+// Stale content stays on screen during/after a failed refresh
+// (loaders keep cached lists; quiet mode suppresses the toast so a
+// dead network does not nag every 90 s). IPTV forms are never
+// repainted over — loadIptvPlaylists only repaints the list surface.
+setInterval(() => {
+  if (document.hidden || isFullOpen()) return;
+  if (state.loaded.home) loadEvents(true, true);
+  if (state.loaded.channels) loadChannels(true, true);
+  if (state.tab === 'scores') loadScores(true);
+  if (state.loaded.iptv && state.tab === 'iptv'
+      && (state.iptv.sub === 'list' || state.iptv.sub === 'browse')) {
+    loadIptvPlaylists();
+  }
+}, 90000);
 
 // --- IPTV channel favourites (6) --------------------------------------
 // Keyed playlistId + itemId with a name/group/logo/archive snapshot,
@@ -3335,7 +3353,7 @@ function restoreScroll(entry, seq) {
 function switchTab(tab, navEntry, seq) {
   // Durbar Sportz has no Highlights / Scores data (items hidden):
   // a back/forward entry for one lands on Home instead.
-  if (state.source === 'durbar' && (tab === 'highlights' || tab === 'scores')) tab = 'home';
+  if (state.source === 'durbar' && tab === 'highlights') tab = 'home'; // Scores always VertexTV
   if (state.tab !== tab && els.mainScroll) {
     tabScroll[state.tab] = els.mainScroll.scrollTop || 0;
   }
@@ -4271,7 +4289,7 @@ function renderEvents() {
   renderedKey.home = homeRenderKey();
 }
 
-async function loadEvents(force) {
+async function loadEvents(force, quiet) {
   if (loadInFlight.home) return loadInFlight.home;
   const src = state.source;
   // Cached content on screen: refresh behind it — no skeleton, no
@@ -4322,7 +4340,7 @@ async function loadEvents(force) {
     if (cached) {
       // Keep the cached list; a failed background refresh is a
       // toast, not an error page replacing good content.
-      toast(`Could not refresh ${sourceName(src)} matches — showing the last loaded list.`);
+      if (!quiet) toast(`Could not refresh ${sourceName(src)} matches — showing the last loaded list.`);
       return;
     }
     els.homeError.innerHTML = `Could not load ${sourceName(src)} matches: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryEvents" type="button">Retry</button>`;
@@ -4994,7 +5012,7 @@ function renderChannels() {
   scheduleLatencyMeasure();
 }
 
-async function loadChannels(force) {
+async function loadChannels(force, quiet) {
   if (loadInFlight.channels) return loadInFlight.channels;
   const src = state.source;
   const cached = state.channels.length > 0;
@@ -5020,7 +5038,7 @@ async function loadChannels(force) {
     if (src !== state.source) return; // switched mid-load: discard
     els.channelLoading.classList.add('hidden');
     if (cached) {
-      toast(`Could not refresh ${sourceName(src)} channels — showing the last loaded list.`);
+      if (!quiet) toast(`Could not refresh ${sourceName(src)} channels — showing the last loaded list.`);
       return;
     }
     els.channelError.innerHTML = `Could not load ${sourceName(src)} channels: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryChannels" type="button">Retry</button>`;
@@ -5178,8 +5196,21 @@ function renderScores() {
   els.scoreEmpty.classList.toggle('hidden', list.length > 0);
   els.scoreList.innerHTML = '';
   const frag = document.createDocumentFragment();
+  // Scores-A league grouping (Android parity): group by tournament,
+  // first-seen order, header row per league.
+  const groups = new Map();
   list.forEach((m) => {
     const f = scoreFields(m);
+    const key = f.tourn || 'Other';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(f);
+  });
+  groups.forEach((rows, league) => {
+    const head = document.createElement('div');
+    head.className = 'score-group-head';
+    head.textContent = league;
+    frag.appendChild(head);
+    rows.forEach((f) => {
     const row = document.createElement('div');
     row.className = 'score-row';
     const score = f.scoreText && typeof f.scoreText === 'string'
@@ -5190,14 +5221,15 @@ function renderScores() {
       ${score}
       <span class="score-meta">${f.tourn ? `<span class="badge">${esc(f.tourn)}</span>` : ''}${f.status ? `<span class="score-status">${esc(f.status)}</span>` : ''}</span>`;
     frag.appendChild(row);
+    });
   });
   els.scoreList.appendChild(frag);
   renderedKey.scores = scoresRenderKey();
 }
 
 async function loadScores(force) {
-  if (state.source === 'durbar') return; // no Durbar Sportz scores
-  const src = state.source;
+  // Scores always reads the VertexTV feed, even in Durbar source
+  // (Android parity) — no source guard here.
   const sport = state.scoreSport;
   if (!force && state.scoresCache[sport]) {
     // Instant cached return; skip the rebuild when nothing moved.
@@ -5215,19 +5247,16 @@ async function loadScores(force) {
   const run = (async () => {
   try {
     const res = await invoke('get_scores', { sport });
-    if (src !== state.source) return; // switched mid-load: discard
     let list = asArray(res);
     if (!list.length && res && typeof res === 'object' && !Array.isArray(res)) {
       list = asArray(res[sport]) || asArray(res.matches) || [];
     }
     state.scoresCache[sport] = list;
-    state.dataVersion.scores++;
-    els.scoreLoading.classList.add('hidden');
+      els.scoreLoading.classList.add('hidden');
     if (cached) renderQuiet(els.scoreList, renderScores);
     else renderScores();
     els.scoreStatus.textContent = `${list.length} ${sport} score${list.length === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`;
   } catch (e) {
-    if (src !== state.source) return; // switched mid-load: discard
     els.scoreLoading.classList.add('hidden');
     if (cached) {
       toast('Could not refresh scores — showing the last loaded list.');
@@ -5430,7 +5459,7 @@ function renderIptvList() {
         const updated = await invoke('iptv_refresh_playlist', { id: pl.id });
         Object.assign(pl, updated);
         renderIptvList();
-        toast(`Refreshed — ${pl.count} channels.`);
+        toast(pl.stale ? `Refresh failed — showing last loaded ${pl.count} channels.` : `Refreshed — ${pl.count} channels.`);
       } catch (err) {
         btn.disabled = false;
         btn.textContent = 'Refresh';
@@ -6988,7 +7017,7 @@ async function refreshAll() {
     await loadEvents(true);
     if (state.tab === 'channels') await loadChannels(true);
     if (state.source !== 'durbar' && state.tab === 'highlights') await loadHighlights(true);
-    if (state.source !== 'durbar' && state.tab === 'scores') await loadScores(true);
+    if (state.tab === 'scores') await loadScores(true);
     toast(`${sourceName()} feeds refreshed.`);
   } finally {
     els.refresh.disabled = false;

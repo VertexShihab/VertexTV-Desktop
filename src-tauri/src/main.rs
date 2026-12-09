@@ -9,9 +9,12 @@
 //! `hls.rs`, which holds resolved URLs server-side keyed by opaque
 //! tokens so the frontend only ever sees `http://127.0.0.1:<port>/hls?token=…`.
 //!
-//! Resolved stream URLs never leave Rust memory and are never written
-//! to disk, logs or errors. The disk cache holds decrypted feed JSON
-//! only.
+//! Resolved stream URLs never reach the frontend, logs or errors.
+//! The last successfully resolved link per channel/match (both
+//! sources), the last-good Durbar payloads and IPTV catalogs are
+//! persisted encrypted at rest (`last_good.rs`) so an upstream
+//! removal or outage still plays/shows what worked before; the
+//! disk cache additionally holds decrypted feed JSON.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -20,6 +23,7 @@ mod feeds;
 mod highlight;
 mod hls;
 mod iptv;
+mod last_good;
 mod net;
 mod resolve;
 mod update;
@@ -42,8 +46,9 @@ pub struct AppState {
     pub resolver: Mutex<ResolverState>,
     pub cache_dir: PathBuf,
     /// Imported-IPTV catalog cache (v0.3.3): playlist id ->
-    /// (channels/movies/series, fetched unix). Memory only — channel
-    /// lists contain stream URLs and are never written to disk.
+    /// (channels/movies/series, fetched unix). The in-memory copy is
+    /// warmed from the encrypted last-good catalog on disk
+    /// (`last_good.rs`) so a refresh failure still shows channels.
     pub iptv_catalogs: std::sync::Mutex<HashMap<String, (IptvCatalog, u64)>>,
 }
 

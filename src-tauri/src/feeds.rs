@@ -14,9 +14,13 @@
 //!   `use_v2_keys`, `enc_dynamic_part` / `enc_dynamic_parts`,
 //!   `secure_live_base`, `primary_origin`, `backup_edge`.
 //!
-//! The disk cache stores **decrypted JSON only, never a resolved stream
-//! URL** (stream URLs only ever exist in Rust memory, inside the proxy
-//! sessions in `hls.rs`). Cached entries are trusted for one hour.
+//! The disk cache stores decrypted feed JSON (never a resolved stream
+//! URL — those persist only encrypted, in `last_good.rs`). Cached
+//! entries are trusted for one hour, and after that they are the
+//! last-good copy: a failed refetch, or a refetch that comes back
+//! successfully decoded but emptied of content, serves the stale
+//! copy (marked `stale`) instead of an error or a blank list, and
+//! never overwrites it.
 //!
 //! Live facts worth knowing (2026-12-03, Step 0): the primary repo's
 //! `live.json` currently lists live events whose stream tokens are all
@@ -347,14 +351,82 @@ fn read_cache(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> 
 }
 
 fn write_cache(cache_dir: &Path, file: &str, data: &serde_json::Value) {
-    if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
-    }
     let envelope = serde_json::json!({"fetched_at": now_secs(), "data": data});
-    let _ = std::fs::write(
-        cache_dir.join(file),
-        serde_json::to_string(&envelope).unwrap_or_default(),
+    // Atomic + owner-only: this file is the last-good copy, so a
+    // crash mid-write must leave the previous feed intact, and the
+    // decrypted JSON (stream tokens included) stays owner-readable.
+    let _ = crate::last_good::atomic_write_restricted(
+        &cache_dir.join(file),
+        serde_json::to_string(&envelope)
+            .unwrap_or_default()
+            .as_bytes(),
     );
+}
+
+/// Does a decoded feed actually carry content? A fetch can succeed
+/// and decode yet come back emptied (upstream removed the list);
+/// that must not overwrite the last-good copy. Known list shapes
+/// are checked by their arrays; anything else (config, scores)
+/// counts as content when it has keys beyond status/timestamp
+/// boilerplate. Pure (unit-tested).
+fn feed_has_content(feed: &serde_json::Value) -> bool {
+    let source = feed.get("data").unwrap_or(feed);
+    if let Some(categories) = source.get("categories").and_then(|v| v.as_array()) {
+        let channels = categories.iter().any(|cat| {
+            cat.get("channels")
+                .and_then(|v| v.as_array())
+                .is_some_and(|c| !c.is_empty())
+        });
+        let playlists = source
+            .get("playlists")
+            .and_then(|v| v.as_array())
+            .is_some_and(|p| !p.is_empty());
+        return channels || playlists;
+    }
+    for key in ["live", "upcoming", "ended", "highlights", "matches"] {
+        if let Some(list) = source.get(key).and_then(|v| v.as_array()) {
+            if !list.is_empty() {
+                return true;
+            }
+        }
+    }
+    if ["live", "upcoming", "ended", "highlights", "matches"]
+        .iter()
+        .any(|key| source.get(key).is_some())
+    {
+        return false;
+    }
+    source
+        .as_object()
+        .is_some_and(|obj| obj.keys().any(|k| k != "status" && k != "server_time_utc"))
+}
+
+/// Accept a freshly fetched feed, unless it decoded empty while a
+/// content-bearing last-good copy exists — then serve (and keep)
+/// the last-good copy, exactly like a fetch failure.
+fn accept_or_stale(
+    cache_dir: &Path,
+    cache_file: &str,
+    fetched: Result<serde_json::Value, String>,
+) -> Result<(serde_json::Value, u64), String> {
+    match fetched {
+        Ok(json) if feed_has_content(&json) => {
+            write_cache(cache_dir, cache_file, &json);
+            let fetched_at = now_secs();
+            feed_mem_put(cache_dir, cache_file, &json, fetched_at);
+            Ok((json, fetched_at))
+        }
+        Ok(json) => match stale_cache(cache_dir, cache_file) {
+            Some((stale, fetched_at)) if feed_has_content(&stale) => {
+                eprintln!("[vertex] feed {cache_file} came back empty, serving last-good cache");
+                Ok((stale, fetched_at))
+            }
+            // Nothing better saved: an empty feed is the truth.
+            // Not cached, so the next load retries the network.
+            _ => Ok((json, now_secs())),
+        },
+        Err(e) => stale_or_error(Err(e), stale_cache(cache_dir, cache_file)),
+    }
 }
 
 fn cache_is_fresh(fetched_at: u64) -> bool {
@@ -791,13 +863,7 @@ async fn load_feed_at(
             }
         }
     }
-    let fetched = fetch_feed(client, path).await.map(|json| {
-        write_cache(cache_dir, cache_file, &json);
-        let fetched_at = now_secs();
-        feed_mem_put(cache_dir, cache_file, &json, fetched_at);
-        (json, fetched_at)
-    });
-    stale_or_error(fetched, stale_cache(cache_dir, cache_file))
+    accept_or_stale(cache_dir, cache_file, fetch_feed(client, path).await)
 }
 
 /// Load a feed, using the 1-hour caches unless `force`.
@@ -808,9 +874,16 @@ async fn load_feed(
     path: &str,
     force: bool,
 ) -> Result<serde_json::Value, String> {
-    Ok(load_feed_at(client, cache_dir, cache_file, path, force)
-        .await?
-        .0)
+    let (mut feed, fetched_at) = load_feed_at(client, cache_dir, cache_file, path, force).await?;
+    // Additive stale marker (frontend may ignore it): present only
+    // when the copy served is past the cache TTL, i.e. a refetch
+    // failed or came back empty and this is the last-good copy.
+    if !cache_is_fresh(fetched_at) {
+        if let Some(obj) = feed.as_object_mut() {
+            obj.insert("stale".to_string(), serde_json::Value::Bool(true));
+        }
+    }
+    Ok(feed)
 }
 
 pub async fn load_config_feed(
@@ -863,13 +936,11 @@ async fn load_repo_feed_freshest(
             }
         }
     }
-    let fetched = fetch_feed_freshest(client, repo, path).await.map(|json| {
-        write_cache(cache_dir, cache_file, &json);
-        let fetched_at = now_secs();
-        feed_mem_put(cache_dir, cache_file, &json, fetched_at);
-        (json, fetched_at)
-    });
-    stale_or_error(fetched, stale_cache(cache_dir, cache_file))
+    accept_or_stale(
+        cache_dir,
+        cache_file,
+        fetch_feed_freshest(client, repo, path).await,
+    )
 }
 
 pub async fn load_highlights_feed(
@@ -980,6 +1051,10 @@ pub struct LiveEventsResult {
     /// The mirror feed's own timestamp ("" when the mirror could not
     /// be fetched). Lets the UI say how fresh the token source is.
     pub mirror_server_time_utc: String,
+    /// True when this is the last-good copy served after a failed
+    /// or emptied refetch (additive; older frontends ignore it).
+    #[serde(default)]
+    pub stale: bool,
     pub live: Vec<Event>,
     pub upcoming: Vec<Event>,
     pub ended: Vec<Event>,
@@ -1075,6 +1150,7 @@ pub fn parse_live_events(feed: &serde_json::Value) -> LiveEventsResult {
             .unwrap_or(false),
         server_time_utc: obj_str(Some(feed), "server_time_utc").to_string(),
         mirror_server_time_utc: String::new(),
+        stale: false,
         live: map_events(feed, "live"),
         upcoming: map_events(feed, "upcoming"),
         ended: map_events(feed, "ended"),
@@ -1290,19 +1366,22 @@ pub async fn load_merged_live_feeds(
     );
     let (result, feed, expiry) = match (primary, mirror) {
         (Ok((primary, primary_at)), Ok((mirror, mirror_at))) => {
-            let (result, feed) = merge_live_feeds(&primary, Some(&mirror));
+            let (mut result, feed) = merge_live_feeds(&primary, Some(&mirror));
+            result.stale = !cache_is_fresh(primary_at) || !cache_is_fresh(mirror_at);
             (result, feed, merged_expiry(primary_at, Some(mirror_at)))
         }
         (Ok((primary, primary_at)), Err(e)) => {
             eprintln!("[vertex] mirror live feed unavailable, primary only: {e}");
-            let (result, feed) = merge_live_feeds(&primary, None);
+            let (mut result, feed) = merge_live_feeds(&primary, None);
+            result.stale = !cache_is_fresh(primary_at);
             (result, feed, merged_expiry(primary_at, None))
         }
         // Mirror-as-fallback: a primary outage no longer blanks Home
         // when the mirror copy loaded fine.
         (Err(e), Ok((mirror, mirror_at))) => {
             eprintln!("[vertex] primary live feed unavailable, mirror only: {e}");
-            let (result, feed) = mirror_only_live(&mirror);
+            let (mut result, feed) = mirror_only_live(&mirror);
+            result.stale = !cache_is_fresh(mirror_at);
             (result, feed, merged_expiry(mirror_at, None))
         }
         (Err(primary_err), Err(mirror_err)) => {
@@ -1313,11 +1392,12 @@ pub async fn load_merged_live_feeds(
                     .get(cache_dir)
                     .map(|(result, feed, _)| (result.clone(), feed.clone()))
             };
-            if let Some(stale) = stale {
+            if let Some((mut result, feed)) = stale {
                 eprintln!(
                     "[vertex] live feeds failed, serving stale merged cache: primary: {primary_err}; mirror: {mirror_err}"
                 );
-                return Ok(stale);
+                result.stale = true;
+                return Ok((result, feed));
             }
             return Err(join_feed_errors(
                 "live feed failed from primary and mirror repos",
@@ -1532,12 +1612,12 @@ pub async fn load_merged_channels_feed(
     client: &reqwest::Client,
     cache_dir: &Path,
     force: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, bool), String> {
     if !force {
         let cache = merged_channels_mem_cache().lock().unwrap();
         if let Some((feed, expires_at)) = cache.get(cache_dir) {
             if now_secs() < *expires_at {
-                return Ok(feed.clone());
+                return Ok((feed.clone(), false));
             }
         }
     }
@@ -1559,16 +1639,18 @@ pub async fn load_merged_channels_feed(
             force,
         ),
     );
-    let (feed, expiry) = match (primary, mirror) {
+    let (feed, expiry, stale) = match (primary, mirror) {
         (Ok((primary, primary_at)), Ok((mirror, mirror_at))) => (
             merge_channels_feeds(&primary, Some(&mirror)),
             merged_expiry(primary_at, Some(mirror_at)),
+            !cache_is_fresh(primary_at) || !cache_is_fresh(mirror_at),
         ),
         (Ok((primary, primary_at)), Err(e)) => {
             eprintln!("[vertex] mirror channels feed unavailable, primary only: {e}");
             (
                 merge_channels_feeds(&primary, None),
                 merged_expiry(primary_at, None),
+                !cache_is_fresh(primary_at),
             )
         }
         (Err(e), Ok((mirror, mirror_at))) => {
@@ -1576,6 +1658,7 @@ pub async fn load_merged_channels_feed(
             (
                 mirror_only_channels(&mirror),
                 merged_expiry(mirror_at, None),
+                !cache_is_fresh(mirror_at),
             )
         }
         (Err(primary_err), Err(mirror_err)) => {
@@ -1587,7 +1670,7 @@ pub async fn load_merged_channels_feed(
                 eprintln!(
                     "[vertex] channels feeds failed, serving stale merged cache: primary: {primary_err}; mirror: {mirror_err}"
                 );
-                return Ok(stale);
+                return Ok((stale, true));
             }
             return Err(join_feed_errors(
                 "channels feed failed from primary and mirror repos",
@@ -1599,7 +1682,7 @@ pub async fn load_merged_channels_feed(
         .lock()
         .unwrap()
         .insert(cache_dir.to_path_buf(), (feed.clone(), expiry));
-    Ok(feed)
+    Ok((feed, stale))
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,7 +1703,7 @@ pub async fn get_live_events(
     source: Option<String>,
 ) -> Result<LiveEventsResult, String> {
     if crate::durbar::source_is_durbar(source.as_deref())? {
-        return crate::durbar::live_events(&state.api.client(), force).await;
+        return crate::durbar::live_events(&state.api.client(), &state.cache_dir, force).await;
     }
     let (result, _merged) =
         load_merged_live_feeds(&state.api.client(), &state.cache_dir, force).await?;
@@ -1646,9 +1729,15 @@ pub async fn get_channels(
     force: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     if crate::durbar::source_is_durbar(source.as_deref())? {
-        return crate::durbar::channels(&state.api.client(), force.unwrap_or(false)).await;
+        return crate::durbar::channels(
+            &state.api.client(),
+            &state.cache_dir,
+            force.unwrap_or(false),
+        )
+        .await;
     }
-    let feed = load_merged_channels_feed(&state.api.client(), &state.cache_dir, false).await?;
+    let (feed, stale) =
+        load_merged_channels_feed(&state.api.client(), &state.cache_dir, false).await?;
     let source = feed.get("data").unwrap_or(&feed);
     let playlists = source
         .get("playlists")
@@ -1661,6 +1750,7 @@ pub async fn get_channels(
     Ok(serde_json::json!({
         "status": feed.get("status").and_then(|v| v.as_bool()).unwrap_or(false),
         "server_time_utc": feed.get("server_time_utc").and_then(|v| v.as_str()).unwrap_or(""),
+        "stale": stale,
         "data": {"playlists": playlists, "categories": categories},
     }))
 }
@@ -1724,7 +1814,7 @@ pub async fn get_scores(
                 .get(&vps_url)
                 .send()
                 .await
-                .map_err(|e| format!("scores VPS request failed: {e}"))
+                .map_err(|e| format!("scores VPS request failed: {}", classify_reqwest_error(&e)))
                 .and_then(|resp| {
                     if resp.status().is_success() {
                         Ok(resp)
@@ -1735,10 +1825,15 @@ pub async fn get_scores(
             match vps {
                 Ok(resp) => match resp.text().await {
                     Ok(body) => match decrypt_feed(&body) {
-                        Ok(json) => {
+                        Ok(json) if feed_has_content(&json) => {
                             write_cache(&state.cache_dir, SCORES_CACHE_FILE, &json);
                             feed_mem_put(&state.cache_dir, SCORES_CACHE_FILE, &json, now_secs());
                             return Ok(json);
+                        }
+                        Ok(_) => {
+                            // Emptied scores: keep the last-good
+                            // copy and fall through to the CDN path.
+                            eprintln!("[vertex] scores VPS came back empty, CDN fallback")
                         }
                         Err(e) => eprintln!("[vertex] scores VPS decrypt failed: {e}"),
                     },
@@ -1795,21 +1890,26 @@ pub async fn refresh_feeds(
     source: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if crate::durbar::source_is_durbar(source.as_deref())? {
-        return crate::durbar::refresh(&state.api.client()).await;
+        return crate::durbar::refresh(&state.api.client(), &state.cache_dir).await;
     }
     let client = state.api.client();
     let cache_dir = &state.cache_dir;
-    // One single-repo feed, force-fetched and cached (disk + memory).
+    // One single-repo feed, force-fetched and cached (disk +
+    // memory). `Ok(true)` = the refetch failed or came back empty
+    // and the last-good copy is being served instead (reported in
+    // the additive `stale` list, not as an error — the list the
+    // user sees still works). Only a failure with nothing saved
+    // is an error.
     async fn refresh_one(
         client: &reqwest::Client,
         cache_dir: &Path,
         path: &str,
         file: &str,
-    ) -> Result<(), String> {
-        let json = fetch_feed(client, path).await?;
-        write_cache(cache_dir, file, &json);
-        feed_mem_put(cache_dir, file, &json, now_secs());
-        Ok(())
+    ) -> Result<bool, String> {
+        let fetched = fetch_feed(client, path).await;
+        let fresh = matches!(&fetched, Ok(json) if feed_has_content(json));
+        let (_, fetched_at) = accept_or_stale(cache_dir, file, fetched)?;
+        Ok(!fresh || !cache_is_fresh(fetched_at))
     }
     let (live, channels, config, highlights, scores) = tokio::join!(
         load_merged_live_feeds(&client, cache_dir, true),
@@ -1824,25 +1924,28 @@ pub async fn refresh_feeds(
         refresh_one(&client, cache_dir, "/scores.json", SCORES_CACHE_FILE),
     );
     let mut refreshed: Vec<&str> = Vec::new();
+    let mut stale: Vec<&str> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for (label, result) in [
-        ("live", live.map(|_| ())),
-        ("channels", channels.map(|_| ())),
+        ("live", live.map(|(result, _)| result.stale)),
+        ("channels", channels.map(|(_, stale)| stale)),
         ("config", config),
         ("highlights", highlights),
         ("scores", scores),
     ] {
         match result {
-            Ok(()) => refreshed.push(label),
+            Ok(false) => refreshed.push(label),
+            Ok(true) => stale.push(label),
             Err(e) => errors.push(format!("{label}: {e}")),
         }
     }
-    if refreshed.is_empty() {
+    if refreshed.is_empty() && stale.is_empty() {
         return Err(format!("refresh_feeds failed: {}", errors.join("; ")));
     }
     Ok(serde_json::json!({
         "ok": true,
         "refreshed": refreshed,
+        "stale": stale,
         "errors": errors,
     }))
 }
@@ -2915,6 +3018,50 @@ mod tests {
     }
 
     #[test]
+    fn emptied_feed_never_overwrites_last_good() {
+        // Content detection per known shape.
+        assert!(!feed_has_content(
+            &serde_json::json!({"status": true, "live": [], "upcoming": [], "ended": []})
+        ));
+        assert!(feed_has_content(
+            &serde_json::json!({"live": [], "upcoming": [{"id": 1}]})
+        ));
+        assert!(!feed_has_content(
+            &serde_json::json!({"categories": [{"name": "S", "channels": []}], "playlists": []})
+        ));
+        assert!(feed_has_content(
+            &serde_json::json!({"categories": [{"name": "S", "channels": [{"id": 1}]}]})
+        ));
+        assert!(!feed_has_content(
+            &serde_json::json!({"status": true, "server_time_utc": "x"})
+        ));
+        assert!(feed_has_content(
+            &serde_json::json!({"config": {"api_base_url": "https://e.invalid/"}})
+        ));
+
+        clear_feed_mem_caches();
+        let dir = std::env::temp_dir().join("vertex-feeds-test-emptied");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good =
+            serde_json::json!({"status": true, "live": [{"id": 1}], "upcoming": [], "ended": []});
+        write_cache(&dir, LIVE_CACHE_FILE, &good);
+        // Upstream empties the feed: last-good is served and kept.
+        let emptied = serde_json::json!({"status": true, "live": [], "upcoming": [], "ended": []});
+        let (served, _) = accept_or_stale(&dir, LIVE_CACHE_FILE, Ok(emptied)).unwrap();
+        assert_eq!(served, good);
+        assert_eq!(read_cache(&dir, LIVE_CACHE_FILE).unwrap().0, good);
+        // A content-bearing fetch replaces it (auto-update).
+        let newer =
+            serde_json::json!({"status": true, "live": [{"id": 2}], "upcoming": [], "ended": []});
+        let (served, _) = accept_or_stale(&dir, LIVE_CACHE_FILE, Ok(newer.clone())).unwrap();
+        assert_eq!(served, newer);
+        assert_eq!(read_cache(&dir, LIVE_CACHE_FILE).unwrap().0, newer);
+        clear_feed_mem_caches();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn edge_host_prepends_https_to_bare_primary_origin() {
         // Bare host (the measured config shape): scheme prepended.
         let mut cfg = RuntimeConfig {
@@ -2972,16 +3119,17 @@ mod tests {
         write_cache(&dir, CHANNELS_CACHE_FILE, &feed);
         write_cache(&dir, CHANNELS_MIRROR_CACHE_FILE, &feed);
         let client = ApiClient::new().client();
-        let first = load_merged_channels_feed(&client, &dir, false)
+        let (first, first_stale) = load_merged_channels_feed(&client, &dir, false)
             .await
             .expect("first merged load");
+        assert!(!first_stale);
         assert_eq!(
             first["categories"][0]["channels"][0]["streams"][0]["has_token"],
             serde_json::json!(true)
         );
         // Disk gone: a non-force load still succeeds from memory...
         std::fs::remove_dir_all(&dir).unwrap();
-        let second = load_merged_channels_feed(&client, &dir, false)
+        let (second, _) = load_merged_channels_feed(&client, &dir, false)
             .await
             .expect("mem-cached merged load");
         assert_eq!(first, second);

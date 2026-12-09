@@ -808,6 +808,7 @@
       abrBandWidthFactor: 0.9,
       abrBandWidthUpFactor: 0.75,
       lowLatencyMode: false,
+      maxLiveSyncPlaybackRate: 1, // 1x lock
     });
     tile.engine = { kind: 'hls', inst: hls };
     tile.kind = 'hls';
@@ -885,7 +886,7 @@
           streaming: {
             delay: { liveDelay: 16 },
             buffer: { bufferTimeAtTopQuality: 30, bufferTimeDefault: 20 },
-            liveCatchup: { enabled: true },
+            liveCatchup: { enabled: false }, // 1x lock
             abr: {
               initialBitrate: { video: 800, audio: 128 },
               maxBitrate: { video: DASH_CAP_KBPS },
@@ -994,6 +995,7 @@
         svrs[tile.item.serverIndex || 0]._resolved = resolved;
       }
       paintChips(tile);
+      if (tile.video) tile.video.playbackRate = 1; // live tiles always 1x
       var kind = String(resolved.kind || 'hls').toLowerCase();
       tile.kind = kind;
       if (kind === 'mp4') { attachNative(tile, url); return; }

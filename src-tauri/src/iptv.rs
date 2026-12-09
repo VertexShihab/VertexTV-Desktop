@@ -32,10 +32,16 @@
 //! keeps the stored password, filled replaces it — because the stored
 //! password never reaches the frontend in the first place.
 //!
-//! Channel lists are NEVER written to disk: they are fetched fresh on
-//! open/refresh and kept only in the in-memory catalog cache in
-//! `AppState` (the same rule as the feed M3U cache in `resolve.rs` —
-//! channel lists contain stream URLs). Passwords are never logged and
+//! Channel lists are fetched fresh on open/refresh and kept in the
+//! in-memory catalog cache in `AppState`; the last successfully
+//! fetched catalog per playlist is also persisted **encrypted at
+//! rest** (`last_good.rs`, one file per playlist, deleted with the
+//! playlist), so a refresh failure — or a restart, including for
+//! pasted-text M3U playlists whose catalog is the only copy —
+//! still shows and plays the last-good channels, marked stale.
+//! A newer successful fetch replaces the saved catalog; an emptied
+//! fetch never overwrites a non-empty one. Plaintext channel lists
+//! are never written. Passwords are never logged and
 //! never appear in an error message: network errors are sanitised
 //! (`net_err`) because a reqwest error Display can embed the request
 //! URL, which for Xtream carries the password in its query string.
@@ -184,6 +190,11 @@ pub struct IptvPlaylistView {
     /// list and its URL normalisation live in one place.
     #[serde(default)]
     pub preset_key: Option<String>,
+    /// True only on a refresh response that fell back to the
+    /// last-good catalog because the refetch failed (additive;
+    /// older frontends ignore it).
+    #[serde(default)]
+    pub stale: bool,
 }
 
 impl IptvPlaylist {
@@ -216,11 +227,13 @@ impl IptvPlaylist {
             server_timezone: self.server_timezone.clone(),
             allowed_formats: self.allowed_formats.clone(),
             preset_key: playlist_preset_key(self).map(str::to_string),
+            stale: false,
         }
     }
 }
 
-/// One channel / movie / series item, in-memory only (never on disk).
+/// One channel / movie / series item. In memory, plus inside the
+/// encrypted last-good catalog on disk (see the module docs).
 /// `url` is the direct stream URL for M3U entries; for Xtream entries
 /// it is empty and the URL is built at resolve time from `stream_id`
 /// + the playlist's stream type (or `direct_source` when set).
@@ -289,7 +302,8 @@ pub struct SeriesEpisode {
     pub container_ext: String,
 }
 
-/// A playlist's whole fetched catalog (in-memory cache only).
+/// A playlist's whole fetched catalog (memory cache + encrypted
+/// last-good copy on disk).
 #[derive(Debug, Clone, Default)]
 pub struct IptvCatalog {
     pub channels: Vec<IptvChannel>,
@@ -327,8 +341,13 @@ pub(crate) fn save_playlists_checked(cache_dir: &Path, playlists: &[IptvPlaylist
     if std::fs::create_dir_all(cache_dir).is_err() {
         return false;
     }
+    // Atomic + owner-only: the file carries Xtream passwords, and
+    // a crash mid-write must not truncate the playlist definitions.
     match serde_json::to_string(playlists) {
-        Ok(text) => std::fs::write(iptv_file(cache_dir), text).is_ok(),
+        Ok(text) => {
+            crate::last_good::atomic_write_restricted(&iptv_file(cache_dir), text.as_bytes())
+                .is_ok()
+        }
         Err(_) => false,
     }
 }
@@ -1737,9 +1756,162 @@ async fn fetch_xtream_catalog(
 }
 
 fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) {
+    // Every successful catalog load lands here (add / edit /
+    // refresh / background auto-refresh), so this is the one place
+    // the encrypted last-good copy is written. An empty catalog
+    // never overwrites a saved non-empty one.
+    if catalog_total(&catalog) > 0 {
+        persist_catalog(&state.cache_dir, id, &catalog);
+    }
     if let Ok(mut cache) = state.iptv_catalogs.lock() {
         cache.insert(id.to_string(), (catalog, now_secs()));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Last-good catalog persistence (encrypted, see last_good.rs)
+// ---------------------------------------------------------------------------
+
+/// Most items persisted for one playlist (a huge Xtream panel can
+/// list tens of thousands; beyond this the catalog stays
+/// memory-only rather than writing an unbounded file).
+const MAX_PERSISTED_CATALOG_ITEMS: usize = 150_000;
+
+fn catalog_total(catalog: &IptvCatalog) -> usize {
+    catalog.channels.len() + catalog.movies.len() + catalog.series.len()
+}
+
+/// The on-disk slot for one playlist's catalog. The playlist id is
+/// hashed into the file name so ids never shape paths.
+fn catalog_last_good_name(playlist_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(playlist_id.as_bytes());
+    format!("iptv_catalog_{}.lg", &hex::encode(digest)[..24])
+}
+
+/// One item as stored inside the encrypted catalog. A mirror of
+/// `IptvChannel` with serde derives kept off the live type, so the
+/// live type can never be serialized to the frontend by accident.
+#[derive(Serialize, Deserialize)]
+struct StoredChannel {
+    id: String,
+    name: String,
+    logo: String,
+    group: String,
+    url: String,
+    user_agent: String,
+    referrer: String,
+    stream_id: Option<i64>,
+    epg_id: String,
+    container_ext: String,
+    direct_source: String,
+    kind: String,
+    #[serde(default)]
+    has_archive: bool,
+    #[serde(default)]
+    archive_days: u32,
+}
+
+impl From<&IptvChannel> for StoredChannel {
+    fn from(c: &IptvChannel) -> Self {
+        Self {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            logo: c.logo.clone(),
+            group: c.group.clone(),
+            url: c.url.clone(),
+            user_agent: c.user_agent.clone(),
+            referrer: c.referrer.clone(),
+            stream_id: c.stream_id,
+            epg_id: c.epg_id.clone(),
+            container_ext: c.container_ext.clone(),
+            direct_source: c.direct_source.clone(),
+            kind: c.kind.clone(),
+            has_archive: c.has_archive,
+            archive_days: c.archive_days,
+        }
+    }
+}
+
+impl From<StoredChannel> for IptvChannel {
+    fn from(c: StoredChannel) -> Self {
+        Self {
+            id: c.id,
+            name: c.name,
+            logo: c.logo,
+            group: c.group,
+            url: c.url,
+            user_agent: c.user_agent,
+            referrer: c.referrer,
+            stream_id: c.stream_id,
+            epg_id: c.epg_id,
+            container_ext: c.container_ext,
+            direct_source: c.direct_source,
+            kind: c.kind,
+            has_archive: c.has_archive,
+            archive_days: c.archive_days,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCatalog {
+    channels: Vec<StoredChannel>,
+    movies: Vec<StoredChannel>,
+    series: Vec<StoredChannel>,
+}
+
+fn persist_catalog(cache_dir: &Path, playlist_id: &str, catalog: &IptvCatalog) {
+    if catalog_total(catalog) > MAX_PERSISTED_CATALOG_ITEMS {
+        eprintln!("[vertex] IPTV catalog too large to persist as last-good, skipped");
+        return;
+    }
+    let stored = StoredCatalog {
+        channels: catalog.channels.iter().map(StoredChannel::from).collect(),
+        movies: catalog.movies.iter().map(StoredChannel::from).collect(),
+        series: catalog.series.iter().map(StoredChannel::from).collect(),
+    };
+    if let Ok(data) = serde_json::to_value(&stored) {
+        crate::last_good::put_json(cache_dir, &catalog_last_good_name(playlist_id), &data);
+    }
+}
+
+/// The saved last-good catalog and when it was fetched, if a
+/// usable non-empty copy exists.
+fn load_last_good_catalog(cache_dir: &Path, playlist_id: &str) -> Option<(IptvCatalog, u64)> {
+    let (data, saved_at) =
+        crate::last_good::get_json(cache_dir, &catalog_last_good_name(playlist_id))?;
+    let stored: StoredCatalog = serde_json::from_value(data).ok()?;
+    let catalog = IptvCatalog {
+        channels: stored.channels.into_iter().map(IptvChannel::from).collect(),
+        movies: stored.movies.into_iter().map(IptvChannel::from).collect(),
+        series: stored.series.into_iter().map(IptvChannel::from).collect(),
+    };
+    if catalog_total(&catalog) == 0 {
+        return None;
+    }
+    Some((catalog, saved_at))
+}
+
+/// Warm the in-memory catalog from the encrypted last-good copy
+/// when nothing is cached yet (restart, or a refresh failure
+/// before any browse). The saved fetch time is kept, so the
+/// existing age/TTL logic treats it as exactly as stale as it is.
+/// Returns whether a catalog is now cached.
+fn warm_catalog_from_disk(state: &crate::AppState, playlist_id: &str) -> bool {
+    if catalog_age_secs(state, playlist_id).is_some() {
+        return true;
+    }
+    let Some((catalog, saved_at)) = load_last_good_catalog(&state.cache_dir, playlist_id) else {
+        return false;
+    };
+    if let Ok(mut cache) = state.iptv_catalogs.lock() {
+        cache
+            .entry(playlist_id.to_string())
+            .or_insert((catalog, saved_at));
+        return true;
+    }
+    false
 }
 
 /// Run `f` against one playlist's cached catalog WITHOUT cloning
@@ -1853,6 +2025,14 @@ async fn refresh_playlist_catalog(
     pl: &mut IptvPlaylist,
 ) -> Result<(), String> {
     let catalog = fetch_playlist_catalog(&state.api.client(), pl).await?;
+    // An emptied upstream list must not replace a working catalog:
+    // report it like a refresh failure so callers serve last-good.
+    if catalog_total(&catalog) == 0
+        && (catalog_age_secs(state, &pl.id).is_some()
+            || load_last_good_catalog(&state.cache_dir, &pl.id).is_some())
+    {
+        return Err("the playlist came back empty, keeping the last loaded channels".to_string());
+    }
     cache_catalog(state, &pl.id.clone(), catalog);
     Ok(())
 }
@@ -1940,6 +2120,11 @@ fn spawn_background_refresh(
     selected: Vec<IptvPlaylist>,
 ) {
     for original in selected {
+        // Pasted-text M3U playlists have no URL to refetch: their
+        // last-good catalog is the copy, never a refresh target.
+        if original.kind == "m3u" && original.url.trim().is_empty() {
+            continue;
+        }
         if !claim_auto_refresh(&original.id) {
             continue;
         }
@@ -1949,7 +2134,18 @@ fn spawn_background_refresh(
         tauri::async_runtime::spawn(async move {
             let id = original.id.clone();
             let mut trial = original.clone();
-            if let Ok(catalog) = fetch_playlist_catalog(&client, &mut trial).await {
+            // An emptied fetch never lands over a saved catalog.
+            let fetched = fetch_playlist_catalog(&client, &mut trial).await;
+            let fetched = match fetched {
+                Ok(catalog)
+                    if catalog_total(&catalog) == 0
+                        && load_last_good_catalog(&cache_dir, &id).is_some() =>
+                {
+                    Err("empty catalog".to_string())
+                }
+                other => other,
+            };
+            if let Ok(catalog) = fetched {
                 // Re-read the stored list: only land the result if
                 // the playlist still exists unchanged (no edit or
                 // delete raced us). Counts/updated time persist;
@@ -1987,7 +2183,7 @@ fn spawn_due_auto_refresh(
 }
 
 /// Age (seconds) of a playlist's cached catalog, or `None` when
-/// nothing is cached (cold start — catalogs are memory-only).
+/// nothing is cached (cold start, no last-good copy either).
 fn catalog_age_secs(state: &crate::AppState, id: &str) -> Option<u64> {
     let cache = state.iptv_catalogs.lock().ok()?;
     let (_, fetched_at) = cache.get(id)?;
@@ -2594,7 +2790,8 @@ pub async fn iptv_update_xtream(
     Ok(pl.to_public())
 }
 
-/// Delete a saved playlist (and drop its cached catalog).
+/// Delete a saved playlist (and drop its cached catalog and its
+/// encrypted last-good catalog file).
 #[tauri::command]
 pub async fn iptv_delete_playlist(
     state: State<'_, crate::AppState>,
@@ -2610,6 +2807,7 @@ pub async fn iptv_delete_playlist(
     if let Ok(mut cache) = state.iptv_catalogs.lock() {
         cache.remove(&id);
     }
+    crate::last_good::delete_blob(&state.cache_dir, &catalog_last_good_name(&id));
     Ok(())
 }
 
@@ -2634,6 +2832,10 @@ pub async fn iptv_set_playlist_enabled(
 
 /// Re-fetch one playlist now (manual Refresh): M3U re-download or
 /// Xtream account + catalog re-call. Returns the updated playlist.
+/// A failed (or emptied) refetch with a last-good catalog saved
+/// returns the stored playlist marked `stale` instead of an
+/// error — the channels still show and play; only a failure with
+/// nothing saved is an error.
 #[tauri::command]
 pub async fn iptv_refresh_playlist(
     state: State<'_, crate::AppState>,
@@ -2645,7 +2847,15 @@ pub async fn iptv_refresh_playlist(
         .position(|p| p.id == id)
         .ok_or_else(|| "no playlist with that id".to_string())?;
     let mut pl = playlists[idx].clone();
-    refresh_playlist_catalog(&state, &mut pl).await?;
+    if let Err(e) = refresh_playlist_catalog(&state, &mut pl).await {
+        if warm_catalog_from_disk(&state, &id) {
+            eprintln!("[vertex] IPTV refresh failed, serving last-good catalog: {e}");
+            let mut view = playlists[idx].to_public();
+            view.stale = true;
+            return Ok(view);
+        }
+        return Err(e);
+    }
     playlists[idx] = pl.clone();
     save_playlists(&state.cache_dir, &playlists);
     Ok(pl.to_public())
@@ -2662,6 +2872,10 @@ pub struct IptvBrowse {
     pub movies: Vec<IptvChannelView>,
     pub series: Vec<IptvChannelView>,
     pub total: usize,
+    /// True when the catalog shown is past its TTL (last-good copy
+    /// revalidating in the background, additive field).
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[tauri::command]
@@ -2679,6 +2893,13 @@ pub async fn iptv_browse(
     if !pl.enabled {
         return Err("this playlist is turned off — turn it on to browse it".to_string());
     }
+    // Restart / cold start: warm from the encrypted last-good
+    // catalog first, so channels paint instantly and a failed
+    // revalidation still shows them (stale-while-revalidate below
+    // refreshes a past-TTL copy in the background). This is also
+    // what keeps pasted-text M3U playlists alive across restarts:
+    // their catalog is the only copy.
+    warm_catalog_from_disk(&state, &id);
     // Stale-while-revalidate: due playlists refresh in the
     // background (never blocking this open — previously EVERY due
     // playlist was awaited serially before one channel painted).
@@ -2697,9 +2918,9 @@ pub async fn iptv_browse(
                 spawn_background_refresh(&app, &state, vec![pl.clone()]);
             }
         }
-        // Nothing cached (cold start — catalogs are memory-only by
-        // design): this one playlist must be fetched before there
-        // is anything to show. Only it is awaited, never the rest.
+        // Nothing cached and no last-good copy on disk: this one
+        // playlist must be fetched before there is anything to
+        // show. Only it is awaited, never the rest.
         None => {
             // Other due playlists still refresh behind this open;
             // this one is fetched in the foreground below, so it is
@@ -2767,6 +2988,7 @@ pub async fn iptv_browse(
         )
     })
     .unwrap_or_default();
+    let stale = catalog_age_secs(&state, &id).is_some_and(|age| age >= CATALOG_TTL_SECS);
     Ok(IptvBrowse {
         playlist: pl.to_public(),
         groups,
@@ -2774,6 +2996,7 @@ pub async fn iptv_browse(
         movies,
         series,
         total,
+        stale,
     })
 }
 
@@ -2855,18 +3078,24 @@ pub async fn iptv_resolve_channel(
     if !pl.enabled {
         return Err("this playlist is turned off — turn it on to play it".to_string());
     }
-    // The item must be findable in the in-memory catalog: browse
-    // (or a refresh) loads it. A cold start after a restart
-    // re-fetches it here instead of failing — the playlist is the
-    // source of truth, not the cache. Only the one item is cloned
-    // out of the cache, never the whole catalog. A series episode
-    // needs no catalog row (its URL is built from the episode id),
-    // so it skips the fetch entirely.
+    // The item must be findable in the catalog. A cold start warms
+    // it from the encrypted last-good copy; a past-TTL catalog
+    // re-fetches, but a failed (or emptied) refetch falls back to
+    // the last-good catalog instead of failing playback. Only the
+    // one item is cloned out of the cache, never the whole
+    // catalog. A series episode needs no catalog row (its URL is
+    // built from the episode id), so it skips the fetch entirely.
     let needs_item = !(pl.kind == "xtream" && kind == "series");
     let item = if needs_item {
+        warm_catalog_from_disk(&state, &playlist_id);
         if !catalog_is_fresh(&state, &playlist_id) {
             let mut trial = pl.clone();
-            refresh_playlist_catalog(&state, &mut trial).await?;
+            if let Err(e) = refresh_playlist_catalog(&state, &mut trial).await {
+                if catalog_age_secs(&state, &playlist_id).is_none() {
+                    return Err(e);
+                }
+                eprintln!("[vertex] IPTV catalog refresh failed, playing from last-good: {e}");
+            }
         }
         // M3U items all live in the channels list, whatever `kind`
         // the caller sent (the old whole-catalog lookup did the same).
@@ -3237,6 +3466,59 @@ mod tests {
         assert_eq!(progs[0].title, "Evening News");
         assert_eq!(progs[0].description, "Top stories");
         assert_eq!(progs[1].title, "Plain Title");
+    }
+
+    #[test]
+    fn catalog_last_good_round_trip_encrypted() {
+        let dir = std::env::temp_dir().join("vertex-iptv-catalog-last-good-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let channel = IptvChannel {
+            id: "live-1".to_string(),
+            name: "Chan One".to_string(),
+            logo: String::new(),
+            group: "Sports".to_string(),
+            url: "https://example.invalid/secret-stream.m3u8".to_string(),
+            user_agent: "UA/1.0".to_string(),
+            referrer: String::new(),
+            stream_id: Some(1),
+            epg_id: String::new(),
+            container_ext: String::new(),
+            direct_source: String::new(),
+            kind: "live".to_string(),
+            has_archive: true,
+            archive_days: 7,
+        };
+        let catalog = IptvCatalog {
+            channels: vec![channel],
+            movies: Vec::new(),
+            series: Vec::new(),
+        };
+        persist_catalog(&dir, "pl-1", &catalog);
+        // On disk the catalog is encrypted: no stream URL visible,
+        // and the file name carries no playlist id.
+        let name = catalog_last_good_name("pl-1");
+        assert!(!name.contains("pl-1"));
+        let raw = std::fs::read(dir.join(&name)).unwrap();
+        assert!(!raw.windows(7).any(|w| w == b"example"));
+        assert!(!raw.windows(7).any(|w| w == b"secret-"));
+        // Round trip preserves the playable fields.
+        let (loaded, saved_at) = load_last_good_catalog(&dir, "pl-1").unwrap();
+        assert!(saved_at > 0);
+        assert_eq!(loaded.channels.len(), 1);
+        assert_eq!(
+            loaded.channels[0].url,
+            "https://example.invalid/secret-stream.m3u8"
+        );
+        assert_eq!(loaded.channels[0].stream_id, Some(1));
+        assert!(loaded.channels[0].has_archive);
+        assert_eq!(loaded.channels[0].archive_days, 7);
+        // Another playlist has no saved catalog; deleting the slot
+        // (playlist delete) removes it.
+        assert!(load_last_good_catalog(&dir, "pl-2").is_none());
+        crate::last_good::delete_blob(&dir, &name);
+        assert!(load_last_good_catalog(&dir, "pl-1").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4518,6 +4800,7 @@ pub async fn iptv_catchup_programs(
     // without an API call. A cold catalog (restart race) still
     // tries the panel — the frontend only offers catch-up on
     // `hasArchive` rows it saw in browse.
+    warm_catalog_from_disk(&state, &playlist_id);
     let channel = find_cached_item(&state, &playlist_id, "live", &format!("live-{sid}"));
     if let Some(ch) = &channel {
         if !ch.has_archive {
@@ -4587,6 +4870,7 @@ pub async fn iptv_resolve_catchup(
         // timeshift serves the same raw TS as the live endpoint.
         StreamKind::Ts
     };
+    warm_catalog_from_disk(&state, &playlist_id);
     let title = find_cached_item(&state, &playlist_id, "live", &format!("live-{sid}"))
         .map(|ch| ch.name)
         .filter(|n| !n.is_empty())
@@ -4790,6 +5074,7 @@ pub async fn iptv_ping(
             items.push((id.clone(), if i < PING_MAX_IDS { ep.clone() } else { None }));
         }
     } else {
+        warm_catalog_from_disk(&state, &playlist_id);
         let wanted: std::collections::HashSet<&str> = item_ids
             .iter()
             .take(PING_MAX_IDS)
@@ -5008,6 +5293,13 @@ pub async fn search_iptv(
         return Ok(Vec::new());
     }
     let playlists = load_playlists(&state.cache_dir);
+    // Warm from the encrypted last-good catalogs so search works
+    // after a restart without browsing each playlist first (disk
+    // read only for playlists not already in memory; still no
+    // network fetch, so search stays instant and panel-polite).
+    for pl in playlists.iter().filter(|pl| pl.enabled) {
+        warm_catalog_from_disk(&state, &pl.id);
+    }
     let cache = match state.iptv_catalogs.lock() {
         Ok(c) => c,
         Err(_) => return Ok(Vec::new()),

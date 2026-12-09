@@ -6,9 +6,14 @@
 //! Unlike the Vertex feeds, its payloads carry ready-to-play stream
 //! URLs and ClearKey kid/key pairs, so the rules here are stricter:
 //!
-//! * Payloads are cached **in memory only**, for at most 60 seconds,
-//!   and are never written to disk. `force` / `refresh_feeds` bypass
-//!   the cache and refetch.
+//! * Payloads are cached in memory for at most 60 seconds.
+//!   `force` / `refresh_feeds` bypass the cache and refetch. The
+//!   last successfully fetched payload is also persisted
+//!   **encrypted at rest** (`last_good.rs`): a failed refetch, or
+//!   one that comes back emptied, serves that last-good copy
+//!   (marked `stale`, `server_time_utc` = when it was saved)
+//!   instead of an error or a blank list, and a newer successful
+//!   fetch replaces it. Plaintext payloads are never written.
 //! * Stream URLs and kid/key material never leave Rust memory except
 //!   through the existing resolve path (loopback proxy session +
 //!   `DrmInfo` in the resolve result, exactly like Vertex streams).
@@ -26,6 +31,7 @@ use crate::feeds::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,12 +66,14 @@ pub(crate) fn source_is_durbar(source: Option<&str>) -> Result<bool, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Raw payload model (memory only; no Debug — holds URLs and keys)
+// Raw payload model (no Debug — holds URLs and keys; the raw
+// payload persists only encrypted, see module docs)
 // ---------------------------------------------------------------------------
 
 /// One playable server entry from a match or channel. `url`, `kid`
 /// and `key` are secrets in the same sense as resolved Vertex URLs:
-/// memory only, never logged, never serialized to the frontend.
+/// never logged, never serialized to the frontend (the raw
+/// payload persists only encrypted as last-good).
 #[derive(Clone)]
 pub(crate) struct DurbarServer {
     pub id: String,
@@ -173,7 +181,7 @@ impl DurbarServer {
     }
 }
 
-/// One match from `/api/matches` (memory only).
+/// One match from `/api/matches`.
 #[derive(Clone)]
 pub(crate) struct DurbarMatch {
     pub id: String,
@@ -192,7 +200,7 @@ pub(crate) struct DurbarMatch {
 }
 
 /// One channel from `/api/channels` (or the `channels` array inside
-/// the matches payload). Memory only.
+/// the matches payload).
 #[derive(Clone)]
 pub(crate) struct DurbarChannel {
     pub id: String,
@@ -600,11 +608,18 @@ fn match_to_event(m: &DurbarMatch) -> Event {
 
 /// `get_live_events` result for Durbar, same shape as Vertex:
 /// matches bucketed live/upcoming/ended in API order.
-fn live_events_result(matches: &[DurbarMatch]) -> LiveEventsResult {
+fn live_events_result(matches: &[DurbarMatch], stale: bool, saved_at: u64) -> LiveEventsResult {
     let mut result = LiveEventsResult {
         status: true,
-        server_time_utc: format_iso_utc(now_timestamp()),
+        // Fresh: now. Stale last-good: when the copy was saved, so
+        // the existing server-time display shows its real age.
+        server_time_utc: if stale && saved_at > 0 {
+            format_iso_utc(saved_at as i64)
+        } else {
+            format_iso_utc(now_timestamp())
+        },
         mirror_server_time_utc: String::new(),
+        stale,
         live: Vec::new(),
         upcoming: Vec::new(),
         ended: Vec::new(),
@@ -626,7 +641,7 @@ fn live_events_result(matches: &[DurbarMatch]) -> LiveEventsResult {
 /// order preserved inside each category. Stream entries carry
 /// metadata only; `resolve_channel` indexes into `streams` in the
 /// same order as the server list here.
-fn channels_result(channels: &[DurbarChannel]) -> Value {
+fn channels_result(channels: &[DurbarChannel], stale: bool, saved_at: u64) -> Value {
     let mut category_order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
     for ch in channels {
@@ -669,24 +684,47 @@ fn channels_result(channels: &[DurbarChannel]) -> Value {
         .collect();
     serde_json::json!({
         "status": true,
-        "server_time_utc": "",
+        "server_time_utc": if stale && saved_at > 0 {
+            format_iso_utc(saved_at as i64)
+        } else {
+            String::new()
+        },
+        "stale": stale,
         "data": {"categories": categories, "playlists": []},
     })
 }
 
 // ---------------------------------------------------------------------------
-// Fetch + memory-only cache (max 60 s)
+// Fetch + memory cache (max 60 s) + encrypted last-good fallback
 // ---------------------------------------------------------------------------
+
+/// One cached payload list: when it entered memory, the list,
+/// when the underlying payload was fetched/saved (unix), and
+/// whether it is the stale last-good copy (refetch failed/emptied).
+struct CacheEntry<T> {
+    at: Instant,
+    value: Arc<T>,
+    saved_at: u64,
+    stale: bool,
+}
 
 #[derive(Default)]
 struct Cache {
-    matches: Option<(Instant, Arc<Vec<DurbarMatch>>)>,
+    matches: Option<CacheEntry<Vec<DurbarMatch>>>,
     /// Channels from `/api/channels` (the authoritative list).
-    channels: Option<(Instant, Arc<Vec<DurbarChannel>>)>,
+    channels: Option<CacheEntry<Vec<DurbarChannel>>>,
     /// Channels carried inside the `/api/matches` payload, kept
     /// separately as a resolve fallback.
-    matches_channels: Option<(Instant, Arc<Vec<DurbarChannel>>)>,
+    matches_channels: Option<CacheEntry<Vec<DurbarChannel>>>,
 }
+
+/// Encrypted last-good slots (see `last_good.rs`).
+const MATCHES_LAST_GOOD: &str = "durbar_matches_last_good.lg";
+const CHANNELS_LAST_GOOD: &str = "durbar_channels_last_good.lg";
+/// How long a stale last-good entry is served from memory before
+/// the network is retried (a dead API must not add its full
+/// timeout to every list open, but recovery should be quick).
+const STALE_RETRY: Duration = Duration::from_secs(15);
 
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -706,9 +744,11 @@ fn channels_fetch_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn fresh<T>(entry: &Option<(Instant, Arc<T>)>) -> Option<Arc<T>> {
+fn fresh<T>(entry: &Option<CacheEntry<T>>) -> Option<(Arc<T>, bool, u64)> {
     match entry {
-        Some((at, value)) if at.elapsed() < CACHE_TTL => Some(Arc::clone(value)),
+        Some(e) if e.at.elapsed() < if e.stale { STALE_RETRY } else { CACHE_TTL } => {
+            Some((Arc::clone(&e.value), e.stale, e.saved_at))
+        }
         _ => None,
     }
 }
@@ -769,60 +809,190 @@ async fn fetch_json(client: &reqwest::Client, url: &str, what: &str) -> Result<V
 
 /// Matches, from the 60 s memory cache unless `force`. A matches
 /// fetch also refreshes the fallback channel list the payload
-/// carries.
+/// carries. Returns (matches, stale, saved_at): a failed or
+/// emptied refetch serves the encrypted last-good payload marked
+/// stale instead of erroring, when one exists.
 async fn load_matches(
     client: &reqwest::Client,
+    cache_dir: &Path,
     force: bool,
-) -> Result<Arc<Vec<DurbarMatch>>, String> {
+) -> Result<(Arc<Vec<DurbarMatch>>, bool, u64), String> {
     if !force {
-        if let Some(matches) = fresh(&cache().lock().unwrap().matches) {
-            return Ok(matches);
+        if let Some(hit) = fresh(&cache().lock().unwrap().matches) {
+            return Ok(hit);
         }
     }
     let _guard = matches_fetch_lock().lock().await;
     if !force {
-        if let Some(matches) = fresh(&cache().lock().unwrap().matches) {
-            return Ok(matches);
+        if let Some(hit) = fresh(&cache().lock().unwrap().matches) {
+            return Ok(hit);
         }
     }
-    let payload = fetch_json(client, MATCHES_URL, "matches").await?;
-    let (matches, channels) = parse_matches_payload(&payload)?;
-    let matches = Arc::new(matches);
-    {
-        let mut cache = cache().lock().unwrap();
-        cache.matches = Some((Instant::now(), Arc::clone(&matches)));
-        cache.matches_channels = Some((Instant::now(), Arc::new(channels)));
+    let fetched = fetch_json(client, MATCHES_URL, "matches")
+        .await
+        .and_then(|payload| parse_matches_payload(&payload).map(|parsed| (payload, parsed)));
+    match fetched {
+        Ok((payload, (matches, channels))) if !matches.is_empty() || !channels.is_empty() => {
+            // Newest good payload replaces the saved copy.
+            crate::last_good::put_json(cache_dir, MATCHES_LAST_GOOD, &payload);
+            let saved_at = crate::last_good::now_secs();
+            let matches = Arc::new(matches);
+            let mut cache = cache().lock().unwrap();
+            cache.matches = Some(CacheEntry {
+                at: Instant::now(),
+                value: Arc::clone(&matches),
+                saved_at,
+                stale: false,
+            });
+            cache.matches_channels = Some(CacheEntry {
+                at: Instant::now(),
+                value: Arc::new(channels),
+                saved_at,
+                stale: false,
+            });
+            Ok((matches, false, saved_at))
+        }
+        Ok((_, (matches, channels))) => {
+            // Decoded but emptied upstream: last-good wins when it
+            // has content; otherwise the empty truth is served
+            // (and not persisted over anything).
+            if let Some(stale) = stale_matches(cache_dir) {
+                eprintln!("[vertex] Durbar matches came back empty, serving last-good");
+                return Ok(stale);
+            }
+            let saved_at = crate::last_good::now_secs();
+            let matches = Arc::new(matches);
+            let mut cache = cache().lock().unwrap();
+            cache.matches = Some(CacheEntry {
+                at: Instant::now(),
+                value: Arc::clone(&matches),
+                saved_at,
+                stale: false,
+            });
+            cache.matches_channels = Some(CacheEntry {
+                at: Instant::now(),
+                value: Arc::new(channels),
+                saved_at,
+                stale: false,
+            });
+            Ok((matches, false, saved_at))
+        }
+        Err(e) => match stale_matches(cache_dir) {
+            Some(stale) => {
+                eprintln!("[vertex] Durbar matches fetch failed, serving last-good: {e}");
+                Ok(stale)
+            }
+            None => Err(e),
+        },
     }
-    Ok(matches)
+}
+
+/// The last-good matches payload from disk, parsed and installed
+/// in the memory cache as a stale entry. `None` when nothing
+/// usable is saved.
+fn stale_matches(cache_dir: &Path) -> Option<(Arc<Vec<DurbarMatch>>, bool, u64)> {
+    let (payload, saved_at) = crate::last_good::get_json(cache_dir, MATCHES_LAST_GOOD)?;
+    let (matches, channels) = parse_matches_payload(&payload).ok()?;
+    if matches.is_empty() && channels.is_empty() {
+        return None;
+    }
+    let matches = Arc::new(matches);
+    let mut cache = cache().lock().unwrap();
+    cache.matches = Some(CacheEntry {
+        at: Instant::now(),
+        value: Arc::clone(&matches),
+        saved_at,
+        stale: true,
+    });
+    cache.matches_channels = Some(CacheEntry {
+        at: Instant::now(),
+        value: Arc::new(channels),
+        saved_at,
+        stale: true,
+    });
+    Some((matches, true, saved_at))
 }
 
 /// Channels from `/api/channels`, from the 60 s memory cache unless
-/// `force`.
+/// `force`. Same last-good contract as [`load_matches`].
 async fn load_channels(
     client: &reqwest::Client,
+    cache_dir: &Path,
     force: bool,
-) -> Result<Arc<Vec<DurbarChannel>>, String> {
+) -> Result<(Arc<Vec<DurbarChannel>>, bool, u64), String> {
     if !force {
-        if let Some(channels) = fresh(&cache().lock().unwrap().channels) {
-            return Ok(channels);
+        if let Some(hit) = fresh(&cache().lock().unwrap().channels) {
+            return Ok(hit);
         }
     }
     let _guard = channels_fetch_lock().lock().await;
     if !force {
-        if let Some(channels) = fresh(&cache().lock().unwrap().channels) {
-            return Ok(channels);
+        if let Some(hit) = fresh(&cache().lock().unwrap().channels) {
+            return Ok(hit);
         }
     }
-    let payload = fetch_json(client, CHANNELS_URL, "channels").await?;
-    let channels = Arc::new(parse_channels_payload(&payload)?);
-    cache().lock().unwrap().channels = Some((Instant::now(), Arc::clone(&channels)));
-    Ok(channels)
+    let fetched = fetch_json(client, CHANNELS_URL, "channels")
+        .await
+        .and_then(|payload| parse_channels_payload(&payload).map(|parsed| (payload, parsed)));
+    match fetched {
+        Ok((payload, channels)) if !channels.is_empty() => {
+            crate::last_good::put_json(cache_dir, CHANNELS_LAST_GOOD, &payload);
+            let saved_at = crate::last_good::now_secs();
+            let channels = Arc::new(channels);
+            cache().lock().unwrap().channels = Some(CacheEntry {
+                at: Instant::now(),
+                value: Arc::clone(&channels),
+                saved_at,
+                stale: false,
+            });
+            Ok((channels, false, saved_at))
+        }
+        Ok((_, channels)) => {
+            if let Some(stale) = stale_channels(cache_dir) {
+                eprintln!("[vertex] Durbar channels came back empty, serving last-good");
+                return Ok(stale);
+            }
+            let saved_at = crate::last_good::now_secs();
+            let channels = Arc::new(channels);
+            cache().lock().unwrap().channels = Some(CacheEntry {
+                at: Instant::now(),
+                value: Arc::clone(&channels),
+                saved_at,
+                stale: false,
+            });
+            Ok((channels, false, saved_at))
+        }
+        Err(e) => match stale_channels(cache_dir) {
+            Some(stale) => {
+                eprintln!("[vertex] Durbar channels fetch failed, serving last-good: {e}");
+                Ok(stale)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+/// The last-good channels payload from disk, as a stale entry.
+fn stale_channels(cache_dir: &Path) -> Option<(Arc<Vec<DurbarChannel>>, bool, u64)> {
+    let (payload, saved_at) = crate::last_good::get_json(cache_dir, CHANNELS_LAST_GOOD)?;
+    let channels = parse_channels_payload(&payload).ok()?;
+    if channels.is_empty() {
+        return None;
+    }
+    let channels = Arc::new(channels);
+    cache().lock().unwrap().channels = Some(CacheEntry {
+        at: Instant::now(),
+        value: Arc::clone(&channels),
+        saved_at,
+        stale: true,
+    });
+    Some((channels, true, saved_at))
 }
 
 /// The matches payload's channel list, if one is cached and fresh
 /// (no fetch — a fallback, never a reason to hit the network).
 fn cached_matches_channels() -> Option<Arc<Vec<DurbarChannel>>> {
-    fresh(&cache().lock().unwrap().matches_channels)
+    fresh(&cache().lock().unwrap().matches_channels).map(|(value, _, _)| value)
 }
 
 // ---------------------------------------------------------------------------
@@ -832,42 +1002,56 @@ fn cached_matches_channels() -> Option<Arc<Vec<DurbarChannel>>> {
 /// `get_live_events(source: "durbar")`.
 pub(crate) async fn live_events(
     client: &reqwest::Client,
+    cache_dir: &Path,
     force: bool,
 ) -> Result<LiveEventsResult, String> {
-    let matches = load_matches(client, force).await?;
-    Ok(live_events_result(&matches))
+    let (matches, stale, saved_at) = load_matches(client, cache_dir, force).await?;
+    Ok(live_events_result(&matches, stale, saved_at))
 }
 
 /// `get_channels(source: "durbar")`; `force` bypasses the 60 s
 /// cache when the frontend asks for a fresh list.
-pub(crate) async fn channels(client: &reqwest::Client, force: bool) -> Result<Value, String> {
-    let channels = load_channels(client, force).await?;
-    Ok(channels_result(&channels))
+pub(crate) async fn channels(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    force: bool,
+) -> Result<Value, String> {
+    let (channels, stale, saved_at) = load_channels(client, cache_dir, force).await?;
+    Ok(channels_result(&channels, stale, saved_at))
 }
 
 /// `refresh_feeds(source: "durbar")`: refetch both endpoints,
 /// bypassing the cache. Mirrors the Vertex refresh contract — a
 /// partial success still reports `ok` with the failures listed;
-/// only a total failure is an error.
-pub(crate) async fn refresh(client: &reqwest::Client) -> Result<Value, String> {
+/// a refetch that fell back to the last-good copy is reported in
+/// the additive `stale` list rather than as an error; only a
+/// total failure with nothing saved is an error.
+pub(crate) async fn refresh(client: &reqwest::Client, cache_dir: &Path) -> Result<Value, String> {
     clear_resolve_misses();
-    let (matches, channels) = tokio::join!(load_matches(client, true), load_channels(client, true));
+    let (matches, channels) = tokio::join!(
+        load_matches(client, cache_dir, true),
+        load_channels(client, cache_dir, true)
+    );
     let mut errors: Vec<String> = Vec::new();
+    let mut stale: Vec<&str> = Vec::new();
     let mut refreshed_any = false;
     match matches {
+        Ok((_, true, _)) => stale.push("matches"),
         Ok(_) => refreshed_any = true,
         Err(e) => errors.push(format!("matches: {e}")),
     }
     match channels {
+        Ok((_, true, _)) => stale.push("channels"),
         Ok(_) => refreshed_any = true,
         Err(e) => errors.push(format!("channels: {e}")),
     }
-    if !refreshed_any {
+    if !refreshed_any && stale.is_empty() {
         return Err(format!("refresh_feeds failed: {}", errors.join("; ")));
     }
     Ok(serde_json::json!({
         "ok": true,
-        "refreshed": ["durbar"],
+        "refreshed": if refreshed_any { vec!["durbar"] } else { Vec::new() },
+        "stale": stale,
         "errors": errors,
     }))
 }
@@ -963,6 +1147,7 @@ fn clear_resolve_misses() {
 /// [`RESOLVE_MISS_TTL`]).
 pub(crate) async fn find_event_server(
     client: &reqwest::Client,
+    cache_dir: &Path,
     event_id: &str,
     stream_id: &str,
 ) -> Result<FoundServer, String> {
@@ -972,11 +1157,11 @@ pub(crate) async fn find_event_server(
             "no Durbar Sportz server for event {event_id} stream {stream_id}"
         ));
     }
-    let matches = load_matches(client, false).await?;
+    let (matches, _, _) = load_matches(client, cache_dir, false).await?;
     if let Some(found) = lookup_event_server(&matches, event_id, stream_id) {
         return Ok(found);
     }
-    let matches = load_matches(client, true).await?;
+    let (matches, _, _) = load_matches(client, cache_dir, true).await?;
     match lookup_event_server(&matches, event_id, stream_id) {
         Some(found) => Ok(found),
         None => {
@@ -993,6 +1178,7 @@ pub(crate) async fn find_event_server(
 /// channels endpoint does not carry the channel.
 pub(crate) async fn find_channel_server(
     client: &reqwest::Client,
+    cache_dir: &Path,
     channel_id: &str,
     stream_index: u32,
 ) -> Result<FoundServer, String> {
@@ -1002,7 +1188,7 @@ pub(crate) async fn find_channel_server(
             "no Durbar Sportz server for channel {channel_id} stream {stream_index}"
         ));
     }
-    let channels = load_channels(client, false).await?;
+    let (channels, _, _) = load_channels(client, cache_dir, false).await?;
     if let Some(found) = lookup_channel_server(&channels, channel_id, stream_index) {
         return Ok(found);
     }
@@ -1011,13 +1197,13 @@ pub(crate) async fn find_channel_server(
             return Ok(found);
         }
     }
-    let channels = load_channels(client, true).await?;
+    let (channels, _, _) = load_channels(client, cache_dir, true).await?;
     if let Some(found) = lookup_channel_server(&channels, channel_id, stream_index) {
         return Ok(found);
     }
     // Last resort: a fresh matches payload (its channel list may
     // carry a channel the channels endpoint dropped, or vice versa).
-    if let Ok(matches) = load_matches(client, false).await {
+    if let Ok(matches) = load_matches(client, cache_dir, false).await {
         drop(matches);
         if let Some(fallback) = cached_matches_channels() {
             if let Some(found) = lookup_channel_server(&fallback, channel_id, stream_index) {
@@ -1037,9 +1223,10 @@ pub(crate) async fn find_channel_server(
 /// payloads are absent from the map. Servers stay in Rust memory.
 pub(crate) async fn channel_servers_for_latency(
     client: &reqwest::Client,
+    cache_dir: &Path,
     channel_ids: &[String],
 ) -> Result<HashMap<String, Vec<Option<DurbarServer>>>, String> {
-    let channels = load_channels(client, false).await?;
+    let (channels, _, _) = load_channels(client, cache_dir, false).await?;
     let fallback = cached_matches_channels();
     let mut out: HashMap<String, Vec<Option<DurbarServer>>> = HashMap::new();
     for id in channel_ids {
@@ -1224,7 +1411,7 @@ mod tests {
         let (matches, channels) = parse_matches_payload(&matches_fixture()).unwrap();
         assert_eq!(matches.len(), 3);
         assert_eq!(channels.len(), 1);
-        let result = live_events_result(&matches);
+        let result = live_events_result(&matches, false, 0);
         assert!(result.status);
         assert_eq!(result.live.len(), 1);
         assert_eq!(result.upcoming.len(), 1);
@@ -1265,7 +1452,7 @@ mod tests {
     #[test]
     fn channels_group_by_category_in_api_order() {
         let channels = parse_channels_payload(&channels_fixture()).unwrap();
-        let result = channels_result(&channels);
+        let result = channels_result(&channels, false, 0);
         assert_eq!(result["status"], serde_json::json!(true));
         assert_eq!(result["server_time_utc"], serde_json::json!(""));
         assert_eq!(result["data"]["playlists"], serde_json::json!([]));
@@ -1380,7 +1567,7 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert!(!matches[0].servers[0].has_url());
         assert!(matches[0].servers[1].has_url());
-        let result = live_events_result(&matches);
+        let result = live_events_result(&matches, false, 0);
         assert!(!result.live[0].streams[0].has_token);
         assert!(result.live[0].streams[1].has_token);
 
@@ -1396,11 +1583,60 @@ mod tests {
         });
         let channels = parse_channels_payload(&channels_payload).unwrap();
         assert_eq!(channels.len(), 1);
-        let result = channels_result(&channels);
+        let result = channels_result(&channels, false, 0);
         assert_eq!(
             result["data"]["categories"][0]["channels"][0]["streams"][0]["has_token"],
             serde_json::json!(false)
         );
+    }
+
+    #[test]
+    fn last_good_payload_serves_stale_and_stays_encrypted() {
+        let dir = std::env::temp_dir().join("vertex-durbar-test-last-good");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(crate::last_good::put_json(
+            &dir,
+            MATCHES_LAST_GOOD,
+            &matches_fixture()
+        ));
+        assert!(crate::last_good::put_json(
+            &dir,
+            CHANNELS_LAST_GOOD,
+            &channels_fixture()
+        ));
+        // Nothing readable on disk: no URL, no key material.
+        for name in [MATCHES_LAST_GOOD, CHANNELS_LAST_GOOD] {
+            let raw = std::fs::read(dir.join(name)).unwrap();
+            assert!(!raw.windows(7).any(|w| w == b"example"));
+            assert!(!raw.windows(7).any(|w| w == b"secret-"));
+        }
+        let (matches, stale, saved_at) = stale_matches(&dir).unwrap();
+        assert!(stale);
+        assert!(saved_at > 0);
+        assert_eq!(matches.len(), 3);
+        // Resolve lookup works against the stale copy.
+        assert!(lookup_event_server(&matches, "durbar:101", "s1").is_some());
+        let result = live_events_result(&matches, stale, saved_at);
+        assert!(result.stale);
+        assert_eq!(result.server_time_utc, format_iso_utc(saved_at as i64));
+        let (channels, stale, saved_at) = stale_channels(&dir).unwrap();
+        assert!(stale);
+        assert_eq!(channels.len(), 3);
+        let result = channels_result(&channels, stale, saved_at);
+        assert_eq!(result["stale"], serde_json::json!(true));
+        assert_eq!(
+            result["server_time_utc"],
+            serde_json::json!(format_iso_utc(saved_at as i64))
+        );
+        // An emptied payload is not a usable last-good copy.
+        assert!(crate::last_good::put_json(
+            &dir,
+            CHANNELS_LAST_GOOD,
+            &serde_json::json!({"success": true, "channels": []})
+        ));
+        assert!(stale_channels(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

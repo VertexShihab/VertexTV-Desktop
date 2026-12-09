@@ -1315,7 +1315,8 @@ where
     F: FnMut(ChannelLatency),
 {
     let client = state.api.client();
-    let channel_servers = crate::durbar::channel_servers_for_latency(&client, capped).await?;
+    let channel_servers =
+        crate::durbar::channel_servers_for_latency(&client, &state.cache_dir, capped).await?;
     let proxy_enabled = proxy_enabled(&state.cache_dir);
     let now = Instant::now();
 
@@ -2261,9 +2262,10 @@ mod tests {
         });
         // Warm the merged feed (cold-load time reported apart).
         let feed_started = Instant::now();
-        let feed = crate::feeds::load_merged_channels_feed(&state.api.client(), &scratch, false)
-            .await
-            .expect("channels feed loads");
+        let (feed, _) =
+            crate::feeds::load_merged_channels_feed(&state.api.client(), &scratch, false)
+                .await
+                .expect("channels feed loads");
         let feed_ms = feed_started.elapsed().as_millis();
         let source = feed.get("data").unwrap_or(&feed);
         let mut ids: Vec<String> = Vec::new();
@@ -2462,7 +2464,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).unwrap();
         let client = crate::feeds::ApiClient::new().client();
-        let feed = crate::feeds::load_merged_channels_feed(&client, &scratch, false)
+        let (feed, _) = crate::feeds::load_merged_channels_feed(&client, &scratch, false)
             .await
             .expect("channels feed loads");
         let cfg = crate::feeds::load_runtime_config(&client, &scratch).await;

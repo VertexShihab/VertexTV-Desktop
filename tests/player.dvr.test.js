@@ -261,7 +261,7 @@ test('DASH timeshift buffer: seekable depth capped at 5 minutes, liveDelay edge'
     'liveCatchup off while behind so dash.js cannot drag back to edge');
   P._goLive();
   assert.equal(video.currentTime, 1788);
-  eq(settings.at(-1), { streaming: { liveCatchup: { enabled: true } } });
+  eq(settings.at(-1), { streaming: { liveCatchup: { enabled: false } } });
 });
 
 test('unsupported: no window / tiny window / raw TS stay pinned and disabled', () => {

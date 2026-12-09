@@ -80,12 +80,10 @@ test('switch clears source caches, resets filters, reloads, toasts', () => {
     'state.events = { live: [], upcoming: [], ended: [] }',
     'state.channels = []',
     'state.highlights = []',
-    'state.scoresCache = {}',
     'state.heroScores = {}',
     'state.loaded.home = false',
     'state.loaded.channels = false',
     'state.loaded.highlights = false',
-    'state.loaded.scores = false',
     'delete prefetchCache[k]',
     "k.startsWith('krira:')",
     "state.sportFilter = 'all'",
@@ -98,11 +96,11 @@ test('switch clears source caches, resets filters, reloads, toasts', () => {
   assert.match(sw, /state\.tab === 'channels'\) loadChannels\(true\)/);
 });
 
-test('Highlights + Scores hidden in Durbar; switching from them goes Home', () => {
-  assert.match(app, /b\.dataset\.tab === 'highlights' \|\| b\.dataset\.tab === 'scores'\) \{\s*\n\s*b\.classList\.toggle\('hidden', durbar\)/);
-  assert.match(app, /next === 'durbar' && \(state\.tab === 'highlights' \|\| state\.tab === 'scores'\)\) \{\s*\n\s*goTab\('home'\)/);
+test('Highlights hidden in Durbar, Scores always VertexTV (Android parity)', () => {
+  assert.match(app, /if \(b\.dataset\.tab === 'highlights'\) \{\s*\n\s*b\.classList\.toggle\('hidden', durbar\)/);
+  assert.match(app, /next === 'durbar' && state\.tab === 'highlights'\) \{\s*\n\s*goTab\('home'\)/);
   assert.match(app, /async function loadHighlights\(force\) \{\s*\n\s*if \(state\.source === 'durbar'\) return;/);
-  assert.match(app, /async function loadScores\(force\) \{\s*\n\s*if \(state\.source === 'durbar'\) return;/);
+  assert.doesNotMatch(app, /async function loadScores\(force\) \{\s*\n\s*if \(state\.source === 'durbar'\) return;/);
   // Search excludes highlights in Durbar, matches/channels are the
   // current source's state.
   assert.match(app, /state\.source === 'durbar' \? \[\] : state\.highlights/);
@@ -236,12 +234,15 @@ test('QA P1: in-flight guards (row scores, highlights, scores, search, resort)',
     app.indexOf('function fmtKickoffTime'));
   assert.match(row, /rowScoresInFlight\.src === src/);
   assert.ok((row.match(/src !== state\.source/g) || []).length >= 1);
-  for (const [fn, next] of [['async function loadHighlights', '// --- scores'],
-      ['async function loadScores', '// --- IPTV (v0.3.3)']]) {
-    const body = app.slice(app.indexOf(fn), app.indexOf(next));
-    assert.match(body, /const src = state\.source;/, fn);
-    assert.ok((body.match(/src !== state\.source\) return; \/\/ switched mid-load/g) || []).length >= 2, fn);
-  }
+  // Highlights keeps the source guard; Scores is source-independent
+  // (always VertexTV feed, Android parity) so it has none.
+  const hl = app.slice(app.indexOf('async function loadHighlights'),
+    app.indexOf('// --- scores'));
+  assert.match(hl, /const src = state\.source;/);
+  assert.ok((hl.match(/src !== state\.source\) return; \/\/ switched mid-load/g) || []).length >= 2);
+  const sc = app.slice(app.indexOf('async function loadScores'),
+    app.indexOf('// --- IPTV (v0.3.3)'));
+  assert.doesNotMatch(sc, /src !== state\.source/);
   const clear = app.slice(app.indexOf('function clearSourceCaches()'),
     app.indexOf('function switchSource(next)'));
   assert.match(clear, /gsSeq\+\+;/);

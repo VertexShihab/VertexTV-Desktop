@@ -146,7 +146,7 @@
   }
   // Aspect ratios (AniStation v0.5.2, player.js:91): 16:10 is the
   // default AND the first step of the cycle — fullscreen only.
-  const ASPECTS = ['16:10', '16:9', '4:3', '21:9', '1:1', '5:4'];
+  const ASPECTS = ['Fit', 'Stretch', 'Crop', '16:10', '16:9', '4:3', '21:9', '1:1', '5:4']; // RVX modes first (Android parity), then presets
   // Speed chips: the VLC key steps (0.25x / 0.1x) reach 2.5x, 3x, 4x, so
   // the sheet lists them too — the chips and the keys stay in step.
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
@@ -178,6 +178,7 @@
     abrBandWidthUpFactor: 0.75,
     fragLoadingMaxRetry: 6,
     lowLatencyMode: false, // no low-latency chase
+    maxLiveSyncPlaybackRate: 1, // 1x lock: never speed up to chase live edge
   };
   const BUFFER_PRESETS = {
     low: {
@@ -548,7 +549,7 @@
     P._lastProgressTime = 0;
     els.spinner.classList.add('on');
     P._setStage('Resolving…');
-    els.video.playbackRate = P.speed;
+    els.video.playbackRate = ctx.isLive ? 1 : P.speed; // live always 1x
     P._paintPlay();
     P._paintMute();
     P._paintFullscreen();
@@ -1523,6 +1524,7 @@
   };
 
   P._loadStream = async function (gen) {
+    if (P.ctx && P.ctx.isLive) els.video.playbackRate = 1; // server switch/failover keeps 1x
     const stream = P.ctx.streams[P.ctx.streamIndex];
     if (!stream) { P._showError(); return; }
     const recovering = P._recoveringLoad;
@@ -1795,18 +1797,14 @@
     // Buffer/ABR tuning (BUFFERING-DIAGNOSIS.md §2). updateSettings MUST
     // run before initialize — every name below was verified against the
     // vendored dash.js 5.x bundle. Balanced liveDelay 16 s is the
-    // Sportzfy-class low-teens offset; live catch-up pulls the
-    // player back to the edge after a
-    // stall instead of drifting further behind. There is NO
+    // Sportzfy-class low-teens offset; live catch-up is OFF (1x lock): the
+    // player never speeds up to chase the edge. There is NO
     // `stableBufferTime` in dash.js 5.x — do not add it, it is a dead
     // setting here.
     if (typeof player.updateSettings === 'function') {
       // Buffer keys from the Settings preset; balanced is the
       // Sportzfy class (liveDelay 16, top buffer 50). liveCatchup
-      // starts ON
-      // and is switched off only while the user is timeshifted
-      // behind live (P._setBehindLive) so it cannot drag the
-      // playhead back to the edge.
+      // stays OFF always (1x lock) so playback never speeds up.
       const preset = BUFFER_PRESETS[P._bufferPref()].dash;
       P._liveDelayS = preset.liveDelay;
       try {
@@ -1814,7 +1812,7 @@
           streaming: {
             delay: { liveDelay: preset.liveDelay },
             buffer: { bufferTimeAtTopQuality: preset.bufferTimeAtTopQuality, bufferTimeDefault: preset.bufferTimeDefault },
-            liveCatchup: { enabled: true },
+            liveCatchup: { enabled: false }, // 1x lock: no catch-up speed-up
             abr: { initialBitrate: { video: P._dashInitialVideoKbps(), audio: 128 } },
           },
         });
@@ -2285,6 +2283,7 @@
   // PERSISTS across streams here — VertexTV's speed is a user setting
   // (savePrefs), not a per-episode one.
   P._setSpeed = function (s) {
+    if (P.ctx && P.ctx.isLive) { els.video.playbackRate = 1; return; } // live 1x lock
     const want = Math.round(s * 100) / 100;
     const next = Math.max(SPEED_MIN, Math.min(SPEED_MAX, want));
     els.video.playbackRate = next;
@@ -3302,7 +3301,7 @@
     P._behindLive = !!on;
     P._behindPaintedS = -1;
     if (P.dash && typeof P.dash.updateSettings === 'function') {
-      try { P.dash.updateSettings({ streaming: { liveCatchup: { enabled: !on } } }); }
+      try { P.dash.updateSettings({ streaming: { liveCatchup: { enabled: false } } }); } // 1x lock always
       catch (_) { /* catchup toggle is best-effort */ }
     }
     if (els.liveBadge && P.ctx && P.ctx.isLive) {

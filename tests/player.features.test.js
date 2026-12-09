@@ -177,7 +177,7 @@ test('HLS buffer presets: balanced is the Sportzfy v32 class mapping', async () 
   const common = {
     backBufferLength: 300, startLevel: -1, capLevelToPlayerSize: true,
     abrBandWidthFactor: 0.9, abrBandWidthUpFactor: 0.75,
-    fragLoadingMaxRetry: 6, lowLatencyMode: false,
+    fragLoadingMaxRetry: 6, lowLatencyMode: false, maxLiveSyncPlaybackRate: 1,
   };
   await P._attachHls('u1', 1);
   eq(hls.instances[0].config, { ...common,
@@ -206,7 +206,7 @@ test('DASH buffer presets: balanced liveDelay 16, top buffer 50', async () => {
     streaming: {
       delay: { liveDelay: 16 },
       buffer: { bufferTimeAtTopQuality: 50, bufferTimeDefault: 30 },
-      liveCatchup: { enabled: true },
+      liveCatchup: { enabled: false },
       abr: { initialBitrate: { video: 1000, audio: 128 } },
     },
   });
@@ -528,7 +528,7 @@ test('timeshift: pause point expired from the window jumps to live; short pause 
   assert.equal(h2.video.currentTime, 1280, 'playhead untouched');
 });
 
-test('timeshift DASH: liveCatchup disabled while behind, restored at live', () => {
+test('timeshift DASH: liveCatchup stays disabled (1x lock) behind and at live', () => {
   const { P, video, root } = loadPlayer();
   root.hidden = false;
   liveCtx(P);
@@ -546,7 +546,7 @@ test('timeshift DASH: liveCatchup disabled while behind, restored at live', () =
   eq(settings.at(-1), { streaming: { liveCatchup: { enabled: false } } });
   P._goLive();
   assert.equal(video.currentTime, 1348);
-  eq(settings.at(-1), { streaming: { liveCatchup: { enabled: true } } });
+  eq(settings.at(-1), { streaming: { liveCatchup: { enabled: false } } });
 });
 
 test('timeshift TS limit: no pause point, no behind-live, pause/resume untouched', () => {

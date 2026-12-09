@@ -42,11 +42,17 @@
 //!    descriptive error naming the missing step instead of failing
 //!    silently.
 //!
-//! Stream tokens and resolved URLs stay in Rust memory: `resolve_*`
-//! looks tokens up from the cached feed, and the loopback proxy holds
-//! resolved URLs server-side keyed by a random opaque token (see
-//! `hls.rs`). Nothing here writes a stream URL to disk, a log, or an
-//! error message.
+//! Stream tokens and resolved URLs never reach the frontend:
+//! `resolve_*` looks tokens up from the cached feed, and the
+//! loopback proxy holds resolved URLs server-side keyed by a
+//! random opaque token (see `hls.rs`). The last successfully
+//! resolved link per channel/match (both sources) is persisted
+//! encrypted at rest (`last_good.rs`): when upstream later removes
+//! or changes the stream and a fresh resolve fails or finds no
+//! token, the saved link is registered with the proxy instead, so
+//! it still plays; a newer successful resolve replaces the saved
+//! copy. Nothing here writes a stream URL to a log or an error
+//! message, and the frontend only ever sees the proxy token URL.
 
 use aes::Aes256;
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
@@ -172,10 +178,12 @@ pub fn save_device_state(cache_dir: &Path, state: &ResolverState) {
     if std::fs::create_dir_all(cache_dir).is_err() {
         return;
     }
-    // Only the persisted fields are serialized (the rest are #[serde(skip)]).
-    let _ = std::fs::write(
-        cache_dir.join(DEVICE_FILE),
-        serde_json::to_string(state).unwrap_or_default(),
+    // Only the persisted fields are serialized (the rest are
+    // #[serde(skip)]). Atomic + owner-only: the file carries the
+    // tv_link pass.
+    let _ = crate::last_good::atomic_write_restricted(
+        &cache_dir.join(DEVICE_FILE),
+        serde_json::to_string(state).unwrap_or_default().as_bytes(),
     );
 }
 
@@ -472,9 +480,10 @@ pub fn parse_tv_link_open(body: &str) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 /// One ClearKey kid:key pair, lowercase hex, 32 chars each. Key
-/// material lives in memory only: it travels to the frontend with the
-/// resolve result (Tauri invoke, in-memory) and to the loopback proxy
-/// session, and is never written to disk, a log, or an error message.
+/// material travels to the frontend with the resolve result
+/// (Tauri invoke, in-memory) and to the loopback proxy session;
+/// at rest it exists only inside the encrypted last-good store,
+/// and it never reaches a log or an error message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrmKeyPair {
     pub kid: String,
@@ -622,7 +631,7 @@ fn find_drm_pipe(s: &str) -> Option<(String, String)> {
 /// scheme, or when the scheme is `clearkey` but the license value does
 /// not parse as `hex(32):hex(32)` pairs — a malformed license behaves
 /// exactly like today's no-DRM path instead of changing the fetch.
-/// Keys are returned in memory only, never logged.
+/// Keys are returned to the caller only, never logged.
 pub fn extract_drm(url: &str) -> (String, Option<DrmInfo>) {
     // Split off any fragment (kept verbatim on the cleaned URL).
     let (head, frag) = match url.split_once('#') {
@@ -1491,7 +1500,7 @@ fn id_matches(value: &serde_json::Value, wanted: &str) -> bool {
 /// What a resolve command returns to the frontend. `proxy_url` is the
 /// loopback token URL only — the resolved URL never leaves Rust.
 /// `drm` carries the ClearKey material parsed out of the resolved URL
-/// (in memory only, never on disk) so the player can feed it to EME;
+/// so the player can feed it to EME;
 /// it is absent for clear streams, whose shape is unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolveResult {
@@ -1521,6 +1530,103 @@ async fn register_resolved(
         kind: kind.as_str().to_string(),
         drm,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Last-good stream links (see last_good.rs)
+// ---------------------------------------------------------------------------
+//
+// Every successful playback resolve saves its link under a
+// namespaced key; every failed one (feed gone, token removed or
+// emptied upstream, resolve chain error, Durbar server dropped)
+// falls back to the saved link for that channel/match. Keys:
+// `vertex:event:<event>:<stream>`, `vertex:channel:<id>:<index>`,
+// `vertex:playlist:<id>:<index>`, `vertex:highlight:<id>`,
+// `durbar:event:<event>:<stream>`, `durbar:channel:<id>:<index>`.
+
+/// Persist a just-resolved link (cleaned URL + headers + DRM) as
+/// the last-good copy for `key`, replacing any older link.
+fn save_last_good(
+    state: &crate::AppState,
+    key: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+    title: &str,
+    stream_type: &str,
+    drm: &Option<DrmInfo>,
+) {
+    crate::last_good::save_stream(
+        &state.cache_dir,
+        key,
+        crate::last_good::StreamEntry {
+            url: url.to_string(),
+            headers: headers.clone(),
+            title: title.to_string(),
+            stream_type: stream_type.to_string(),
+            drm: drm.as_ref().and_then(|d| serde_json::to_value(d).ok()),
+            saved_at: crate::last_good::now_secs(),
+        },
+    );
+}
+
+/// Save the link as last-good, then register it with the proxy —
+/// the single exit every successful playback resolve takes.
+async fn register_and_save(
+    state: &crate::AppState,
+    key: &str,
+    url: String,
+    headers: HashMap<String, String>,
+    kind: StreamKind,
+    title: String,
+    stream_type: String,
+    drm: Option<DrmInfo>,
+) -> ResolveResult {
+    save_last_good(state, key, &url, &headers, &title, &stream_type, &drm);
+    register_resolved(state, url, headers, kind, title, stream_type, drm).await
+}
+
+/// A fresh resolve failed: play the saved last-good link for the
+/// first of `keys` that has one, through the same sniff + proxy
+/// registration as a fresh resolve (the frontend still only sees
+/// the proxy token URL). With nothing saved, the original error
+/// surfaces unchanged.
+async fn last_good_result(
+    state: &crate::AppState,
+    keys: &[String],
+    err: String,
+) -> Result<ResolveResult, String> {
+    for key in keys {
+        if let Some(entry) = crate::last_good::load_stream(&state.cache_dir, key) {
+            eprintln!("[vertex] resolve failed, playing last-good stream link");
+            let drm = entry
+                .drm
+                .as_ref()
+                .and_then(|d| serde_json::from_value::<DrmInfo>(d.clone()).ok());
+            let stream_type = if entry.stream_type.is_empty() {
+                "hls".to_string()
+            } else {
+                entry.stream_type.clone()
+            };
+            let kind = sniff_kind(
+                &state.api.client(),
+                &entry.url,
+                &entry.headers,
+                &stream_type,
+            )
+            .await;
+            return Ok(register_resolved(
+                state,
+                entry.url,
+                entry.headers,
+                kind,
+                entry.title,
+                stream_type,
+                drm,
+            )
+            .await);
+        }
+    }
+    Err(err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,7 +1761,7 @@ pub(crate) async fn channel_streams_and_config(
         crate::feeds::load_merged_channels_feed(&client, &state.cache_dir, false),
         load_runtime_config(&client, &state.cache_dir),
     );
-    let feed = feed?;
+    let (feed, _stale) = feed?;
     let mut streams = HashMap::new();
     for id in channel_ids {
         if let Some(list) = find_category_channel_streams(&feed, id) {
@@ -1713,21 +1819,35 @@ fn find_highlight(feed: &serde_json::Value, highlight_id: &str) -> Option<(Strin
 /// downloader (`highlight::download_highlight`): same feed lookup
 /// and resolve chain as `resolve_highlight`, on a detached resolver
 /// snapshot, without registering a proxy session. The URL and
-/// headers stay in Rust memory and are never logged.
+/// headers are never logged; a successful resolve refreshes the
+/// last-good link and a failed one falls back to it, exactly like
+/// playback.
 pub(crate) async fn resolve_highlight_url_detached(
     state: &crate::AppState,
     highlight_id: &str,
 ) -> Result<(String, HashMap<String, String>), String> {
-    let client = state.api.client();
-    let feed = load_highlights_feed(&client, &state.cache_dir, false).await?;
-    let (token, _title) = find_highlight(&feed, highlight_id)
-        .ok_or_else(|| format!("no highlight with a video token for id {highlight_id}"))?;
-    let cfg = load_runtime_config(&client, &state.cache_dir).await;
-    let mut snapshot = { state.resolver.lock().await.clone() };
-    maybe_refresh_dynamic_keys(&client, &cfg, &mut snapshot).await;
-    let (url, headers) = resolve_token_to_url(&client, &cfg, &mut snapshot, &token).await?;
-    let (url, _drm) = extract_drm(&url);
-    Ok((url, headers))
+    let key = format!("vertex:highlight:{highlight_id}");
+    let attempt = async {
+        let client = state.api.client();
+        let feed = load_highlights_feed(&client, &state.cache_dir, false).await?;
+        let (token, title) = find_highlight(&feed, highlight_id)
+            .ok_or_else(|| format!("no highlight with a video token for id {highlight_id}"))?;
+        let cfg = load_runtime_config(&client, &state.cache_dir).await;
+        let mut snapshot = { state.resolver.lock().await.clone() };
+        maybe_refresh_dynamic_keys(&client, &cfg, &mut snapshot).await;
+        let (url, headers) = resolve_token_to_url(&client, &cfg, &mut snapshot, &token).await?;
+        let (url, drm) = extract_drm(&url);
+        save_last_good(state, &key, &url, &headers, &title, "mp4", &drm);
+        Ok::<_, String>((url, headers))
+    }
+    .await;
+    match attempt {
+        Ok(pair) => Ok(pair),
+        Err(e) => match crate::last_good::load_stream(&state.cache_dir, &key) {
+            Some(entry) => Ok((entry.url, entry.headers)),
+            None => Err(e),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,6 +1918,7 @@ fn find_event_stream(
 async fn resolve_durbar_found(
     state: &crate::AppState,
     found: crate::durbar::FoundServer,
+    last_good_key: &str,
 ) -> Result<ResolveResult, String> {
     let server = found.server;
     if !server.has_url() {
@@ -1818,7 +1939,17 @@ async fn resolve_durbar_found(
         })
         .or(drm_from_url);
     let kind = sniff_kind(&state.api.client(), &url, &headers, &hint).await;
-    Ok(register_resolved(state, url, headers, kind, found.title, stream_type, drm).await)
+    Ok(register_and_save(
+        state,
+        last_good_key,
+        url,
+        headers,
+        kind,
+        found.title,
+        stream_type,
+        drm,
+    )
+    .await)
 }
 
 /// Whether a resolve call targets Durbar: an explicit
@@ -1836,7 +1967,10 @@ fn resolve_is_durbar(source: Option<&str>, id: &str) -> Result<bool, String> {
 /// up from the merged live feed (primary + mirror, same feed the list
 /// came from) by (event_id, stream_id) — the frontend never sees them.
 /// The direct mirror fetch stays as a safety net for a stream the
-/// merged feed somehow missed.
+/// merged feed somehow missed. Any failure (feed gone, token
+/// removed/emptied upstream, resolve chain error, Durbar server
+/// dropped) falls back to the last-good link saved for this
+/// event stream, when one exists.
 #[tauri::command]
 pub async fn resolve_stream(
     state: State<'_, crate::AppState>,
@@ -1844,10 +1978,34 @@ pub async fn resolve_stream(
     stream_id: String,
     source: Option<String>,
 ) -> Result<ResolveResult, String> {
-    if resolve_is_durbar(source.as_deref(), &event_id)? {
-        let found =
-            crate::durbar::find_event_server(&state.api.client(), &event_id, &stream_id).await?;
-        return resolve_durbar_found(&state, found).await;
+    let durbar = resolve_is_durbar(source.as_deref(), &event_id)?;
+    let key = if durbar {
+        format!("durbar:event:{event_id}:{stream_id}")
+    } else {
+        format!("vertex:event:{event_id}:{stream_id}")
+    };
+    match resolve_stream_fresh(&state, &event_id, &stream_id, durbar, &key).await {
+        Ok(result) => Ok(result),
+        Err(e) => last_good_result(&state, &[key], e).await,
+    }
+}
+
+async fn resolve_stream_fresh(
+    state: &crate::AppState,
+    event_id: &str,
+    stream_id: &str,
+    durbar: bool,
+    last_good_key: &str,
+) -> Result<ResolveResult, String> {
+    if durbar {
+        let found = crate::durbar::find_event_server(
+            &state.api.client(),
+            &state.cache_dir,
+            event_id,
+            stream_id,
+        )
+        .await?;
+        return resolve_durbar_found(state, found, last_good_key).await;
     }
     let (_result, feed) =
         crate::feeds::load_merged_live_feeds(&state.api.client(), &state.cache_dir, false).await?;
@@ -1879,7 +2037,17 @@ pub async fn resolve_stream(
     let kind = sniff_kind(&state.api.client(), &url, &headers, &stream_type).await;
     save_device_state(&state.cache_dir, &guard);
     drop(guard);
-    Ok(register_resolved(&state, url, headers, kind, title, stream_type, drm).await)
+    Ok(register_and_save(
+        state,
+        last_good_key,
+        url,
+        headers,
+        kind,
+        title,
+        stream_type,
+        drm,
+    )
+    .await)
 }
 
 /// Find a channel stream in the feed's categories
@@ -1951,7 +2119,8 @@ fn find_category_channel_stream(
 /// server-side and parsed in Rust memory — the frontend never sees the
 /// M3U or its URLs). If a channel entry carries a plain HLS URL it is
 /// proxied directly; if it carries an encrypted token the same chain
-/// runs.
+/// runs. Any failure falls back to the last-good link saved for
+/// this channel (category or playlist key), when one exists.
 #[tauri::command]
 pub async fn resolve_channel(
     state: State<'_, crate::AppState>,
@@ -1959,22 +2128,48 @@ pub async fn resolve_channel(
     stream_index: u32,
     source: Option<String>,
 ) -> Result<ResolveResult, String> {
-    if resolve_is_durbar(source.as_deref(), &channel_id)? {
-        let found =
-            crate::durbar::find_channel_server(&state.api.client(), &channel_id, stream_index)
-                .await?;
-        return resolve_durbar_found(&state, found).await;
+    let durbar = resolve_is_durbar(source.as_deref(), &channel_id)?;
+    let keys = if durbar {
+        vec![format!("durbar:channel:{channel_id}:{stream_index}")]
+    } else {
+        vec![
+            format!("vertex:channel:{channel_id}:{stream_index}"),
+            format!("vertex:playlist:{channel_id}:{stream_index}"),
+        ]
+    };
+    match resolve_channel_fresh(&state, &channel_id, stream_index, durbar).await {
+        Ok(result) => Ok(result),
+        Err(e) => last_good_result(&state, &keys, e).await,
     }
-    let feed =
+}
+
+async fn resolve_channel_fresh(
+    state: &crate::AppState,
+    channel_id: &str,
+    stream_index: u32,
+    durbar: bool,
+) -> Result<ResolveResult, String> {
+    if durbar {
+        let key = format!("durbar:channel:{channel_id}:{stream_index}");
+        let found = crate::durbar::find_channel_server(
+            &state.api.client(),
+            &state.cache_dir,
+            channel_id,
+            stream_index,
+        )
+        .await?;
+        return resolve_durbar_found(state, found, &key).await;
+    }
+    let (feed, _stale) =
         crate::feeds::load_merged_channels_feed(&state.api.client(), &state.cache_dir, false)
             .await?;
     // 1. Category channel (the normal path). The merged feed already
     // carries the mirror's tokens for the primary's tokenless channel
     // streams, so the lookup below normally succeeds on the first try.
-    let mut found = find_category_channel_stream(&feed, &channel_id, stream_index);
+    let mut found = find_category_channel_stream(&feed, channel_id, stream_index);
     if found.is_none() {
         if let Ok(mirror) = crate::feeds::load_channels_feed_mirror(&state.api.client()).await {
-            found = find_category_channel_stream(&mirror, &channel_id, stream_index);
+            found = find_category_channel_stream(&mirror, channel_id, stream_index);
         }
     }
     if let Some((token, title, stream_type)) = found {
@@ -1989,7 +2184,17 @@ pub async fn resolve_channel(
         let kind = sniff_kind(&state.api.client(), &url, &headers, &stream_type).await;
         save_device_state(&state.cache_dir, &guard);
         drop(guard);
-        return Ok(register_resolved(&state, url, headers, kind, title, stream_type, drm).await);
+        return Ok(register_and_save(
+            state,
+            &format!("vertex:channel:{channel_id}:{stream_index}"),
+            url,
+            headers,
+            kind,
+            title,
+            stream_type,
+            drm,
+        )
+        .await);
     }
     // 2. Playlist / M3U fallback.
     let source = feed.get("data").unwrap_or(&feed);
@@ -2000,7 +2205,7 @@ pub async fn resolve_channel(
         .unwrap_or_default();
     let playlist = playlists
         .iter()
-        .find(|p| id_matches(p, &channel_id))
+        .find(|p| id_matches(p, channel_id))
         .ok_or_else(|| format!("no channel or playlist with id {channel_id}"))?;
     let token = playlist
         .get("m3u_url")
@@ -2023,9 +2228,10 @@ pub async fn resolve_channel(
     let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
     let mut guard = state.resolver.lock().await;
     maybe_refresh_dynamic_keys(&state.api.client(), &cfg, &mut guard).await;
-    // Parsed M3U, cached in memory for one hour (never on disk: the
-    // channel URLs inside are stream URLs).
-    let channels = match guard.m3u_cache.get(&channel_id) {
+    // Parsed M3U, cached in memory for one hour. (The played
+    // channel's link is saved encrypted as last-good below; the
+    // whole list is not persisted.)
+    let channels = match guard.m3u_cache.get(channel_id) {
         Some((list, fetched_at)) if now_secs().saturating_sub(*fetched_at) < 3600 => list.clone(),
         _ => {
             let (m3u_url, headers) =
@@ -2034,20 +2240,31 @@ pub async fn resolve_channel(
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
             }
+            // Errors are classified, never forwarded: reqwest's
+            // Display embeds the resolved playlist URL.
             let text = req
                 .send()
                 .await
-                .map_err(|e| format!("playlist fetch failed: {e}"))?
+                .map_err(|e| {
+                    format!(
+                        "playlist fetch failed ({})",
+                        if e.is_timeout() {
+                            "timed out"
+                        } else {
+                            "request failed"
+                        }
+                    )
+                })?
                 .text()
                 .await
-                .map_err(|e| format!("playlist read failed: {e}"))?;
+                .map_err(|_| "playlist read failed".to_string())?;
             let list = parse_m3u(&text);
             if list.is_empty() {
                 return Err(format!("playlist {channel_id} parsed to no channels"));
             }
             guard
                 .m3u_cache
-                .insert(channel_id.clone(), (list.clone(), now_secs()));
+                .insert(channel_id.to_string(), (list.clone(), now_secs()));
             list
         }
     };
@@ -2086,7 +2303,17 @@ pub async fn resolve_channel(
     // material out and strip it before the sniff + proxy fetch.
     let (url, drm) = extract_drm(&url);
     let kind = sniff_kind(&state.api.client(), &url, &headers, "hls").await;
-    Ok(register_resolved(&state, url, headers, kind, title, "hls".to_string(), drm).await)
+    Ok(register_and_save(
+        state,
+        &format!("vertex:playlist:{channel_id}:{stream_index}"),
+        url,
+        headers,
+        kind,
+        title,
+        "hls".to_string(),
+        drm,
+    )
+    .await)
 }
 
 /// Resolve one highlight to a loopback proxy URL. (Additive command —
@@ -2104,10 +2331,20 @@ pub async fn resolve_highlight(
     state: State<'_, crate::AppState>,
     highlight_id: String,
 ) -> Result<ResolveResult, String> {
-    let cached = crate::highlight::cached_highlight_path(&state.cache_dir, &highlight_id);
+    match resolve_highlight_fresh(&state, &highlight_id).await {
+        Ok(result) => Ok(result),
+        Err(e) => last_good_result(&state, &[format!("vertex:highlight:{highlight_id}")], e).await,
+    }
+}
+
+async fn resolve_highlight_fresh(
+    state: &crate::AppState,
+    highlight_id: &str,
+) -> Result<ResolveResult, String> {
+    let cached = crate::highlight::cached_highlight_path(&state.cache_dir, highlight_id);
     let feed = load_highlights_feed(&state.api.client(), &state.cache_dir, false).await;
     let found = match &feed {
-        Ok(feed) => find_highlight(feed, &highlight_id),
+        Ok(feed) => find_highlight(feed, highlight_id),
         Err(_) => None,
     };
     if let Some(path) = cached {
@@ -2139,7 +2376,17 @@ pub async fn resolve_highlight(
     let kind = sniff_kind(&state.api.client(), &url, &headers, "mp4").await;
     save_device_state(&state.cache_dir, &guard);
     drop(guard);
-    Ok(register_resolved(&state, url, headers, kind, title, "mp4".to_string(), drm).await)
+    Ok(register_and_save(
+        state,
+        &format!("vertex:highlight:{highlight_id}"),
+        url,
+        headers,
+        kind,
+        title,
+        "mp4".to_string(),
+        drm,
+    )
+    .await)
 }
 
 #[cfg(test)]
