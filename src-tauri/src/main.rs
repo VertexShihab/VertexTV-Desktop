@@ -19,7 +19,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod durbar;
+mod espn;
 mod feeds;
+mod fotmob;
 mod highlight;
 mod hls;
 mod iptv;
@@ -224,6 +226,9 @@ fn main() {
             feeds::get_channels,
             feeds::get_highlights,
             feeds::get_scores,
+            fotmob::get_fotmob_scores,
+            espn::get_espn_scores,
+            espn::get_espn_scores_cached,
             feeds::get_config,
             feeds::refresh_feeds,
             feeds::app_version,

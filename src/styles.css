@@ -585,23 +585,118 @@ body.sidebar-collapsed .side-match .nav-ico { width: 22px; }
   font-weight: 800; font-size: 32px; color: var(--muted);
 }
 
-/* scores */
-.score-list { display: flex; flex-direction: column; gap: 9px; }
-.score-group-head { font-size: 13px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 14px 2px 2px; }
-.score-group-head:first-child { margin-top: 0; }
+/* scores — Scores A (Android parity): date strip, filter chips,
+   league groups with coloured badge, crest logos, live minute.
+   Colour I system: brand blue selected date, league/crest hues,
+   LIVE pink. All text on theme tokens so light theme stays
+   clearly readable (user order 2026-12-10). */
+.score-date-strip {
+  display: flex; gap: 10px; overflow-x: auto; padding: 2px 2px 14px;
+  min-width: 0; max-width: 100%;
+}
+.score-date {
+  flex: 1 0 72px; min-height: 64px; border: 1px solid var(--line);
+  border-radius: 18px; background: var(--card); color: var(--muted);
+  display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 2px;
+  font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.score-date b { font-size: 19px; color: var(--text); }
+.score-date:hover { border-color: var(--brand); }
+.score-date.on { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
+.score-date.on b { color: var(--brand-ink); }
+.score-chips {
+  display: flex; gap: 9px; overflow-x: auto; padding: 0 2px 14px;
+  min-width: 0; max-width: 100%;
+}
+.score-chip {
+  flex: none; min-height: 40px; padding: 9px 18px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--card); color: var(--text);
+  font-size: 14px; font-weight: 700; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 7px;
+}
+.score-chip:hover { border-color: var(--brand); }
+.score-chip.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+.score-chip.live.on { background: var(--live); border-color: var(--live); color: #FFFFFF; }
+.score-chip-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: currentColor; flex: none;
+}
+.score-list { display: flex; flex-direction: column; }
+.score-group { margin-bottom: 20px; min-width: 0; }
+.score-group-head {
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 2px 11px; min-width: 0;
+}
+.score-league-badge {
+  flex: none; min-width: 34px; height: 30px; padding: 0 7px;
+  border-radius: 9px; color: #FFFFFF; font-size: 11px; font-weight: 800;
+  letter-spacing: .4px; display: inline-flex; align-items: center;
+  justify-content: center;
+}
+.score-league-name {
+  font-size: 16px; font-weight: 700; color: var(--text); min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.score-league-country { color: var(--muted); font-size: 14px; flex: none; }
 .ev-vs { color: var(--muted); font-size: 12px; font-weight: 700; flex: none; }
 .score-row {
   display: flex; align-items: center; gap: 16px;
   background: var(--card); border: 1px solid var(--line);
-  border-radius: var(--radius); padding: 13px 16px; box-shadow: var(--card-shadow);
+  border-radius: 18px; padding: 13px 16px; box-shadow: var(--card-shadow);
+  margin-bottom: 10px; min-width: 0;
 }
-.score-teams { flex: 1; display: flex; align-items: center; gap: 12px; min-width: 0; }
-.score-num { display: inline-flex; align-items: center; gap: 8px; font-size: 16px; font-variant-numeric: tabular-nums; }
-.score-num b { font-weight: 800; }
-.score-sep { color: var(--muted); }
-.score-text { font-weight: 700; font-size: 14px; }
-.score-meta { display: flex; align-items: center; gap: 10px; }
-.score-status { color: var(--green); font-size: 13px; font-weight: 700; }
+.score-teams {
+  flex: 1; display: flex; align-items: center; gap: 12px; min-width: 0;
+}
+.score-teams .team-name {
+  color: var(--text); font-weight: 600; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.score-crest {
+  position: relative; flex: none; width: 40px; height: 40px;
+  border-radius: 50%; color: #FFFFFF; font-size: 11px; font-weight: 800;
+  letter-spacing: .3px; display: inline-flex; align-items: center;
+  justify-content: center; overflow: hidden;
+}
+.score-crest img {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: contain; background: var(--card);
+}
+.score-num {
+  flex: none; font-size: 18px; font-weight: 800; color: var(--text);
+  font-variant-numeric: tabular-nums; text-align: right;
+}
+.score-num.win { color: var(--brand); }
+.score-text { font-weight: 700; font-size: 14px; color: var(--text); }
+.score-meta { display: flex; align-items: center; gap: 12px; flex: none; }
+.score-status {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--muted); font-size: 13px; font-weight: 700; white-space: nowrap;
+}
+.score-status.live { color: var(--live); }
+.score-status.ht { color: #E8890C; }
+:root[data-theme="light"] .score-status.ht { color: #B25E00; }
+.score-status.ns { color: var(--brand); }
+.score-round {
+  color: var(--muted); font-size: 13px; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.score-watch-btn {
+  flex: none; min-height: 36px; padding: 8px 20px; border: none;
+  border-radius: 999px; background: var(--live); color: #FFFFFF;
+  font-size: 14px; font-weight: 700; cursor: pointer;
+}
+.score-empty {
+  text-align: center; color: var(--muted); padding: 44px 20px; font-size: 15px;
+}
+.score-showall, .score-more {
+  min-height: 42px; margin-top: 14px; padding: 10px 22px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--card); color: var(--text);
+  font-size: 14px; font-weight: 700; cursor: pointer;
+}
+.score-more { display: block; margin: 4px auto 0; }
 
 /* settings — narrow form/settings card columns are centred in the
    content area (standing rule, 2026-12-04), never left-aligned. */
@@ -1776,7 +1871,7 @@ body.player-mode #multiview { top: 40px; }
 .card-b.has-epg { contain-intrinsic-size: auto 110px; }
 .hl-card { contain-intrinsic-size: auto 245px; }
 .event-row { content-visibility: auto; contain-intrinsic-size: auto 60px; }
-.score-row { content-visibility: auto; contain-intrinsic-size: auto 24px; }
+.score-row { content-visibility: auto; contain-intrinsic-size: auto 66px; }
 .iptv-row { content-visibility: auto; contain-intrinsic-size: auto 50px; }
 .iptv-cat { content-visibility: auto; contain-intrinsic-size: auto 22px; }
 .iptv-ep-row { content-visibility: auto; contain-intrinsic-size: auto 20px; }

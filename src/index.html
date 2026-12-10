@@ -240,18 +240,22 @@ window.__loadVendor = (function () {
 
     <!-- SCORES -->
     <section id="view-scores" class="view hidden">
-      <div class="filter-row">
-        <div class="seg" id="scoreSeg" role="tablist" aria-label="Sport">
-          <button class="seg-btn active" data-sport="football" type="button">Football</button>
-          <button class="seg-btn" data-sport="cricket" type="button">Cricket</button>
-          <button class="seg-btn" data-sport="other" type="button">Other</button>
-        </div>
+      <!-- Scores A (Android parity): date strip -3..+7 (real ESPN
+           dates) + filter chips over league-grouped score cards.
+           Source-independent: same in VertexTV and Durbar Sportz. -->
+      <div id="scoreDateStrip" class="score-date-strip" role="tablist" aria-label="Date"></div>
+      <div id="scoreChips" class="score-chips" role="tablist" aria-label="Scores filter">
+        <button class="score-chip live on" data-score-filter="live" type="button"><span class="score-chip-dot"></span>Live</button>
+        <button class="score-chip" data-score-filter="all" type="button">All</button>
+        <button class="score-chip" data-score-filter="football" type="button">Football</button>
+        <button class="score-chip" data-score-filter="cricket" type="button">Cricket</button>
+        <button class="score-chip" data-score-filter="favourites" type="button">Favourites</button>
       </div>
       <p id="scoreStatus" class="status">Loading scores…</p>
       <div id="scoreLoading" class="skel-list" aria-label="Loading scores"></div>
       <div id="scoreError" class="error hidden"></div>
       <div id="scoreList" class="score-list"></div>
-      <p id="scoreEmpty" class="muted empty hidden">No scores for this sport right now.</p>
+      <p id="scoreEmpty" class="muted empty hidden">No scores right now.</p>
     </section>
 
     <!-- IPTV (v0.3.3): the user's own M3U / Xtream Codes playlists.
@@ -657,7 +661,7 @@ window.__loadVendor = (function () {
     <video id="video" playsinline></video>
 
     <!-- In-player top bar (AniStation .p-top): back chevron, stacked
-         title + sub, Multi-view, PiP, settings gear. NO brand here — the
+         title + sub, Multi-view, settings gear. NO brand here — the
          logo + VertexTV name live only in the app title bar above
          (user order 2026-12-04; in fullscreen that bar hides, so no
          brand shows in the fullscreen player either). NO window
@@ -670,11 +674,11 @@ window.__loadVendor = (function () {
         <div class="p-title-row"><div class="p-title" id="p-title"></div><span id="p-live" class="live-badge" hidden>LIVE</span></div>
         <div class="p-sub" id="p-sub"></div>
       </div>
-      <!-- Multi-view entry: FULLSCREEN player only (user order
-           2026-12-09) — hidden windowed and in mini, shown by
-           player.js _applyAspect() when fullscreen starts. -->
-      <button id="p-multiview" class="p-btn hidden" type="button" aria-label="Multi-view" title="Multi-view"></button>
-      <button id="p-pip-top" class="p-btn" type="button" aria-label="Picture in picture"></button>
+      <!-- Multi-view entry: top row beside settings, visible in the
+           windowed AND fullscreen player (user order 2026-12-10;
+           supersedes fullscreen-only 2026-12-09). Hidden only in
+           mini, where the whole top chrome is hidden anyway. -->
+      <button id="p-multiview" class="p-btn" type="button" aria-label="Multi-view" title="Multi-view"></button>
       <button id="p-settings-top" class="p-btn" type="button" aria-label="Playback settings"></button>
     </div>
 
@@ -711,7 +715,7 @@ window.__loadVendor = (function () {
          current / duration label + full-width track (kept VISIBLE
          for live matches with a LIVE label; the track is just not
          seekable there) — then the controls row in AniStation order:
-         play, mute, always-visible volume slider, spacer, PiP, Mini,
+         play, mute, always-visible volume slider, spacer, Mini (PiP glyph),
          aspect pill (fullscreen only), fullscreen. No ±10s buttons
          (seek is double-click sides / arrow keys), no glass pill. -->
     <div class="p-chrome p-bottom">
@@ -724,7 +728,6 @@ window.__loadVendor = (function () {
         <button id="p-mute" class="p-btn" type="button" aria-label="Mute"></button>
         <input id="p-vol" class="p-vol" type="range" min="0" max="100" value="100" aria-label="Volume">
         <span class="spacer"></span>
-        <button id="p-pip" class="p-btn" type="button" aria-label="Picture in picture"></button>
         <button id="p-mini" class="p-btn" type="button" aria-label="Mini player" title="Mini player"></button>
         <!-- Aspect ratio pill (AniStation): text label, fullscreen only,
              hidden windowed by applyAspect(). -->

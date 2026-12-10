@@ -151,6 +151,43 @@ function mockInvoke(cmd, args) {
         { id: 'hl1', title: 'Real Madrid 3–1 Barcelona — Highlights', team1: { name: 'Real Madrid' }, team2: { name: 'Barcelona' }, tournament: { name: 'LaLiga' }, date: '2026-12-02' },
         { id: 'hl2', title: 'India vs Australia — 2nd Innings Highlights', team1: { name: 'India' }, team2: { name: 'Australia' }, tournament: { name: 'ICC World Cup' }, date: '2026-12-01' },
       ]);
+    case 'get_espn_scores_cached': {
+      // Distinct stale rows so the harness can prove cached ESPN
+      // shows only after ESPN fresh AND Vertex both fail.
+      return Promise.resolve([{
+        teams: { home: { name: 'Cached United', shortName: 'CAC', logo: '' },
+                 away: { name: 'Cached City', shortName: 'CTY', logo: '' } },
+        goals: { home: 1, away: 0 },
+        league: { name: 'Premier League', country: 'ENG', round: '' },
+        status: { short: '2H', long: "67'", elapsed: 67 },
+        kickoff: '',
+      }]);
+    }
+    case 'get_espn_scores': {
+      // Harness fixture in the normalized ESPN shape (Rust
+      // espn.rs). ?mockEspnFail=1 exercises the fallback order
+      // (today: Vertex before cached ESPN);
+      // window.__mockEspnScores (real fetched ESPN rows injected
+      // by the screenshot harness) wins over the fixture.
+      if (new URLSearchParams(location.search).get('mockEspnFail') === '1') {
+        return Promise.reject(new Error('ESPN unavailable'));
+      }
+      if (Array.isArray(window.__mockEspnScores)) {
+        return Promise.resolve(window.__mockEspnScores);
+      }
+      const fm = (h, hs, a, as, gh, ga, league, country, short, long, elapsed) => ({
+        teams: { home: { name: h, shortName: hs, logo: '' },
+                 away: { name: a, shortName: as, logo: '' } },
+        goals: { home: gh, away: ga },
+        league: { name: league, country, round: '' },
+        status: { short, long, elapsed }, kickoff: '',
+      });
+      return Promise.resolve([
+        fm('Real Madrid', 'RMA', 'Barcelona', 'BAR', 2, 1, 'Champions League', 'INT', '2H', "67'", 67),
+        fm('Liverpool', 'LIV', 'Manchester City', 'MCI', 2, 2, 'Premier League', 'ENG', 'HT', 'Halftime', 45),
+        fm('Bayern Munich', 'BAY', 'Borussia Dortmund', 'BVB', null, null, 'Bundesliga', 'GER', 'NS', 'Not Started', null),
+      ]);
+    }
     case 'get_scores': {
       const sport = (args && args.sport) || 'football';
       if (sport === 'cricket') {
@@ -159,9 +196,28 @@ function mockInvoke(cmd, args) {
         ]);
       }
       if (sport === 'other') return Promise.resolve([]);
+      // ?mockVertexScoresFail=1: Vertex football feed down, so
+      // with mockEspnFail the cached-ESPN last resort must show.
+      if (new URLSearchParams(location.search).get('mockVertexScoresFail') === '1') {
+        return Promise.reject(new Error('Vertex scores unavailable'));
+      }
+      // API-Sports shape (the real feed shape) so the Scores A
+      // league/status/Watch-join paths run in the harness. The
+      // empty-name row exercises the skip-empty-card guard.
+      const sc = (h, a, gh, ga, league, country, round, short, long, elapsed) => ({
+        teams: { home: { name: h }, away: { name: a } },
+        goals: { home: gh, away: ga },
+        league: { name: league, country, round },
+        status: { short, long, elapsed },
+      });
       return Promise.resolve([
-        { team1: { name: 'Real Madrid' }, team2: { name: 'Barcelona' }, score1: '3', score2: '1', status: 'FT', tournament: { name: 'LaLiga' } },
-        { team1: { name: 'Liverpool' }, team2: { name: 'Arsenal' }, score1: '2', score2: '2', status: "78'", tournament: { name: 'Premier League' } },
+        sc('Real Madrid', 'Barcelona', 2, 1, 'Champions League', 'Europe', 'League Phase', '2H', 'Second Half', 67),
+        sc('Arsenal', 'Chelsea', 1, 1, 'Champions League', 'Europe', 'League Phase', '2H', 'Second Half', 54),
+        sc('Liverpool', 'Man City', 2, 2, 'Premier League', 'England', 'Matchday 15', 'HT', 'Halftime', 45),
+        sc('Hang Yuen', 'Taipower', 2, 1, 'Taiwan Football Premier League', 'Taiwan', 'Regular Season - 4', 'FT', 'Match Finished', 90),
+        sc('PSIM Yogyakarta', 'PSS Sleman', 1, 0, 'Liga 1', 'Indonesia', 'Regular Season - 13', 'HT', 'Halftime', 45),
+        sc('', '', null, null, 'Emperor Cup', 'Japan', 'Round of 16', 'NS', 'Not Started', null),
+        sc('Bayern Munich', 'Dortmund', null, null, 'Bundesliga', 'Germany', 'Matchday 14', 'NS', 'Not Started', null),
       ]);
     }
     case 'get_config':
@@ -416,7 +472,8 @@ const els = {
   hlGrid: $('hlGrid'),
   hlEmpty: $('hlEmpty'),
   // scores
-  scoreSeg: $('scoreSeg'),
+  scoreDateStrip: $('scoreDateStrip'),
+  scoreChips: $('scoreChips'),
   scoreStatus: $('scoreStatus'),
   scoreLoading: $('scoreLoading'),
   scoreError: $('scoreError'),
@@ -535,10 +592,14 @@ const state = {
   channelCategories: [],
   channelCategory: 'all',
   highlights: [],
-  scoresCache: {},
+  scoresData: null, // [{sport, m}] unified Scores list (ESPN football + Vertex cricket/other)
+  scoresLoadedAt: 0,
+  scoresSource: '', // espn | vertex | espn-cache (football origin, status line)
+  scoreFilter: 'live', // live | all | football | cricket | favourites (Android Scores A)
+  scoreDateOffset: 0, // -3..+7 date strip; 0 = today
+  scoresCap: 60,
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
-  scoreSport: 'football',
   version: '0.4.22',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
@@ -659,9 +720,9 @@ function syncSourceUi() {
       item.setAttribute('aria-checked', String(active));
     });
   }
-  // Highlights has no Durbar data: hide it there. Scores always
-  // reads the VertexTV feed (Android parity), so it stays visible
-  // in both sources.
+  // Highlights has no Durbar data: hide it there. Scores is
+  // source-independent (ESPN football + Vertex cricket, Android
+  // parity), so it stays visible in both sources.
   const durbar = state.source === 'durbar';
   els.sideTabs.forEach((b) => {
     if (b.dataset.tab === 'highlights') {
@@ -705,7 +766,8 @@ function clearSourceCaches() {
   state.channels = [];
   state.channelCategories = [];
   state.highlights = [];
-  // scoresCache survives: Scores is always the VertexTV feed.
+  // Scores data survives: Scores is source-independent (ESPN
+  // football + Vertex cricket, same in both sources).
   state.heroScores = {};
   state.rowScoreIndex = {};
   state.loaded.home = false;
@@ -748,11 +810,8 @@ function clearSourceCaches() {
   state.sportFilter = 'all';
   state.channelCategory = 'all';
   state.hlShown = 400;
-  state.scoreSport = 'football';
-  if (els.scoreSeg) {
-    els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) =>
-      x.classList.toggle('active', x.dataset.sport === 'football'));
-  }
+  // Scores filter/date are source-independent too: a source
+  // switch never resets the Scores page the user is looking at.
   state.homeQuery = '';
   state.channelQuery = '';
   state.hlQuery = '';
@@ -774,7 +833,6 @@ function clearSourceCaches() {
   els.eventList.innerHTML = '';
   els.channelGrid.innerHTML = '';
   els.hlGrid.innerHTML = '';
-  els.scoreList.innerHTML = '';
   els.homeError.classList.add('hidden');
   els.channelError.classList.add('hidden');
   els.hlError.classList.add('hidden');
@@ -791,7 +849,7 @@ function clearSourceCaches() {
   const player = navStack.find((e) => e.kind === 'player');
   const playerWasCurrent = !!player && navStack[navIdx] === player;
   const landing = (state.source === 'durbar'
-    && (state.tab === 'highlights' || state.tab === 'scores')) ? 'home' : state.tab;
+    && state.tab === 'highlights') ? 'home' : state.tab;
   navStack.length = 0;
   navStack.push(viewEntry(landing));
   if (player) navStack.push(player);
@@ -809,7 +867,7 @@ function switchSource(next) {
   clearSourceCaches();
   toast(`Source: ${sourceName()}`);
   // Highlights does not exist in Durbar Sportz: land on Home.
-  // Scores stays (always VertexTV feed).
+  // Scores stays (source-independent ESPN/Vertex scores).
   if (next === 'durbar' && state.tab === 'highlights') {
     goTab('home'); // loads the new source's events on entry
     return true;
@@ -3128,7 +3186,7 @@ function highlightsRenderKey() {
   return [state.dataVersion.highlights, state.hlQuery, state.hlShown].join('|');
 }
 function scoresRenderKey() {
-  return [state.dataVersion.scores, state.scoreSport].join('|');
+  return [state.dataVersion.scores, state.scoreFilter, state.scoreDateOffset].join('|');
 }
 // Re-render without the staggered group/card enter effect, keeping
 // the scroll offset the user is looking at.
@@ -3219,7 +3277,7 @@ function snapshotUi(tab) {
     case 'highlights':
       return { query: state.hlQuery };
     case 'scores':
-      return { sport: state.scoreSport };
+      return { filter: state.scoreFilter, dateOffset: state.scoreDateOffset };
     case 'iptv':
       return {
         kind: state.iptv.kind, query: state.iptv.query,
@@ -3266,11 +3324,9 @@ function restoreUi(tab, ui) {
     state.hlShown = 400;
     setPageSearchValue(els.hlSearch, els.hlSearchClear, state.hlQuery);
   } else if (tab === 'scores') {
-    if (ui.sport) {
-      state.scoreSport = ui.sport;
-      els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) =>
-        x.classList.toggle('active', x.dataset.sport === ui.sport));
-    }
+    if (ui.filter) state.scoreFilter = ui.filter;
+    if (ui.dateOffset != null) state.scoreDateOffset = ui.dateOffset;
+    syncScoreControls();
   } else if (tab === 'iptv') {
     if (ui.kind) state.iptv.kind = ui.kind;
     state.iptv.query = ui.query || '';
@@ -4413,11 +4469,12 @@ function optionScore(o) {
   return o.latencyMs * f;
 }
 
-function buildEventOptions(ev) {
+function buildEventOptions(ev, srcOverride) {
   // Capture the source at build time: a queued multi-view tile or
   // mini player must still resolve against its own source after
-  // the user switches.
-  const src = state.source;
+  // the user switches. srcOverride is the Scores Watch join: the
+  // event comes from the VertexTV live pool even in Durbar source.
+  const src = srcOverride || state.source;
   const streams = Array.isArray(ev.streams) ? ev.streams : [];
   return streams.map((s, i) => ({
     label: s.title || ('Stream ' + (i + 1)),
@@ -4724,7 +4781,7 @@ window.__mvPlaySingle = (item, opts) => {
   if (opts && opts.mini) enterMiniPlayer();
 };
 
-async function playEventFastest(ev) {
+async function playEventFastest(ev, srcOverride) {
   const streams = Array.isArray(ev.streams) ? ev.streams : [];
   if (!streams.length) {
     toast('No streams listed for this match yet.');
@@ -4740,9 +4797,10 @@ async function playEventFastest(ev) {
     toast('No playable streams listed for this match yet.');
     return;
   }
-  const hit = prefetchCache[ev.id];
+  const hit = (!srcOverride || srcOverride === state.source)
+    ? prefetchCache[ev.id] : null;
   const fresh = hit && Date.now() - hit.at < 60000;
-  const options = fresh ? hit.options : buildEventOptions(ev);
+  const options = fresh ? hit.options : buildEventOptions(ev, srcOverride);
   const raceP = fresh ? hit.promise : raceStreams(options);
   await playOptions(options, playCtx, raceP);
 }
@@ -5198,87 +5256,453 @@ function scoreFields(m) {
   return { t1, t2, s1, s2, scoreText, status, tourn: tournName + (round ? ' · ' + round : '') };
 }
 
+// Scores A (Android parity, user pick 2026-12-09; ESPN port
+// 2026-12-10): date strip -3..+7 with real dates, filter chips
+// (Live default / All / Football / Cricket / Favourites),
+// league-grouped score rows with crest logos and live minute.
+// Source-independent: identical in VertexTV and Durbar Sportz;
+// the source chip is never consulted. Football comes direct
+// from the ESPN scoreboard API via Rust (35 curated leagues).
+// Fallback order (user 2026-12-10): today = ESPN fresh ->
+// Vertex scores feed -> cached ESPN only if both fail (stale
+// ESPN never shadows Vertex); other dates = ESPN fresh -> that
+// date's cache, honest empty (Vertex feed is today-only).
+// FotMob is gated (401 signed token, not forged — fotmob.rs
+// stays dormant). Cricket/other keep the existing Vertex feed.
+function scoresDateKey(offset) {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return '' + d.getFullYear() + mm + dd;
+}
+function scoreClassify(m) {
+  const st = m.status && typeof m.status === 'object' ? m.status : {};
+  const short = String(st.short || '').toUpperCase();
+  const long = String(st.long || (typeof m.status === 'string' ? m.status : '') || '');
+  const elapsed = st.elapsed != null ? st.elapsed : null;
+  const clock = elapsed != null ? elapsed + "'"
+    : ((long.match(/(\d+)'/) || [])[0] || '');
+  const low = long.toLowerCase();
+  if (short === 'HT' || low.indexOf('halftime') >= 0 || low.indexOf('half time') >= 0)
+    return { kind: 'ht', label: 'Halftime' + (clock ? ' · ' + clock : '') };
+  if (['FT', 'AET', 'PEN', 'AWD', 'WO'].indexOf(short) >= 0
+      || low.indexOf('finished') >= 0 || low === 'ft')
+    return { kind: 'ft', label: 'FT' + (clock ? ' · ' + clock : '') };
+  if (['NS', 'TBD', 'PST', 'CANC', 'SUSP', 'INT', 'ABD'].indexOf(short) >= 0
+      || low.indexOf('not started') >= 0 || low.indexOf('postponed') >= 0) {
+    let ko = '';
+    if (m.kickoff) {
+      const kd = new Date(m.kickoff);
+      if (!isNaN(kd)) ko = ' · ' + kd.toLocaleTimeString([], {
+        hour: 'numeric', minute: '2-digit' });
+    }
+    return { kind: 'ns', label: (short === 'PST' || low.indexOf('postponed') >= 0
+      ? 'Postponed' : 'Not Started') + ko };
+  }
+  if (['1H', '2H', 'ET', 'BT', 'P', 'LIVE'].indexOf(short) >= 0
+      || low === 'live' || /^\d+'$/.test(long.trim())
+      || low.indexOf('first half') >= 0 || low.indexOf('second half') >= 0
+      || low.indexOf('in progress') >= 0 || low.indexOf('extra time') >= 0)
+    return { kind: 'live', label: 'LIVE' + (clock ? ' · ' + clock : '') };
+  return { kind: 'other', label: long || short || '' };
+}
+function scoreLeague(m) {
+  let lg = m.league || m.tournament || {};
+  if (typeof lg === 'string') lg = { name: lg };
+  return { name: lg.name || 'Other', country: lg.country || '',
+    round: lg.round || '' };
+}
+function scoreLeagueBadge(name, country) {
+  const n = String(name || '').toLowerCase();
+  if (n.indexOf('champions league') >= 0) return 'UCL';
+  if (n === 'premier league'
+      || (n.indexOf('premier league') >= 0 && country === 'England')) return 'PL';
+  if (n.indexOf('la liga') >= 0 || n.indexOf('laliga') >= 0) return 'LL';
+  if (n.indexOf('serie a') >= 0) return 'SA';
+  if (n.indexOf('bundesliga') >= 0) return 'BL';
+  if (n.indexOf('ligue 1') >= 0) return 'L1';
+  if (n.indexOf('europa league') >= 0) return 'UEL';
+  if (n.indexOf('world cup') >= 0) return 'WC';
+  const words = String(name || '?').split(/\s+/).filter(Boolean);
+  return words.slice(0, 3).map((w) => w[0]).join('').toUpperCase() || '?';
+}
+function scoreCrestText(name) {
+  const words = String(name || '?').split(/\s+/).filter(Boolean);
+  if (!words.length) return '?';
+  if (words[0].length >= 3) return words[0].slice(0, 3).toUpperCase();
+  return words.slice(0, 3).map((w) => w[0]).join('').toUpperCase();
+}
+function scoreNum(s) {
+  const m = String(s == null ? '' : s).match(/-?\d+(\.\d+)?/);
+  return m ? parseFloat(m[0]) : null;
+}
+// Watch join pool: VertexTV live events only — never the Durbar
+// list on screen. In VertexTV source that is state.events.live;
+// in Durbar it is fetched source-pinned and cached 60 s, so the
+// Scores page (and its Watch buttons) behave identically in
+// both sources and resolve against VertexTV.
+let vertexLivePool = [];
+let vertexLivePoolAt = 0;
+let vertexLivePoolFlight = null;
+function refreshVertexLivePool(force) {
+  if (state.source !== 'durbar' && (state.events.live || []).length) {
+    vertexLivePool = state.events.live;
+    vertexLivePoolAt = Date.now();
+    return Promise.resolve(vertexLivePool);
+  }
+  // Durbar source, or cold entry straight to Scores before Home
+  // loaded: fetch the VertexTV live pool source-pinned.
+  if (!force && vertexLivePoolAt && Date.now() - vertexLivePoolAt < 60000) {
+    return Promise.resolve(vertexLivePool);
+  }
+  if (vertexLivePoolFlight) return vertexLivePoolFlight;
+  vertexLivePoolFlight = invoke('get_live_events', { force: !!force, source: 'vertex' })
+    .then((res) => {
+      vertexLivePool = asArray(res && res.live);
+      vertexLivePoolAt = Date.now();
+      if (state.tab === 'scores' && state.scoresData) renderScores();
+      return vertexLivePool;
+    })
+    .catch(() => vertexLivePool) // Watch just stays absent
+    .finally(() => { vertexLivePoolFlight = null; });
+  return vertexLivePoolFlight;
+}
+function watchEventFor(t1, t2, aliases1, aliases2) {
+  // Exact, fuzzy, and ESPN shortName/altName alias (RMA/ARS) joins.
+  const live = vertexLivePool || [];
+  const alias = (v) => (Array.isArray(v) ? v : [v]).map(normName).filter(Boolean);
+  const namesA = [normName(t1)].concat(alias(aliases1)).filter(Boolean);
+  const namesB = [normName(t2)].concat(alias(aliases2)).filter(Boolean);
+  if (!namesA.length || !namesB.length) return null;
+  const matchName = (pool, x) => pool.some((a) => a === x
+    || (a.length >= 4 && x.length >= 4
+      && (x.indexOf(a) >= 0 || a.indexOf(x) >= 0)));
+  for (const ev of live) {
+    if (!ev.streams || !ev.streams.length) continue;
+    const x = normName(ev.team1 && ev.team1.name);
+    const y = normName(ev.team2 && ev.team2.name);
+    if ((matchName(namesA, x) && matchName(namesB, y))
+        || (matchName(namesA, y) && matchName(namesB, x))) return ev;
+  }
+  return null;
+}
+function buildScoreDateStrip() {
+  const strip = els.scoreDateStrip;
+  if (!strip || strip.children.length) return;
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  for (let offset = -3; offset <= 7; offset++) {
+    const date = new Date();
+    date.setDate(date.getDate() + offset);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'score-date';
+    b.dataset.dateOffset = offset;
+    b.setAttribute('role', 'tab');
+    b.innerHTML = '<span>' + (offset === 0 ? 'Today' : days[date.getDay()])
+      + '</span><b>' + date.getDate() + '</b>';
+    b.addEventListener('click', () => {
+      if (state.scoreDateOffset === offset) return;
+      state.scoreDateOffset = offset;
+      state.scoresCap = 60;
+      syncScoreControls();
+      loadScores(true);
+      scheduleNavReplace();
+    });
+    strip.appendChild(b);
+  }
+  // Keep Today in view in the -3..+7 strip.
+  requestAnimationFrame(() => {
+    const today = strip.querySelector('[data-date-offset="0"]');
+    if (today) strip.scrollLeft = Math.max(0,
+      today.offsetLeft - strip.clientWidth / 2 + today.clientWidth / 2);
+  });
+}
+function syncScoreControls() {
+  buildScoreDateStrip();
+  if (els.scoreDateStrip) {
+    els.scoreDateStrip.querySelectorAll('.score-date').forEach((x) => {
+      const on = Number(x.dataset.dateOffset) === state.scoreDateOffset;
+      x.classList.toggle('on', on);
+      x.setAttribute('aria-selected', String(on));
+    });
+  }
+  if (els.scoreChips) {
+    els.scoreChips.querySelectorAll('.score-chip').forEach((c) => {
+      const on = c.dataset.scoreFilter === state.scoreFilter;
+      c.classList.toggle('on', on);
+      c.setAttribute('aria-selected', String(on));
+    });
+  }
+}
+function scoreCrestHtml(name, logo) {
+  return '<span class="score-crest" style="background:hsl(' + crestHue(name)
+    + ',55%,38%)">' + (logo
+      ? '<img src="' + esc(logo) + '" alt="" loading="lazy" decoding="async" '
+        + 'onerror="this.remove()">'
+      : '') + '<span>' + esc(scoreCrestText(name)) + '</span></span>';
+}
 function renderScores() {
   clearNoAnim(els.scoreList);
-  const list = state.scoresCache[state.scoreSport] || [];
-  els.scoreEmpty.classList.toggle('hidden', list.length > 0);
-  els.scoreList.innerHTML = '';
-  const frag = document.createDocumentFragment();
-  // Scores-A league grouping (Android parity): group by tournament,
-  // first-seen order, header row per league.
-  const groups = new Map();
-  list.forEach((m) => {
-    const f = scoreFields(m);
-    const key = f.tourn || 'Other';
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(f);
+  const data = state.scoresData || [];
+  const favNorm = followedTeams.map(normName);
+  const items = [];
+  data.forEach((entry) => {
+    const f = scoreFields(entry.m);
+    // scoreFields falls back to the team object when name is '';
+    // coerce so empty team-name rows are really skipped.
+    f.t1 = typeof f.t1 === 'string' ? f.t1.trim() : '';
+    f.t2 = typeof f.t2 === 'string' ? f.t2.trim() : '';
+    if (!f.t1 || !f.t2) return;
+    const cls = scoreClassify(entry.m);
+    if (state.scoreFilter === 'live' && cls.kind !== 'live' && cls.kind !== 'ht') return;
+    if ((state.scoreFilter === 'football' || state.scoreFilter === 'cricket')
+        && entry.sport !== state.scoreFilter) return;
+    if (state.scoreFilter === 'favourites'
+        && favNorm.indexOf(normName(f.t1)) < 0
+        && favNorm.indexOf(normName(f.t2)) < 0) return;
+    items.push({ sport: entry.sport, m: entry.m, f, cls,
+      league: scoreLeague(entry.m) });
   });
-  groups.forEach((rows, league) => {
-    const head = document.createElement('div');
-    head.className = 'score-group-head';
-    head.textContent = league;
-    frag.appendChild(head);
-    rows.forEach((f) => {
-    const row = document.createElement('div');
-    row.className = 'score-row';
-    const score = f.scoreText && typeof f.scoreText === 'string'
-      ? `<span class="score-text">${esc(f.scoreText)}</span>`
-      : `<span class="score-num"><b>${esc(f.s1 || '–')}</b><span class="score-sep">–</span><b>${esc(f.s2 || '–')}</b></span>`;
-    row.innerHTML = `
-      <span class="score-teams"><span class="team-name">${esc(f.t1)}</span><span class="ev-vs">vs</span><span class="team-name">${esc(f.t2)}</span></span>
-      ${score}
-      <span class="score-meta">${f.tourn ? `<span class="badge">${esc(f.tourn)}</span>` : ''}${f.status ? `<span class="score-status">${esc(f.status)}</span>` : ''}</span>`;
-    frag.appendChild(row);
+  const groups = [];
+  const byKey = {};
+  items.forEach((it) => {
+    const key = it.sport + '|' + it.league.name + '|' + it.league.country;
+    if (!byKey[key]) {
+      byKey[key] = { league: it.league, items: [], live: 0 };
+      groups.push(byKey[key]);
+    }
+    byKey[key].items.push(it);
+    if (it.cls.kind === 'live' || it.cls.kind === 'ht') byKey[key].live++;
+  });
+  groups.forEach((g) => {
+    g.items.sort((a, b) => {
+      const rank = { live: 0, ht: 1, ns: 2, other: 3, ft: 4 };
+      return rank[a.cls.kind] - rank[b.cls.kind];
     });
   });
+  groups.sort((a, b) => {
+    const ra = leagueRank(a.league.name);
+    const rb = leagueRank(b.league.name);
+    if (ra !== rb) return ra - rb;
+    if (a.live !== b.live) return b.live - a.live;
+    return a.league.name.localeCompare(b.league.name);
+  });
+  els.scoreList.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  let shown = 0;
+  const total = items.length;
+  groups.forEach((g) => {
+    if (shown >= state.scoresCap) return;
+    const sec = document.createElement('div');
+    sec.className = 'score-group';
+    sec.innerHTML = '<div class="score-group-head">'
+      + '<span class="score-league-badge" style="background:hsl('
+      + crestHue(g.league.name) + ',45%,30%)">'
+      + esc(scoreLeagueBadge(g.league.name, g.league.country))
+      + '</span><span class="score-league-name">' + esc(g.league.name) + '</span>'
+      + (g.league.country
+        ? '<span class="score-league-country">· ' + esc(g.league.country) + '</span>' : '')
+      + '</div>';
+    g.items.forEach((it) => {
+      if (shown >= state.scoresCap) return;
+      shown++;
+      sec.appendChild(scoreRow(it));
+    });
+    frag.appendChild(sec);
+  });
+  if (!total) {
+    const empty = document.createElement('div');
+    empty.className = 'score-empty';
+    empty.innerHTML = '<p>' + (state.scoreFilter === 'live'
+      ? 'No live scores right now.'
+      : state.scoreFilter === 'favourites'
+        ? 'No scores for your favourite teams right now.'
+        : 'No scores right now.') + '</p>'
+      + (state.scoreFilter === 'live'
+        ? '<button type="button" class="score-showall">Show all scores</button>' : '');
+    const showAll = empty.querySelector('.score-showall');
+    if (showAll) showAll.addEventListener('click', () => {
+      state.scoreFilter = 'all';
+      state.scoresCap = 60;
+      syncScoreControls();
+      renderScores();
+    });
+    frag.appendChild(empty);
+  } else if (total > shown) {
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'score-more';
+    more.textContent = 'Show more (' + (total - shown) + ' more)';
+    more.addEventListener('click', () => {
+      state.scoresCap += 60;
+      renderScores();
+    });
+    frag.appendChild(more);
+  }
   els.scoreList.appendChild(frag);
+  els.scoreEmpty.classList.add('hidden');
   renderedKey.scores = scoresRenderKey();
 }
-
+function scoreRow(it) {
+  const f = it.f;
+  const teams = it.m.teams || {};
+  const logo1 = (teams.home && teams.home.logo) || '';
+  const logo2 = (teams.away && teams.away.logo) || '';
+  const n1 = scoreNum(f.s1), n2 = scoreNum(f.s2);
+  const win1 = n1 != null && n2 != null && n1 > n2;
+  const win2 = n1 != null && n2 != null && n2 > n1;
+  const num = (s, win) => '<span class="score-num' + (win ? ' win' : '') + '">'
+    + esc(s === '' || s == null ? '–' : s) + '</span>';
+  const row = document.createElement('div');
+  row.className = 'score-row';
+  row.innerHTML =
+    '<span class="score-teams">'
+    + scoreCrestHtml(f.t1, logo1)
+    + '<span class="team-name">' + esc(f.t1) + '</span>'
+    + (f.scoreText ? '' : num(f.s1, win1))
+    + '<span class="ev-vs">vs</span>'
+    + scoreCrestHtml(f.t2, logo2)
+    + '<span class="team-name">' + esc(f.t2) + '</span>'
+    + (f.scoreText ? '' : num(f.s2, win2))
+    + (f.scoreText ? '<span class="score-text">' + esc(f.scoreText) + '</span>' : '')
+    + '</span>'
+    + '<span class="score-meta"><span class="score-status ' + it.cls.kind + '">'
+    + (it.cls.kind === 'live' ? '<span class="score-chip-dot"></span>' : '')
+    + esc(it.cls.label) + '</span>'
+    + (it.league.round
+      ? '<span class="score-round">' + esc(it.league.round) + '</span>' : '')
+    + '</span>';
+  if (it.cls.kind === 'live' || it.cls.kind === 'ht') {
+    const ev = watchEventFor(f.t1, f.t2,
+      teams.home && [teams.home.shortName, teams.home.altName],
+      teams.away && [teams.away.shortName, teams.away.altName]);
+    if (ev) {
+      const watch = document.createElement('button');
+      watch.type = 'button';
+      watch.className = 'score-watch-btn';
+      watch.textContent = 'Watch';
+      watch.addEventListener('click', () => playEventFastest(ev, 'vertex'));
+      row.querySelector('.score-meta').appendChild(watch);
+    }
+  }
+  return row;
+}
+function scoresStatusLine() {
+  const n = (state.scoresData || []).length;
+  const origin = state.scoresSource === 'espn' ? 'ESPN'
+    : state.scoresSource === 'vertex' ? 'VertexTV feed'
+    : state.scoresSource === 'espn-cache' ? 'cached ESPN' : '';
+  const when = state.scoreDateOffset === 0 ? ''
+    : ' · ' + new Date(scoresDateKey(state.scoreDateOffset)
+        .replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'))
+        .toLocaleDateString([], { day: 'numeric', month: 'short' });
+  return n + ' score' + (n === 1 ? '' : 's')
+    + (origin ? ' · ' + origin : '') + when
+    + (MOCK ? ' · demo data (no desktop shell)' : '');
+}
 async function loadScores(force) {
-  // Scores always reads the VertexTV feed, even in Durbar source
-  // (Android parity) — no source guard here.
-  const sport = state.scoreSport;
-  if (!force && state.scoresCache[sport]) {
-    // Instant cached return; skip the rebuild when nothing moved.
+  syncScoreControls();
+  refreshVertexLivePool(force);
+  if (!force && state.scoresData
+      && Date.now() - state.scoresLoadedAt < 45000) {
     if (renderedKey.scores !== scoresRenderKey()) renderScores();
     return;
   }
-  const flightKey = 'scores:' + sport;
+  const offset = state.scoreDateOffset;
+  const flightKey = 'scores:' + offset;
   if (loadInFlight[flightKey]) return loadInFlight[flightKey];
-  const cached = !!(state.scoresCache[sport] && state.scoresCache[sport].length);
+  const cached = !!(state.scoresData && state.scoresData.length);
   if (!cached) {
     showSkeletons(els.scoreLoading, 6, 'skel-row');
     els.scoreStatus.textContent = 'Loading scores…';
   }
   els.scoreError.classList.add('hidden');
+  const vertexSport = async (sport) => {
+    try {
+      const res = await invoke('get_scores', { sport });
+      const list = Array.isArray(res) ? res
+        : (res && (res[sport] || res.matches)) || [];
+      return (Array.isArray(list) ? list : []).map((m) => ({ sport, m }));
+    } catch { return []; }
+  };
+  const espnRows = (list) => {
+    if (!Array.isArray(list)) throw new Error('empty');
+    return list.map((m) => ({ sport: 'football', m }));
+  };
   const run = (async () => {
-  try {
-    const res = await invoke('get_scores', { sport });
-    let list = asArray(res);
-    if (!list.length && res && typeof res === 'object' && !Array.isArray(res)) {
-      list = asArray(res[sport]) || asArray(res.matches) || [];
+    let football;
+    if (offset === 0) {
+      // Today: ESPN fresh (allowCache false, so Rust never
+      // serves stale rows here) -> Vertex feed -> cached ESPN
+      // as last resort only, so the page is never blank.
+      try {
+        const rows = espnRows(await invoke('get_espn_scores',
+          { date: scoresDateKey(0), allowCache: false }));
+        if (!rows.length) throw new Error('empty');
+        state.scoresSource = 'espn';
+        football = rows;
+      } catch {
+        football = await vertexSport('football');
+        if (football.length) {
+          state.scoresSource = 'vertex';
+        } else {
+          try {
+            football = espnRows(await invoke('get_espn_scores_cached',
+              { date: scoresDateKey(0) }));
+            state.scoresSource = 'espn-cache';
+          } catch { football = []; }
+        }
+      }
+    } else {
+      // Other dates: ESPN fresh -> that date's cache (Rust).
+      // Vertex is today-only, so a total miss is an honest
+      // empty state on the selected date, no bounce to today.
+      try {
+        football = espnRows(await invoke('get_espn_scores',
+          { date: scoresDateKey(offset), allowCache: true }));
+        state.scoresSource = 'espn';
+      } catch {
+        state.scoresSource = 'espn-cache';
+        football = [];
+      }
     }
-    state.scoresCache[sport] = list;
-      els.scoreLoading.classList.add('hidden');
-    if (cached) renderQuiet(els.scoreList, renderScores);
-    else renderScores();
-    els.scoreStatus.textContent = `${list.length} ${sport} score${list.length === 1 ? '' : 's'}${MOCK ? ' · demo data (no desktop shell)' : ''}`;
-  } catch (e) {
+    const others = offset === 0
+      ? await Promise.all([vertexSport('cricket'), vertexSport('other')])
+      : [[], []];
+    const data = football.concat(others[0], others[1]);
+    // A date change mid-load owns the page now; discard.
+    if (offset !== state.scoreDateOffset) return;
     els.scoreLoading.classList.add('hidden');
-    if (cached) {
-      toast('Could not refresh scores — showing the last loaded list.');
-      return;
+    // Last-good: an empty today refresh never blanks the page;
+    // an empty other date is honest, so it replaces the data
+    // instead of showing today's rows under that date.
+    if (data.length || !state.scoresData || offset !== 0) {
+      state.scoresData = data;
+      state.dataVersion.scores++;
     }
-    els.scoreError.innerHTML = `Could not load scores: ${esc(e && e.message ? e.message : e)}<br><button class="btn primary" id="btnRetryScores" type="button">Retry</button>`;
-    els.scoreError.classList.remove('hidden');
-    $('btnRetryScores').onclick = () => loadScores(true);
-    els.scoreStatus.textContent = 'Scores failed to load — check your connection and retry.';
-  }
+    state.scoresLoadedAt = Date.now();
+    if (cached && data.length) renderQuiet(els.scoreList, renderScores);
+    else renderScores();
+    els.scoreStatus.textContent = scoresStatusLine();
+    if (!state.scoresData.length && offset === 0) {
+      els.scoreError.innerHTML = 'Could not load scores — check your connection and retry.'
+        + '<br><button class="btn primary" id="btnRetryScores" type="button">Retry</button>';
+      els.scoreError.classList.remove('hidden');
+      $('btnRetryScores').onclick = () => loadScores(true);
+    }
   })();
   loadInFlight[flightKey] = run;
-  try { await run; } finally { if (loadInFlight[flightKey] === run) loadInFlight[flightKey] = null; }
+  try { await run; } finally {
+    if (loadInFlight[flightKey] === run) delete loadInFlight[flightKey];
+  }
 }
+// Poll live scores every 45 s while the Scores page is visible
+// (Android parity; the 90 s auto-refresh also revalidates).
+setInterval(() => {
+  if (state.tab !== 'scores' || document.hidden || isFullOpen()) return;
+  if (Date.now() - state.scoresLoadedAt >= 45000) loadScores(true);
+}, 15000);
 
 // --- IPTV (v0.3.3) ------------------------------------------------------------
 // The user's own M3U / Xtream Codes playlists. Playlists persist in
@@ -7043,12 +7467,17 @@ function applySettingsToPlayer() {
 
 els.sideTabs.forEach((b) => b.addEventListener('click', () => goTab(b.dataset.tab)));
 document.querySelectorAll('.side-match').forEach((b) => b.addEventListener('click', () => setStatusFilter(b.dataset.status)));
-els.scoreSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
-  state.scoreSport = b.dataset.sport;
-  els.scoreSeg.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
-  loadScores(false);
-  scheduleNavReplace();
-}));
+if (els.scoreChips) {
+  els.scoreChips.querySelectorAll('.score-chip').forEach((b) =>
+    b.addEventListener('click', () => {
+      state.scoreFilter = b.dataset.scoreFilter;
+      state.scoresCap = 60;
+      syncScoreControls();
+      renderScores();
+      scheduleNavReplace();
+    }));
+}
+syncScoreControls();
 // Home / Highlights page searches (created here — index.html ships
 // only Channels / IPTV): same shell, right of the chips/toolbar row.
 if (els.homeFilterRow && !$('homeSearch')) {

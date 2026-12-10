@@ -23,7 +23,7 @@
 //     only, centre double-click = fullscreen
 //   - A-key aspect-ratio cycling (fullscreen only, 16:10 first),
 //     video-element resizing per ratio (16:9 = contain, no scorebug
-//     crop), PiP, mini player (clean floating box: play/pause, title, expand,
+//     crop), mini player (clean floating box: play/pause, title, expand,
 //     close only — no seekbar/chrome; draggable, position remembered)
 //   - Deliberately NOT ported: subtitles/CC and skip intro/outro
 //     (sports streams carry neither), resume and auto-next (no
@@ -69,11 +69,9 @@
     chevronLeft: _svgStroke('<polyline points="15 18 9 12 15 6"/>'),
     chevronRight: _svgStroke('<polyline points="9 18 15 12 9 6"/>'),
     chevronDown: _svgStroke('<polyline points="6 9 12 15 18 9"/>'),
-    pip: _svgStroke('<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="8" height="5" rx="1" fill="currentColor" stroke="none"/>'),
-    // Mini keeps VertexTV's own pop-out glyph (AniStation reuses the PiP
-    // glyph for Mini, which would put two identical glyphs side by
-    // side in the top bar here) — restroked to 1.75 to match the set.
-    mini: _svgStroke('<path d="M4 4h8M4 4v8"/><rect x="12" y="12" width="8" height="8" rx="1.5"/>'),
+    // Mini player uses the picture-in-picture glyph (user order
+    // 2026-12-10): PiP itself is removed, mini is the one button.
+    mini: _svgStroke('<rect x="2" y="4" width="20" height="16" rx="2"/><rect x="12" y="12" width="8" height="5" rx="1" fill="currentColor" stroke="none"/>'),
     // Multi-view grid — same glyph app.js uses for card/row adds.
     multiview: _svgStroke('<rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/>'),
     close: _svgStroke('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'),
@@ -258,9 +256,9 @@
     error: $('playerError'), errTitle: $('errTitle'), errBody: $('errBody'), btnRetry: $('btnRetry'), btnSwitchServer: $('btnSwitchServer'), btnBackToList: $('btnBackToList'),
     back: $('p-back'), playBtn: $('p-play'),
     muteBtn: $('p-mute'), vol: $('p-vol'),
-    settingsBtn: $('p-settings-top'), pipTopBtn: $('p-pip-top'), fullBtn: $('p-full'),
+    settingsBtn: $('p-settings-top'), fullBtn: $('p-full'),
     aspectBtn: $('p-aspect'),
-    pipBtn: $('p-pip'), miniBtn: $('p-mini'), mvBtn: $('p-multiview'),
+    miniBtn: $('p-mini'), mvBtn: $('p-multiview'),
     seekRow: $('seekRow'), track: $('p-track'), fill: $('p-fill'), buffer: $('p-buffer'),
     thumb: $('p-thumb'), tip: $('p-tip'),
     time: $('p-time'),
@@ -436,12 +434,9 @@
       els.aspectBtn.textContent = r;
       els.aspectBtn.classList.toggle('hidden', !P._fsOn);
     }
-    // Multi-view entry is FULLSCREEN-player only (user order
-    // 2026-12-09): hidden in the windowed player and in mini
-    // (mini is never fullscreen), shown only while fullscreen.
-    // _applyAspect runs on open and on every fullscreen change,
-    // so this stays in sync with _fsOn.
-    if (els.mvBtn) els.mvBtn.classList.toggle('hidden', !P._fsOn || !!P.mini);
+    // Multi-view entry: top row beside settings, visible windowed
+    // AND fullscreen (user order 2026-12-10); hidden only in mini.
+    if (els.mvBtn) els.mvBtn.classList.toggle('hidden', !!P.mini);
   };
 
   P._cycleAspect = function () {
@@ -3497,11 +3492,9 @@
     els.playBtn.innerHTML = SVG.play;
     els.muteBtn.innerHTML = SVG.volume;
     els.settingsBtn.innerHTML = SVG.gear;
-    els.pipTopBtn.innerHTML = SVG.pip;
     els.fullBtn.innerHTML = SVG.fullscreen;
     els.aspectBtn.textContent = normAspect(P.aspectRatio);
     els.sheetClose.innerHTML = SVG.close;
-    els.pipBtn.innerHTML = SVG.pip;
     els.miniBtn.innerHTML = SVG.mini;
     if (els.mvBtn) els.mvBtn.innerHTML = SVG.multiview;
     if (els.miniPlay) els.miniPlay.innerHTML = SVG.pause;
@@ -3524,16 +3517,6 @@
     els.playBtn.onclick = () => P._toggle();
     els.fullBtn.onclick = () => P._toggleFullscreen();
     els.aspectBtn.onclick = () => P._cycleAspect();
-    // Picture-in-picture (AniStation): the real PiP window, toggled.
-    // Two buttons drive it — top bar and bottom bar — same handler.
-    const togglePip = async () => {
-      try {
-        if (document.pictureInPictureElement) await document.exitPictureInPicture();
-        else await els.video.requestPictureInPicture();
-      } catch { P._toast('Picture-in-picture unavailable'); }
-    };
-    els.pipBtn.onclick = togglePip;
-    els.pipTopBtn.onclick = togglePip;
     els.miniBtn.onclick = () => (P.mini ? P._exitMini() : P._enterMini());
     // Multi-view (top cluster, Sportzfy-style user order
     // 2026-12-09): ENTER multi-view directly — the current stream
@@ -3541,10 +3524,9 @@
     // element itself moves; see handoffToMultiView), beside an
     // empty + tile for adding live matches.
     if (els.mvBtn) els.mvBtn.onclick = () => {
-      // Fullscreen player only (user order 2026-12-09): no
-      // multi-view action from the windowed player or the mini
-      // player, even if a click somehow reaches the hidden button.
-      if (!P._fsOn || P.mini) return;
+      // Windowed and fullscreen both enter (user order
+      // 2026-12-10); mini never does.
+      if (P.mini) return;
       if (!window.MultiView || typeof window.MultiView.enterFromPlayer !== 'function') {
         P._toast('Multi-view is not available yet.');
         return;
@@ -3618,7 +3600,7 @@
     v.addEventListener('resize', () => P._paintQualityBadge());
     // Media keys: playback state follows the element itself, so every
     // route into playback (button, Space, click, autoplay, media
-    // key, PiP) stays in sync with the OS overlay.
+    // key) stays in sync with the OS overlay.
     v.addEventListener('play', () => P._mediaSyncState());
     v.addEventListener('pause', () => P._mediaSyncState());
     v.addEventListener('ended', () => P._mediaSyncState());
@@ -3658,7 +3640,7 @@
     els.root.addEventListener('click', (e) => {
       if (!P.menuOpen) return;
       if (els.sheet.contains(e.target) || els.sheetPop.contains(e.target)) return;
-      if (e.target.closest && e.target.closest('#p-settings-top, #p-pip-top, #p-multiview')) return;
+      if (e.target.closest && e.target.closest('#p-settings-top, #p-multiview')) return;
       e.stopPropagation();
       e.preventDefault();
       P.closeMenu();

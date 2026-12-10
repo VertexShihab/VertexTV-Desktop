@@ -399,6 +399,84 @@ pub async fn set_proxy_settings(
     Ok(())
 }
 
+/// Scrub anything URL-shaped out of an error message. Reqwest's
+/// Display embeds the full request URL, and request URLs in this
+/// app can carry Xtream credentials (query string), resolved-stream
+/// tokens (path/query) or proxy credentials (userinfo) — none of
+/// which may reach an error string, a log line or the frontend
+/// (the invariant in `main.rs`). A whitespace-delimited token
+/// containing `://` is replaced wholesale with `[url]` (keeping
+/// surrounding punctuation); a bare token carrying a query string
+/// (`player_api.php?username=…&password=…`) is truncated at the
+/// `?`. Hostnames in plain prose (e.g. a DNS failure naming the
+/// host) survive — a hostname alone is not a credential.
+pub(crate) fn scrub_urls(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            if token.contains("://") {
+                let lead: String = token
+                    .chars()
+                    .take_while(|c| "([{\"'".contains(*c))
+                    .collect();
+                let trail: String = token
+                    .chars()
+                    .rev()
+                    .take_while(|c| ")]}.,;:'\"".contains(*c))
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                format!("{lead}[url]{trail}")
+            } else if let Some(q) = token.find('?') {
+                if token[q..].contains('=') {
+                    format!("{}?[redacted]", &token[..q])
+                } else {
+                    token.to_string()
+                }
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Full diagnostic detail for a reqwest error: the top-level
+/// message plus every `source()` in the chain, URL-scrubbed.
+///
+/// Why: on the phone (v1.0.0) every request failed and the UI only
+/// showed reqwest's top-level "error sending request for url …",
+/// which does not say whether DNS, TCP connect or TLS verification
+/// failed — the actual cause lives in the source chain (e.g.
+/// "client error (Connect): invalid peer certificate:
+/// UnknownIssuer", or "failed to lookup address information").
+/// Feed/playlist URLs are public presets, but the scrub runs
+/// anyway so this is safe for Xtream/resolved-stream requests too.
+/// Output is length-capped so a pathological chain cannot flood
+/// the UI or a log.
+pub(crate) fn reqwest_error_detail(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |msg: String| {
+        let msg = scrub_urls(&msg);
+        if !msg.is_empty() && !parts.iter().any(|p| p == &msg) {
+            parts.push(msg);
+        }
+    };
+    push(e.to_string());
+    let mut source = e.source();
+    while let Some(err) = source {
+        push(err.to_string());
+        source = err.source();
+    }
+    let detail = parts.join(": ");
+    if detail.chars().count() > 600 {
+        detail.chars().take(600).collect::<String>() + "…"
+    } else {
+        detail
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Channel latency + stream health
 // ---------------------------------------------------------------------------

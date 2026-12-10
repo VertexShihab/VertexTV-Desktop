@@ -222,14 +222,22 @@ test('drag, hold and two-finger press do not toggle chrome', async () => {
   assert.equal(h.root.classList.contains('idle'), false, 'two-finger does not hide');
 });
 
-test('multi-view top / mini bottom swap: positions, labels, direct entry', async () => {
+test('multi-view top / mini bottom: positions, no PiP, windowed entry', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.html'), 'utf8');
   const top = html.slice(html.indexOf('p-top'), html.indexOf('p-bottom'));
   const bottom = html.slice(html.indexOf('p-bottom'), html.indexOf('p-mini-bar'));
   assert.match(top, /id="p-multiview"[^>]*aria-label="Multi-view"[^>]*title="Multi-view"/);
   assert.doesNotMatch(top, /id="p-mini"/);
   assert.match(bottom, /id="p-mini"[^>]*aria-label="Mini player"[^>]*title="Mini player"/);
-  assert.ok(bottom.indexOf('id="p-pip"') < bottom.indexOf('id="p-mini"'), 'mini in bottom-right cluster');
+  assert.doesNotMatch(html, /id="p-pip"|id="p-pip-top"|Picture in picture/, 'PiP removed entirely');
+  assert.equal((html.match(/id="p-mini"/g) || []).length, 1, 'exactly one mini player button');
+  assert.ok(top.indexOf('id="p-multiview"') < top.indexOf('id="p-settings-top"'),
+    'multi-view beside settings in top row');
+  const playerJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'player.js'), 'utf8');
+  assert.doesNotMatch(playerJs, /requestPictureInPicture|exitPictureInPicture|togglePip/,
+    'PiP function removed');
+  assert.match(playerJs, /mini: _svgStroke\('<rect x="2" y="4" width="20" height="16"/,
+    'mini button uses the PiP glyph');
   const h = loadPlayer();
   let entered = 0;
   h.sandbox.MultiView = { enterFromPlayer: () => { entered++; return true; } };
@@ -237,20 +245,20 @@ test('multi-view top / mini bottom swap: positions, labels, direct entry', async
     title: 'Team A vs Team B', sub: 'UEFA Champions League', streamIndex: 0,
     streams: [{ label: 'Server 1', resolve: async () => ({ proxy_url: 'x' }) }],
   };
-  // Fullscreen player only (user order 2026-12-09): windowed the
-  // button is hidden and clicking it does nothing.
+  // Windowed too (user order 2026-12-10): button visible and
+  // enters directly, no fullscreen needed.
   h.P._applyAspect();
-  assert.equal(h.els['p-multiview'].classList.contains('hidden'), true,
-    'multi-view button hidden in windowed player');
+  assert.equal(h.els['p-multiview'].classList.contains('hidden'), false,
+    'multi-view button shown in windowed player');
   h.els['p-multiview'].onclick();
-  assert.equal(entered, 0, 'no multi-view action from windowed player');
-  // Fullscreen: entry shows and enters directly (no queue).
+  assert.equal(entered, 1, 'windowed button enters multi-view directly (no queue)');
+  // Fullscreen: still shown, still enters.
   h.P._fsOn = true;
   h.P._applyAspect();
   assert.equal(h.els['p-multiview'].classList.contains('hidden'), false,
     'multi-view button shown in fullscreen player');
   h.els['p-multiview'].onclick();
-  assert.equal(entered, 1, 'fullscreen button enters multi-view directly (no queue)');
+  assert.equal(entered, 2, 'fullscreen button enters multi-view directly');
 });
 
 test('multi-view entry: none in mini player, no action there', () => {
@@ -274,12 +282,12 @@ test('multi-view entry: none in mini player, no action there', () => {
   const barStart = html.indexOf('id="p-mini-bar"');
   const bar = html.slice(barStart, html.indexOf('</div>', barStart));
   assert.doesNotMatch(bar, /multiview|multi-view/i, 'no multi-view in mini bar');
-  // Back to windowed full player: still no entry (fullscreen only).
+  // Back to windowed full player: entry returns (windowed allowed).
   h.P._exitMini();
-  assert.equal(h.els['p-multiview'].classList.contains('hidden'), true,
-    'multi-view button still hidden after leaving mini (windowed)');
+  assert.equal(h.els['p-multiview'].classList.contains('hidden'), false,
+    'multi-view button shown again after leaving mini (windowed)');
   h.els['p-multiview'].onclick();
-  assert.equal(entered, 0);
+  assert.equal(entered, 1);
 });
 
 test('clean mini: only play/title/expand/close, no seekbar or chrome', () => {

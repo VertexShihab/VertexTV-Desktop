@@ -119,12 +119,13 @@ test('source passed in every feed invoke', () => {
 });
 
 test('resolve closures capture source at build time', () => {
-  for (const fn of ['function buildEventOptions(ev)', 'function channelOptions(ch, feedSource)']) {
+  for (const fn of ['function buildEventOptions(ev, srcOverride)', 'function channelOptions(ch, feedSource)']) {
     const start = app.indexOf(fn);
     assert.ok(start >= 0, fn);
     const body = app.slice(start, start + 1400);
     const capture = Math.max(body.indexOf('const src = state.source;'),
-      body.indexOf('const src = feedSource || state.source;'));
+      body.indexOf('const src = feedSource || state.source;'),
+      body.indexOf('const src = srcOverride || state.source;'));
     const resolve = body.indexOf('resolve:');
     assert.ok(capture >= 0 && resolve > capture, fn + ' captures src before resolve');
   }
@@ -273,7 +274,6 @@ test('QA P1: switch resets scroll, status filter, nav history, filters', () => {
     "state.statusFilter = 'live'",
     "x.dataset.status === 'live'",
     'state.hlShown = 400',
-    "state.scoreSport = 'football'",
     'els.mainScroll.scrollTop = 0',
     'delete tabScroll[k]',
     'navStack.length = 0',
@@ -281,6 +281,9 @@ test('QA P1: switch resets scroll, status filter, nav history, filters', () => {
     'navSeq++',
     'syncNavButtons()',
   ]) assert.ok(clear.includes(frag), 'clearSourceCaches: ' + frag);
+  // Scores is source-independent (ESPN): filter/date survive a switch.
+  assert.ok(!clear.includes('state.scoreFilter ='), 'scores filter survives switch');
+  assert.ok(!clear.includes('state.scoreDateOffset ='), 'scores date survives switch');
 });
 
 test('QA P1: Durbar latency first pass caps smaller; menu focus returns', () => {
