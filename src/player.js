@@ -2153,7 +2153,8 @@
     }
     if (P.scrubbing) return;
     // One label, AniStation paintTime: `current / duration`. Live
-    // reads LIVE at the edge and the offset while timeshifted
+    // reads empty at the edge (the top LIVE pill is the only LIVE
+    // label — user order 2026-12-10) and the offset while timeshifted
     // behind it; the track is the DVR window (up to 5 minutes,
     // _dvrWindow) with the live position pinned at the far right,
     // so at live the thumb sits at 100% exactly as the old
@@ -2180,7 +2181,7 @@
           ratio = span > 0 ? Math.max(0, Math.min(1, (v.currentTime - win.start) / span)) : 0;
         }
       } else {
-        setText(els.time, 'LIVE');
+        setText(els.time, '');
       }
       setStyle(els.fill, 'width', (ratio * 100) + '%');
       setStyle(els.thumb, 'left', (ratio * 100) + '%');
@@ -3367,7 +3368,7 @@
       // must not stay painted over the new one. Pin at the live
       // edge, disabled, until the new stream's own window is
       // measured on its first paints (timeupdate / watchdog).
-      els.time.textContent = 'LIVE';
+      els.time.textContent = ''; // top pill is the only LIVE label
       els.fill.style.width = '100%';
       els.thumb.style.left = '100%';
         P._paintSeekState(null, true);
@@ -3995,7 +3996,7 @@
         setText(els.tip, tip);
         setStyle(els.tip, 'left', (ratio * 100) + '%');
         setText(els.time, live
-          ? (tip === 'LIVE' ? 'LIVE' : tip + ' / ' + fmtClock(dvr.span) + ' behind live')
+          ? (tip === 'LIVE' ? '' : tip + ' / ' + fmtClock(dvr.span) + ' behind live')
           : fmt(ratio * (v.duration || 0)) + ' / ' + fmt(v.duration));
       };
       paintScrub(P._seekRatio(e, trackRect));

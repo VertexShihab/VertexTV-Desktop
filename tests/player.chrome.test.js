@@ -144,7 +144,7 @@ test('non-seekable live seekbar sits at the far right (live edge)', () => {
   h.video.duration = Infinity;
   h.video.currentTime = 4863;
   h.P._paintTime();
-  assert.equal(h.els['p-time'].textContent, 'LIVE');
+  assert.equal(h.els['p-time'].textContent, '');
   assert.equal(h.els['p-fill'].style.width, '100%');
   assert.equal(h.els['p-thumb'].style.left, '100%');
   h.P._paintBuffer();
@@ -357,4 +357,20 @@ test('mini drags anywhere, clamps to window, remembers spot; click pauses, dblcl
   // Double-click expands back to the full player.
   h.fire('dblclick', { target: h.video, clientX: 1200, clientY: 700 });
   assert.equal(h.P.mini, false, 'double-click expands');
+});
+
+test('one LIVE label: top pill level with multi-view/settings, seekbar copy gone', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'src', 'styles.css'), 'utf8');
+  // Pill is a direct .p-top child before the icon buttons (same flex
+  // row, align-items: center), not inside the title row.
+  const top = html.slice(html.indexOf('class="p-chrome p-top"'), html.indexOf('id="p-spinner"'));
+  assert.ok(top.indexOf('id="p-live"') > top.indexOf('p-title-block'));
+  assert.ok(top.indexOf('id="p-live"') < top.indexOf('id="p-multiview"'));
+  assert.ok(top.indexOf('id="p-multiview"') < top.indexOf('id="p-settings-top"'));
+  assert.equal((html.match(/id="p-live"/g) || []).length, 1);
+  assert.match(css, /\.p-top \{[^}]*align-items: center/);
+  assert.match(css, /\.live-badge \{[^}]*align-self: center[^}]*height: 22px/);
+  // Seekbar label starts empty; only DVR behind-live text fills it.
+  assert.ok(html.includes('<span class="p-time" id="p-time"></span>'));
 });

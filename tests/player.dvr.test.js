@@ -179,7 +179,7 @@ test('HLS short playlist: honest smaller window, no fake 5 minutes', () => {
 test('at live edge: thumb pinned far right, LIVE label, seekbar enabled', () => {
   const { P, els } = hlsDvrSetup();
   P._paintTime();
-  assert.equal(els['p-time'].textContent, 'LIVE');
+  assert.equal(els['p-time'].textContent, '');
   assert.equal(els['p-fill'].style.width, '100%');
   assert.equal(els['p-thumb'].style.left, '100%');
   assert.equal(els['p-track'].classList.contains('dvr'), true);
@@ -196,7 +196,7 @@ test('scrub back from live enters timeshift; scrub to right edge returns to live
   scrubTo(600); // far right edge
   assert.equal(video.currentTime, 1348, 'right edge is the live position');
   assert.equal(P._behindLive, false);
-  assert.equal(els['p-time'].textContent, 'LIVE');
+  assert.equal(els['p-time'].textContent, '');
   assert.equal(els['p-thumb'].style.left, '100%');
 });
 
@@ -270,7 +270,7 @@ test('unsupported: no window / tiny window / raw TS stay pinned and disabled', (
   h.video.currentTime = 500;
   assert.equal(h.P._dvrWindow(), null);
   h.P._paintTime();
-  assert.equal(h.els['p-time'].textContent, 'LIVE');
+  assert.equal(h.els['p-time'].textContent, '');
   assert.equal(h.els['p-thumb'].style.left, '100%', 'pinned far right');
   assert.equal(h.els['p-track'].classList.contains('no-dvr'), true);
   assert.equal(h.els['p-track'].getAttribute('aria-disabled'), 'true');
@@ -310,7 +310,7 @@ test('server switch recalculates: reset pins disabled, new server window rules',
   P._resetTimeshift();
   assert.equal(els['p-thumb'].style.left, '100%', 'pinned while the new server loads');
   assert.equal(els['p-track'].classList.contains('no-dvr'), true);
-  assert.equal(els['p-time'].textContent, 'LIVE');
+  assert.equal(els['p-time'].textContent, '');
   // New server: DASH with only a 60 s timeshift buffer.
   P.hls = null;
   P.dash = { updateSettings() {} };

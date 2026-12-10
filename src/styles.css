@@ -1083,7 +1083,12 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-title { color: #fff; font-size: 17px; font-weight: 700; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;
   text-shadow: 0 1px 4px rgba(0,0,0,.85), 0 0 12px rgba(0,0,0,.55); }
-.live-badge { background: var(--live); color: #fff; font-size: 11.5px; font-weight: 800; padding: 3px 9px; border-radius: 999px; letter-spacing: 0.5px; flex: none; }
+/* Direct flex child of .p-top (align-items: center) beside the
+   44px multi-view/settings buttons, so the pill centre line is
+   level with the icons, windowed and fullscreen alike. */
+.live-badge { background: var(--live); color: #fff; font-size: 9.5px; font-weight: 800; letter-spacing: 0.4px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center; align-self: center;
+  height: 22px; padding: 0 9px; border-radius: 999px; line-height: 1; }
 
 /* --- buttons: SVG only, no disc behind them — the glyphs float
  * directly over the video with their own drop-shadow. 44×44
@@ -1101,6 +1106,7 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
 .p-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 22px 18px;
   border-top: none; }
 .p-seek-row { display: flex; align-items: center; gap: 10px; }
+.p-time:empty { display: none; }
 .p-time { color: #eee; font-size: 12px; white-space: nowrap;
   text-shadow: 0 1px 3px rgba(0,0,0,.85), 0 0 10px rgba(0,0,0,.5); }
 .p-seek { flex: 1; position: relative; height: 18px; display: flex; align-items: center; cursor: pointer; }

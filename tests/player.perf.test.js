@@ -156,13 +156,14 @@ test('_paintTime/_paintBuffer write only on change', () => {
   const h = loadPlayer();
   h.P.ctx = { isLive: true };
   h.video.duration = Infinity;
+  h.els['p-time'].textContent = '-01:00 / 05:00 behind live'; // stale DVR label to clear
   const timeWrites = countWrites(h.els['p-time'], 'textContent');
   const fillWrites = countWrites(h.els['p-fill'].style, 'width');
   const thumbWrites = countWrites(h.els['p-thumb'].style, 'left');
   const bufferWrites = countWrites(h.els['p-buffer'].style, 'width');
   h.P._paintTime(); h.P._paintTime(); h.P._paintTime();
-  assert.equal(h.els['p-time'].textContent, 'LIVE');
-  assert.equal(timeWrites.n, 1, 'LIVE label written once');
+  assert.equal(h.els['p-time'].textContent, '');
+  assert.equal(timeWrites.n, 1, 'live-edge empty label written once');
   assert.equal(fillWrites.n, 1, 'fill 100% written once');
   assert.equal(thumbWrites.n, 1, 'thumb 100% written once');
   h.P._paintBuffer(); h.P._paintBuffer();
