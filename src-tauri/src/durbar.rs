@@ -32,7 +32,7 @@ use crate::feeds::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// API host (the only part of any Durbar URL an error may name).
@@ -716,6 +716,14 @@ struct Cache {
     /// Channels carried inside the `/api/matches` payload, kept
     /// separately as a resolve fallback.
     matches_channels: Option<CacheEntry<Vec<DurbarChannel>>>,
+    /// Built frontend list for the cached matches payload, keyed
+    /// by payload identity (a `Weak`, so the payload itself still
+    /// drops with its 60 s cache entry) + stale/saved-at. Rebuilding
+    /// the event list on every poll of the same payload was pure
+    /// repeat work.
+    live_frontend: Option<(Weak<Vec<DurbarMatch>>, bool, u64, Arc<LiveEventsResult>)>,
+    /// Same for the channels frontend shape.
+    channels_frontend: Option<(Weak<Vec<DurbarChannel>>, bool, u64, Arc<Value>)>,
 }
 
 /// Encrypted last-good slots (see `last_good.rs`).
@@ -779,7 +787,13 @@ async fn fetch_json(client: &reqwest::Client, url: &str, what: &str) -> Result<V
             resp.status().as_u16()
         ));
     }
-    let mut body: Vec<u8> = Vec::new();
+    // Reserve from Content-Length (capped) so a multi-MB payload
+    // does not grow the buffer through repeated reallocations.
+    let reserve = resp
+        .content_length()
+        .map(|len| (len as usize).min(MAX_BODY_BYTES + 1))
+        .unwrap_or(0);
+    let mut body: Vec<u8> = Vec::with_capacity(reserve);
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
@@ -834,7 +848,11 @@ async fn load_matches(
     match fetched {
         Ok((payload, (matches, channels))) if !matches.is_empty() || !channels.is_empty() => {
             // Newest good payload replaces the saved copy.
-            crate::last_good::put_json(cache_dir, MATCHES_LAST_GOOD, &payload);
+            crate::last_good::put_json_background(
+                cache_dir.to_path_buf(),
+                MATCHES_LAST_GOOD.to_string(),
+                payload,
+            );
             let saved_at = crate::last_good::now_secs();
             let matches = Arc::new(matches);
             let mut cache = cache().lock().unwrap();
@@ -936,7 +954,11 @@ async fn load_channels(
         .and_then(|payload| parse_channels_payload(&payload).map(|parsed| (payload, parsed)));
     match fetched {
         Ok((payload, channels)) if !channels.is_empty() => {
-            crate::last_good::put_json(cache_dir, CHANNELS_LAST_GOOD, &payload);
+            crate::last_good::put_json_background(
+                cache_dir.to_path_buf(),
+                CHANNELS_LAST_GOOD.to_string(),
+                payload,
+            );
             let saved_at = crate::last_good::now_secs();
             let channels = Arc::new(channels);
             cache().lock().unwrap().channels = Some(CacheEntry {
@@ -1006,7 +1028,40 @@ pub(crate) async fn live_events(
     force: bool,
 ) -> Result<LiveEventsResult, String> {
     let (matches, stale, saved_at) = load_matches(client, cache_dir, force).await?;
-    Ok(live_events_result(&matches, stale, saved_at))
+    // Reuse the built frontend list while the payload is the same
+    // Arc; only the fresh server-time stamp is refreshed on the
+    // returned copy, exactly as a rebuild would stamp it.
+    let cached = {
+        let cache = cache().lock().unwrap();
+        match &cache.live_frontend {
+            Some((weak, c_stale, c_saved_at, result))
+                if *c_stale == stale
+                    && *c_saved_at == saved_at
+                    && Weak::ptr_eq(weak, &Arc::downgrade(&matches)) =>
+            {
+                Some(Arc::clone(result))
+            }
+            _ => None,
+        }
+    };
+    let result = match cached {
+        Some(result) => result,
+        None => {
+            let result = Arc::new(live_events_result(&matches, stale, saved_at));
+            cache().lock().unwrap().live_frontend = Some((
+                Arc::downgrade(&matches),
+                stale,
+                saved_at,
+                Arc::clone(&result),
+            ));
+            result
+        }
+    };
+    let mut result = (*result).clone();
+    if !stale {
+        result.server_time_utc = format_iso_utc(now_timestamp());
+    }
+    Ok(result)
 }
 
 /// `get_channels(source: "durbar")`; `force` bypasses the 60 s
@@ -1017,7 +1072,36 @@ pub(crate) async fn channels(
     force: bool,
 ) -> Result<Value, String> {
     let (channels, stale, saved_at) = load_channels(client, cache_dir, force).await?;
-    Ok(channels_result(&channels, stale, saved_at))
+    // Same built-list reuse as `live_events` (the channels shape's
+    // server time is empty when fresh and the saved-at stamp when
+    // stale, so the cached copy needs no patching).
+    let cached = {
+        let cache = cache().lock().unwrap();
+        match &cache.channels_frontend {
+            Some((weak, c_stale, c_saved_at, result))
+                if *c_stale == stale
+                    && *c_saved_at == saved_at
+                    && Weak::ptr_eq(weak, &Arc::downgrade(&channels)) =>
+            {
+                Some(Arc::clone(result))
+            }
+            _ => None,
+        }
+    };
+    let result = match cached {
+        Some(result) => result,
+        None => {
+            let result = Arc::new(channels_result(&channels, stale, saved_at));
+            cache().lock().unwrap().channels_frontend = Some((
+                Arc::downgrade(&channels),
+                stale,
+                saved_at,
+                Arc::clone(&result),
+            ));
+            result
+        }
+    };
+    Ok((*result).clone())
 }
 
 /// `refresh_feeds(source: "durbar")`: refetch both endpoints,

@@ -361,13 +361,13 @@ test('behind beyond 5 minutes (long pause): thumb at left edge, label honest', (
 
 test('hover tip shows behind-live offset on DVR, nothing when unsupported', () => {
   const { P, els, fireTrack } = hlsDvrSetup();
-  fireTrack('mousemove', { clientX: 300 });
+  fireTrack('pointermove', { clientX: 300 });
   assert.equal(els['p-tip'].textContent, '-02:30');
   assert.equal(els['p-tip'].classList.contains('on'), true);
-  fireTrack('mousemove', { clientX: 600 });
+  fireTrack('pointermove', { clientX: 600 });
   assert.equal(els['p-tip'].textContent, 'LIVE');
   P.hls = null; P.mpegts = { destroy() {} };
-  fireTrack('mousemove', { clientX: 300 });
+  fireTrack('pointermove', { clientX: 300 });
   assert.equal(els['p-tip'].classList.contains('on'), false, 'no tip without DVR');
 });
 

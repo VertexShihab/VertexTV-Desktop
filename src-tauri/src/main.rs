@@ -51,7 +51,7 @@ pub struct AppState {
     /// (channels/movies/series, fetched unix). The in-memory copy is
     /// warmed from the encrypted last-good catalog on disk
     /// (`last_good.rs`) so a refresh failure still shows channels.
-    pub iptv_catalogs: std::sync::Mutex<HashMap<String, (IptvCatalog, u64)>>,
+    pub iptv_catalogs: std::sync::Mutex<HashMap<String, (Arc<IptvCatalog>, u64)>>,
 }
 
 /// Current app identifier (tauri.conf.json `identifier`).

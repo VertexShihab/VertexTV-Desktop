@@ -223,7 +223,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.24');
+      return Promise.resolve('0.4.25');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -396,7 +396,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.24', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.25', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -600,7 +600,7 @@ const state = {
   scoresCap: 60,
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
-  version: '0.4.24',
+  version: '0.4.25',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -779,6 +779,18 @@ function clearSourceCaches() {
   renderedKey.home = null;
   renderedKey.channels = null;
   renderedKey.highlights = null;
+  // Old-source chunks must never append into the new source's lists,
+  // and payload signatures reset so the first new-source payload
+  // always renders (even if it coincidentally matches the old one).
+  cancelProgressive('home');
+  cancelProgressive('channels');
+  cancelProgressive('highlights');
+  payloadSig.home = null;
+  payloadSig.channels = null;
+  payloadSig.highlights = null;
+  dirtyRender.home = false;
+  dirtyRender.channels = false;
+  dirtyRender.highlights = false;
   // In-flight loads for the old source are abandoned: their
   // completions are source-guarded and discarded, and clearing the
   // slots lets the new source's loads start immediately.
@@ -1965,15 +1977,34 @@ function refreshCustomSnapshot(rawEntry) {
   });
   if (changed) saveCustomPlaylists();
 }
-function refreshCustomFromKrira(ch) {
+// One Set of every custom-entry key, built once per grid render:
+// per card this replaces a scan of every playlist's items (400 cards
+// x playlists x items) with one Set lookup. null = no custom entries
+// at all, so callers skip the refresh entirely. Callers that pass no
+// snapshot (undefined) keep the old scan behaviour.
+function customKeyIndexSnapshot() {
+  let set = null;
+  customStore.playlists.forEach((pl) => {
+    pl.items.forEach((entry) => {
+      if (!set) set = new Set();
+      set.add(entry.key);
+    });
+  });
+  return set;
+}
+function refreshCustomFromKrira(ch, keySet) {
+  if (keySet === null) return;
+  if (keySet && !keySet.has('krira:' + String(ch.id != null ? ch.id : ch.name))) return;
   const entry = customEntryForKrira(ch);
-  if (entry && customPlaylistsContaining(entry.key).length) {
+  if (entry && (keySet || customPlaylistsContaining(entry.key).length)) {
     refreshCustomSnapshot(entry);
   }
 }
-function refreshCustomFromIptv(item, playlistId, playlistTitle) {
+function refreshCustomFromIptv(item, playlistId, playlistTitle, keySet) {
+  if (keySet === null) return;
+  if (keySet && !keySet.has('iptv:' + String(playlistId) + '\u0001' + String(item.id))) return;
   const entry = customEntryForIptv(item, playlistId, playlistTitle);
-  if (entry && customPlaylistsContaining(entry.key).length) {
+  if (entry && (keySet || customPlaylistsContaining(entry.key).length)) {
     refreshCustomSnapshot(entry);
   }
 }
@@ -2667,14 +2698,20 @@ function channelZapContext(channels, index) {
   };
 }
 
-function iptvZapContext(items, playlistTitle, playlistId, index) {
+// The zap items array is built ONCE per grid and shared by every
+// card's context (only the index differs). Building it per card made
+// a 400-card grid O(n^2) — 160k throwaway closures per render.
+function iptvZapItems(items, playlistTitle, playlistId) {
+  return items.map((item) => ({
+    title: item.name || 'Channel',
+    makePlay: () => iptvPlayDescriptor(item, 'live', playlistTitle, playlistId),
+    afterOpen: null,
+  }));
+}
+function iptvZapContext(items, playlistTitle, playlistId, index, sharedItems) {
   return {
     index,
-    items: items.map((item) => ({
-      title: item.name || 'Channel',
-      makePlay: () => iptvPlayDescriptor(item, 'live', playlistTitle, playlistId),
-      afterOpen: null,
-    })),
+    items: sharedItems || iptvZapItems(items, playlistTitle, playlistId),
   };
 }
 
@@ -3208,6 +3245,178 @@ function clearNoAnim(container) {
   if (!quietRendering) container.classList.remove('no-anim');
 }
 
+// --- progressive (chunked) rendering ----------------------------------
+// Large lists (Home groups, Channels grid, IPTV browse) used to build
+// every card synchronously: ~300 Upcoming rows blocked the tab switch
+// for seconds on a throttled CPU. Now the first chunk builds in the
+// render call itself (fast switch/paint), the rest append in rAF
+// chunks under a small time budget, in order, until every item is in
+// the DOM — search/filter already ran over the full data, so results
+// are identical, just painted progressively. A per-surface token
+// cancels pending chunks on re-render / tab / source switch; the
+// surface's renderedKey is only stamped when the last chunk lands, so
+// returning to a surface whose chunks were cancelled re-renders it
+// instead of showing a truncated list. While chunking, the container
+// keeps its previous height as min-height so scroll offset/height do
+// not collapse and jump under the user.
+const chunkState = {
+  home: { token: 0, pending: false, container: null },
+  channels: { token: 0, pending: false, container: null },
+  iptv: { token: 0, pending: false, container: null },
+  highlights: { token: 0, pending: false, container: null },
+};
+function chunkPending(surface) {
+  return !!(chunkState[surface] && chunkState[surface].pending);
+}
+function cancelProgressive(surface) {
+  const st = chunkState[surface];
+  if (!st) return;
+  st.token++;
+  st.pending = false;
+  if (st.container && st.container.style) st.container.style.minHeight = '';
+  st.container = null;
+}
+function scheduleChunkStep(fn) {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fn);
+  else setTimeout(fn, 0);
+}
+function chunkNow() {
+  return (typeof performance !== 'undefined' && performance.now)
+    ? performance.now() : Date.now();
+}
+// jobs: thunks appending one chunk each, in final DOM order.
+// onDone runs after the last chunk (synchronously for a 1-chunk list).
+function progressiveRender(surface, container, jobs, onDone, prevHeightHint) {
+  const st = chunkState[surface];
+  const token = ++st.token;
+  st.container = container || null;
+  if (!jobs.length) {
+    st.pending = false;
+    if (container && container.style) container.style.minHeight = '';
+    if (onDone) onDone();
+    return token;
+  }
+  // Callers clear the container before building jobs, so they pass
+  // the height it had before the clear.
+  const prevHeight = prevHeightHint != null ? prevHeightHint
+    : (container && container.offsetHeight ? container.offsetHeight : 0);
+  jobs[0]();
+  if (jobs.length === 1) {
+    st.pending = false;
+    if (container && container.style) container.style.minHeight = '';
+    if (onDone) onDone();
+    return token;
+  }
+  st.pending = true;
+  if (prevHeight > 0 && container && container.style) {
+    container.style.minHeight = prevHeight + 'px';
+  }
+  let i = 1;
+  const step = () => {
+    if (token !== st.token) return; // superseded / tab / source switch
+    const t0 = chunkNow();
+    // At least one chunk per frame; more while inside the budget so
+    // a fast machine finishes in a frame or two, a slow one yields.
+    do { jobs[i++](); } while (i < jobs.length && chunkNow() - t0 < 10);
+    if (i < jobs.length) {
+      scheduleChunkStep(step);
+      return;
+    }
+    st.pending = false;
+    if (container && container.style) container.style.minHeight = '';
+    if (onDone) onDone();
+  };
+  scheduleChunkStep(step);
+  return token;
+}
+// Split items into chunk jobs: first chunk smaller (first paint),
+// the rest larger. build(item, index) returns the node to append.
+function chunkJobs(items, firstSize, restSize, append) {
+  const jobs = [];
+  let at = 0;
+  let size = firstSize;
+  while (at < items.length) {
+    const slice = items.slice(at, at + size);
+    const start = at;
+    jobs.push(() => slice.forEach((item, k) => append(item, start + k)));
+    at += slice.length;
+    size = restSize;
+  }
+  return jobs;
+}
+
+// --- payload signatures + deferred (dirty) renders --------------------
+// The 90 s auto-refresh and source switch used to re-render whole
+// lists even when the payload was byte-for-byte the same cards, and
+// rendered Home even while another tab was on screen. A cheap FNV
+// signature over the render-relevant fields detects "unchanged":
+// state still swaps in (play resolves read the fresh objects), only
+// the DOM rebuild is skipped. A changed payload for a hidden tab
+// marks it dirty instead of rendering; switchTab's render-key check
+// (dataVersion moved) renders it on entry.
+const payloadSig = { home: null, channels: null, highlights: null, scores: null };
+const dirtyRender = { home: false, channels: false, highlights: false, scores: false };
+function sigHash(parts) {
+  let h = 0x811c9dc5;
+  const feed = (s) => {
+    const str = String(s == null ? '' : s);
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    h ^= 0x1f;
+    h = Math.imul(h, 0x01000193);
+  };
+  parts.forEach(feed);
+  return (h >>> 0).toString(36) + ':' + parts.length;
+}
+function streamsSig(streams) {
+  return (Array.isArray(streams) ? streams : []).map((s) =>
+    ((s && (s.id || s.label || s.title || s.type)) || '')
+    + (streamAvailable(s) ? ':1' : ':0')).join(',');
+}
+function eventsSignature(events) {
+  const parts = [events.live.length, events.upcoming.length, events.ended.length];
+  ['live', 'upcoming', 'ended'].forEach((bucket) => {
+    events[bucket].forEach((ev) => {
+      parts.push([
+        ev.id, ev.status, ev.start_timestamp || ev.start_time_utc || '',
+        (ev.team1 && ev.team1.name) || '', (ev.team1 && ev.team1.logo) || '',
+        (ev.team2 && ev.team2.name) || '', (ev.team2 && ev.team2.logo) || '',
+        (ev.tournament && ev.tournament.name) || '',
+        (ev.tournament && ev.tournament.logo) || '',
+        (ev.sport && ev.sport.name) || '', streamsSig(ev.streams),
+      ].join('~'));
+    });
+  });
+  return sigHash(parts);
+}
+function channelsSignature(channels) {
+  return sigHash(channels.map((ch) => [
+    ch.id != null ? ch.id : ch.name, ch.name || '', ch.category || '',
+    ch.logo || '', streamsSig(ch.streams),
+  ].join('~')));
+}
+function highlightsSignature(highlights) {
+  return sigHash(highlights.map((h) => {
+    const f = hlFields(h);
+    return [h.id, f.title, f.tourn, f.date, f.thumb].join('~');
+  }));
+}
+function scoresSignature(data, source, offset) {
+  const parts = [source || '', offset];
+  (data || []).forEach((entry) => {
+    const f = scoreFields(entry.m);
+    const teams = (entry.m && entry.m.teams) || {};
+    parts.push([
+      entry.sport, f.t1, f.t2, f.s1, f.s2, f.scoreText, f.status, f.tourn,
+      (teams.home && teams.home.logo) || '',
+      (teams.away && teams.away.logo) || '',
+    ].join('~'));
+  });
+  return sigHash(parts);
+}
+
 // --- tabs + view history: back / forward -----------------------------------
 // Entries are places, not just tabs:
 //   { kind:'view', tab, sub, scroll, ui }   sub = IPTV sub-view
@@ -3422,6 +3631,13 @@ function switchTab(tab, navEntry, seq) {
     tabScroll[state.tab] = els.mainScroll.scrollTop || 0;
   }
   state.tab = tab;
+  // Pending chunks for a surface being left are cancelled: building
+  // hundreds of hidden cards is the waste chunking exists to avoid.
+  // Their renderedKey was never stamped, so re-entry re-renders.
+  if (tab !== 'home') cancelProgressive('home');
+  if (tab !== 'channels') cancelProgressive('channels');
+  if (tab !== 'iptv') cancelProgressive('iptv');
+  if (tab !== 'highlights') cancelProgressive('highlights');
   els.sideTabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   // The sidebar MATCHES section filters home events only, so it hides
   // on the other tabs; the Favourites item stays everywhere.
@@ -3480,13 +3696,22 @@ function switchTab(tab, navEntry, seq) {
     // Cached rows are already in the DOM: show them instantly and
     // refresh behind them when stale. Only a changed render key
     // (filter/search/favourites moved while away) re-renders.
-    if (renderedKey.home !== homeRenderKey()) renderEvents();
+    if (dirtyRender.home || renderedKey.home !== homeRenderKey()) {
+      dirtyRender.home = false;
+      renderEvents();
+    }
     if (!state.loaded.home || Date.now() - state.eventsFetchedAt > 60000) loadEvents(true);
   }
   if (tab === 'channels' && state.loaded.channels
-      && renderedKey.channels !== channelsRenderKey()) renderChannels();
+      && (dirtyRender.channels || renderedKey.channels !== channelsRenderKey())) {
+    dirtyRender.channels = false;
+    renderChannels();
+  }
   if (tab === 'highlights' && state.loaded.highlights
-      && renderedKey.highlights !== highlightsRenderKey()) renderHighlights();
+      && (dirtyRender.highlights || renderedKey.highlights !== highlightsRenderKey())) {
+    dirtyRender.highlights = false;
+    renderHighlights();
+  }
   if (tab === 'settings') {
     loadProxySettings();
     loadHighlightCacheInfo();
@@ -3799,6 +4024,13 @@ window.VertexFeatures = {
   eventMultiViewItem, channelMultiViewItem, customMultiViewItem,
   switchSource, syncSourceUi, openSourceMenu, closeSourceMenu,
   isSourceMenuOpen, sourceName, clearSourceCaches, mockInvoke,
+  progressiveRender, cancelProgressive, chunkPending, chunkJobs,
+  eventsSignature, channelsSignature, highlightsSignature,
+  scoresSignature, patchRowScores, iptvZapItems, iptvBrowseRenderKey,
+  customKeyIndexSnapshot, latScanRoots,
+  payloadSig: () => payloadSig, dirtyRender: () => dirtyRender,
+  renderedKey: () => renderedKey,
+  iptvBrowseRenderedKey: () => iptvBrowseRenderedKey,
 };
 
 // --- home: live events ------------------------------------------------------
@@ -3908,6 +4140,86 @@ function rowScoreFor(ev) {
   return { s1: f.s1, s2: f.s2, scoreText: f.scoreText, clock };
 }
 
+// Patch scores/clocks into the rows already on screen instead of
+// re-rendering the whole list when the Scores feed lands (that was a
+// second full ~300-card build seconds after first paint). Rows not
+// chunked in yet build with scores when their chunk runs, since
+// eventCard reads rowScoreFor at build time. Returns false when the
+// DOM shape is not patchable, so the caller falls back to a render.
+function patchRowScores() {
+  if (!els.eventList || !els.eventList.querySelectorAll) return false;
+  const byId = new Map(filteredEvents().map((ev) => [String(ev.id), ev]));
+  let ok = true;
+  const setText = (el, text) => {
+    if (el && el.textContent !== text) el.textContent = text;
+  };
+  els.eventList.querySelectorAll('.event-row').forEach((row) => {
+    const ev = byId.get(row.dataset && row.dataset.eventId);
+    if (!ev) return;
+    const rs = rowScoreFor(ev);
+    if (!rs) return;
+    const hasScore = /^-?\d+$/.test((rs.s1 || '').trim())
+      && /^-?\d+$/.test((rs.s2 || '').trim());
+    const scores = row.querySelectorAll('.mc-score');
+    if (!scores.length) { ok = false; return; }
+    if (hasScore) {
+      setText(scores[0], rs.s1);
+      if (scores[1]) setText(scores[1], rs.s2);
+    } else if (rs.scoreText) {
+      setText(scores[0], rs.scoreText);
+      if (scores[1]) setText(scores[1], '');
+    }
+    if (rs.clock) {
+      const clockEl = row.querySelector('.mc-clock');
+      if (clockEl) setText(clockEl, rs.clock);
+      else {
+        const timeCol = row.querySelector('.mc-time');
+        if (!timeCol) { ok = false; return; }
+        const span = document.createElement('span');
+        span.className = 'mc-clock';
+        span.textContent = rs.clock;
+        timeCol.insertBefore(span, timeCol.firstChild || null);
+      }
+    }
+  });
+  els.eventList.querySelectorAll('.hero-card').forEach((card) => {
+    const ev = byId.get(card.dataset && card.dataset.eventId);
+    if (!ev) return;
+    const rs = rowScoreFor(ev);
+    if (!rs) return;
+    const big = (/^-?\d+$/.test((rs.s1 || '').trim())
+      && /^-?\d+$/.test((rs.s2 || '').trim()))
+      ? `${rs.s1} \u2013 ${rs.s2}` : (rs.scoreText || '');
+    if (big) {
+      const scoreEl = card.querySelector('.hero-score');
+      if (scoreEl) setText(scoreEl, big);
+      else {
+        const foot = card.querySelector('.hero-foot');
+        if (!foot) { ok = false; return; }
+        const span = document.createElement('span');
+        span.className = 'hero-score';
+        span.textContent = big;
+        card.insertBefore(span, foot);
+      }
+    }
+    if (rs.clock) {
+      const clockEl = card.querySelector('.hero-clock');
+      if (clockEl) setText(clockEl, rs.clock);
+      else {
+        const top = card.querySelector('.hero-top');
+        const live = top && top.querySelector('.mc-live');
+        if (!top) { ok = false; return; }
+        const span = document.createElement('span');
+        span.className = 'hero-clock';
+        span.textContent = rs.clock;
+        // After the LIVE pill, before the kebab slot.
+        top.insertBefore(span, live ? live.nextSibling : top.firstChild || null);
+      }
+    }
+  });
+  return ok;
+}
+
 // Prefetch the Scores feed for every sport once the events land, so
 // row scores fill in without blocking the first render. Best-effort:
 // a sport that fails just leaves its rows unscored.
@@ -3934,10 +4246,17 @@ async function ensureRowScores() {
         if (src === state.source) state.heroScores[sport] = [];
       }
     }));
-    // Quiet: scores landing seconds after first paint must swap in
-    // place, not replay the group enter animation (first-open flicker).
+    // Scores landing seconds after first paint patch into the rows
+    // on screen; only an unpatchable DOM falls back to the quiet
+    // full render (never the enter animation — first-open flicker).
+    // Hidden Home is left alone: the render key carries heroScores
+    // lengths, so entry re-renders with scores then.
     if (fetched && src === state.source && state.tab === 'home' && state.loaded.home) {
-      renderQuiet(els.eventList, renderEvents);
+      if (patchRowScores()) {
+        if (!chunkPending('home')) renderedKey.home = homeRenderKey();
+      } else {
+        renderQuiet(els.eventList, renderEvents);
+      }
     }
   })();
   rowScoresInFlight = { src, promise: run };
@@ -4185,6 +4504,7 @@ function eventCard(ev) {
   // are only proven in the race/picker.
   const matchOffline = streams.length > 0 && !streams.some(streamAvailable);
   row.className = 'event-row' + (matchOffline ? ' is-offline' : '');
+  row.dataset.eventId = String(ev.id);
   setLeagueTint(row, ev);
   const status = (ev.status || '').toLowerCase();
   const isLive = status === 'live' || state.statusFilter === 'live';
@@ -4276,6 +4596,7 @@ function heroCard(ev) {
   const streams = Array.isArray(ev.streams) ? ev.streams : [];
   const matchOffline = streams.length > 0 && !streams.some(streamAvailable);
   card.className = 'hero-card' + (matchOffline ? ' is-offline' : '');
+  card.dataset.eventId = String(ev.id);
   setLeagueTint(card, ev);
   const rs = rowScoreFor(ev);
   const big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
@@ -4323,19 +4644,43 @@ function renderEvents() {
   els.homeEmpty.textContent = state.homeQuery.trim()
     ? `No matches match “${state.homeQuery.trim()}”.`
     : 'No matches here — try another status or sport.';
+  const prevHeight = els.eventList.offsetHeight || 0;
   els.eventList.innerHTML = '';
   updateMatchCounts();
   updateHomeGreeting(list);
-  const frag = document.createDocumentFragment();
+  // Progressive: hero + league groups append in card-budgeted chunks
+  // (first chunk synchronous for a fast tab switch, rest per frame).
+  // Group order, the 5-row cap and View-all are unchanged; an
+  // expanded group splits across chunks inside its own panel.
+  const jobs = [];
+  let jobCards = 0;
+  let budget = 24; // first chunk: about a screenful of rows
+  let units = [];
+  const flush = () => {
+    if (!units.length) return;
+    const run = units;
+    jobs.push(() => run.forEach((u) => u()));
+    units = [];
+    jobCards = 0;
+    budget = 40;
+  };
+  const pushUnit = (fn, cards) => {
+    if (jobCards > 0 && jobCards + cards > budget) flush();
+    units.push(fn);
+    jobCards += cards;
+    if (jobCards >= budget) flush();
+  };
   // Design G hero row: top live matches as glass colour cards.
   // They leave the league sections below so nothing duplicates.
   const hero = homeHeroPick(list);
   const heroIds = new Set(hero.map((ev) => ev.id));
   if (hero.length) {
-    const heroRow = document.createElement('div');
-    heroRow.className = 'hero-row';
-    hero.forEach((ev) => heroRow.appendChild(heroCard(ev)));
-    frag.appendChild(heroRow);
+    pushUnit(() => {
+      const heroRow = document.createElement('div');
+      heroRow.className = 'hero-row';
+      hero.forEach((ev) => heroRow.appendChild(heroCard(ev)));
+      els.eventList.appendChild(heroRow);
+    }, hero.length);
   }
   const rows = list.filter((ev) => !heroIds.has(ev.id));
   // Group by tournament, keeping the feed's order inside each
@@ -4348,35 +4693,49 @@ function renderEvents() {
   });
   orderLeagueGroups([...groups.values()]).forEach((g) => {
     const name = g.name;
-    const gh = document.createElement('div');
-    gh.className = 'tournament-group';
-    const logo = g.logo
-      ? `<img class="t-logo" src="${esc(g.logo)}" alt="" width="22" height="22" loading="lazy" decoding="async" onerror="this.remove()">`
-      : '';
-    gh.innerHTML = `<div class="t-head">${logo}<span class="t-name league-badge" style="background:hsl(${crestHue(name)},45%,30%)">${esc(name)}</span><span class="t-count">${g.items.length} match${g.items.length === 1 ? '' : 'es'}</span></div>`;
-    const rowsEl = document.createElement('div');
-    rowsEl.className = 'event-rows';
     const expanded = state.expandedGroups.has(name);
     const shown = expanded ? g.items : g.items.slice(0, GROUP_CAP);
-    shown.forEach((ev) => rowsEl.appendChild(eventCard(ev)));
-    gh.appendChild(rowsEl);
-    if (g.items.length > GROUP_CAP) {
-      const va = document.createElement('button');
-      va.type = 'button';
-      va.className = 't-viewall';
-      va.textContent = expanded ? 'Show less' : `View all (${g.items.length}) ›`;
-      va.addEventListener('click', () => {
-        if (state.expandedGroups.has(name)) state.expandedGroups.delete(name);
-        else state.expandedGroups.add(name);
-        renderEvents();
-        scheduleNavReplace();
-      });
-      gh.appendChild(va);
-    }
-    frag.appendChild(gh);
+    let gh = null;
+    let rowsEl = null;
+    const slices = [];
+    for (let i = 0; i < shown.length; i += 40) slices.push(shown.slice(i, i + 40));
+    if (!slices.length) slices.push([]);
+    slices.forEach((slice, sliceIdx) => {
+      const last = sliceIdx === slices.length - 1;
+      pushUnit(() => {
+        if (!gh) {
+          gh = document.createElement('div');
+          gh.className = 'tournament-group';
+          const logo = g.logo
+            ? `<img class="t-logo" src="${esc(g.logo)}" alt="" width="22" height="22" loading="lazy" decoding="async" onerror="this.remove()">`
+            : '';
+          gh.innerHTML = `<div class="t-head">${logo}<span class="t-name league-badge" style="background:hsl(${crestHue(name)},45%,30%)">${esc(name)}</span><span class="t-count">${g.items.length} match${g.items.length === 1 ? '' : 'es'}</span></div>`;
+          rowsEl = document.createElement('div');
+          rowsEl.className = 'event-rows';
+          gh.appendChild(rowsEl);
+          els.eventList.appendChild(gh);
+        }
+        slice.forEach((ev) => rowsEl.appendChild(eventCard(ev)));
+        if (last && g.items.length > GROUP_CAP) {
+          const va = document.createElement('button');
+          va.type = 'button';
+          va.className = 't-viewall';
+          va.textContent = expanded ? 'Show less' : `View all (${g.items.length}) ›`;
+          va.addEventListener('click', () => {
+            if (state.expandedGroups.has(name)) state.expandedGroups.delete(name);
+            else state.expandedGroups.add(name);
+            renderEvents();
+            scheduleNavReplace();
+          });
+          gh.appendChild(va);
+        }
+      }, Math.max(slice.length, 1));
+    });
   });
-  els.eventList.appendChild(frag);
-  renderedKey.home = homeRenderKey();
+  flush();
+  progressiveRender('home', els.eventList, jobs, () => {
+    renderedKey.home = homeRenderKey();
+  }, prevHeight);
 }
 
 async function loadEvents(force, quiet) {
@@ -4404,15 +4763,32 @@ async function loadEvents(force, quiet) {
     state.mirrorServerTime = res.mirror_server_time_utc || null;
     state.eventsFetchedAt = Date.now();
     state.loaded.home = true;
-    state.dataVersion.home++;
+    // Unchanged payload (the common 90 s auto-refresh): state above
+    // already swapped in for play/search/counts, but the DOM rebuild
+    // is skipped. Changed payload on a hidden Home tab defers to
+    // entry (dirty) instead of rendering behind another tab.
+    const sig = eventsSignature(state.events);
+    const changed = sig !== payloadSig.home;
+    if (changed) {
+      payloadSig.home = sig;
+      state.dataVersion.home++;
+    }
     els.homeLoading.classList.add('hidden');
-    buildSportChips();
+    if (changed) buildSportChips();
+    updateMatchCounts(); // sidebar badges, even when the render defers
     syncAutoReminders(); // followed teams' upcoming matches + refresh
-    // Always quiet: the first-open render must not replay the
-    // staggered group enter animation on top of the skeleton swap
-    // (that two-step was the first-open flicker). Filter/search
-    // re-renders after load still animate via renderEvents().
-    renderQuiet(els.eventList, renderEvents);
+    if (changed || dirtyRender.home) {
+      if (state.tab !== 'home') {
+        dirtyRender.home = true;
+      } else {
+        dirtyRender.home = false;
+        // Always quiet: the first-open render must not replay the
+        // staggered group enter animation on top of the skeleton swap
+        // (that two-step was the first-open flicker). Filter/search
+        // re-renders after load still animate via renderEvents().
+        renderQuiet(els.eventList, renderEvents);
+      }
+    }
     checkReminders();
     updateFeedBanner();
     const n = state.events.live.length + state.events.upcoming.length + state.events.ended.length;
@@ -5043,15 +5419,7 @@ function channelStatusText(shown) {
   return base + ' · ' + sourceName() + (MOCK ? ' · demo data (no desktop shell)' : '');
 }
 
-function renderChannels() {
-  clearNoAnim(els.channelGrid);
-  const list = filteredChannels();
-  if (state.loaded.channels) els.channelStatus.textContent = channelStatusText(list.length);
-  els.channelEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.channels);
-  els.channelGrid.innerHTML = '';
-  const frag = document.createDocumentFragment();
-  const shownChannels = list.slice(0, 400);
-  shownChannels.forEach((ch, idx) => {
+function channelCard(ch, idx, shownChannels, customKeys) {
     const key = 'ch:' + (ch.id != null ? ch.id : ch.name);
     const fav = state.favourites.has(key);
     const streams = Array.isArray(ch.streams) ? ch.streams : [];
@@ -5074,7 +5442,7 @@ function renderChannels() {
         <span class="card-sub"><span class="card-sub-main">${esc(ch.category || 'Channel')}</span><span class="card-sub-side">${esc(cardStreamsLabel(streams))}</span></span>
       </span><span class="card-kebab-slot"></span></span>
       <span class="card-foot"><span class="play-pill">${PLAY_SVG} Play</span><span class="badge-slot">${latBadgeHtml('krira', '', chId, { inline: true, feedStreams: streams })}</span></span>`;
-    refreshCustomFromKrira(ch);
+    refreshCustomFromKrira(ch, customKeys);
     const kebabSlot = card.querySelector('.card-kebab-slot');
     if (kebabSlot) {
       kebabSlot.appendChild(kebabButton(ch.name, () => {
@@ -5091,17 +5459,38 @@ function renderChannels() {
     }
     // Zap list = the visible rendered channels, in order.
     card.addEventListener('click', () => openChannelStreams(ch, channelZapContext(shownChannels, idx)));
-    frag.appendChild(card);
+    return card;
+}
+
+function renderChannels() {
+  clearNoAnim(els.channelGrid);
+  const list = filteredChannels();
+  if (state.loaded.channels) els.channelStatus.textContent = channelStatusText(list.length);
+  els.channelEmpty.classList.toggle('hidden', list.length > 0 || !state.loaded.channels);
+  const prevHeight = els.channelGrid.offsetHeight || 0;
+  els.channelGrid.innerHTML = '';
+  const shownChannels = list.slice(0, 400);
+  // Custom-playlist key index once per render (null = none, skip).
+  const customKeys = customKeyIndexSnapshot();
+  // Progressive: first 48 cards synchronous, rest in frame chunks;
+  // all 400 still land, in order, zap indices unchanged.
+  const jobs = chunkJobs(shownChannels, 48, 64, (ch, idx) => {
+    els.channelGrid.appendChild(channelCard(ch, idx, shownChannels, customKeys));
   });
   if (list.length > 400) {
-    const more = document.createElement('p');
-    more.className = 'muted';
-    more.textContent = `Showing 400 of ${list.length} — narrow the search or pick a category to see the rest.`;
-    frag.appendChild(more);
+    jobs.push(() => {
+      const more = document.createElement('p');
+      more.className = 'muted';
+      more.textContent = `Showing 400 of ${list.length} — narrow the search or pick a category to see the rest.`;
+      els.channelGrid.appendChild(more);
+    });
   }
-  els.channelGrid.appendChild(frag);
-  renderedKey.channels = channelsRenderKey();
-  scheduleLatencyMeasure();
+  progressiveRender('channels', els.channelGrid, jobs, () => {
+    renderedKey.channels = channelsRenderKey();
+    scheduleLatencyMeasure();
+  }, prevHeight);
+  // Visible badges probe from the first chunk, not after the last.
+  if (jobs.length > 1) scheduleLatencyMeasureAfterPaint();
 }
 
 async function loadChannels(force, quiet) {
@@ -5121,11 +5510,25 @@ async function loadChannels(force, quiet) {
     state.channels = parsed.channels;
     state.channelCategories = parsed.categories;
     state.loaded.channels = true;
-    state.dataVersion.channels++;
+    const sig = channelsSignature(state.channels);
+    const changed = sig !== payloadSig.channels;
+    if (changed) {
+      payloadSig.channels = sig;
+      state.dataVersion.channels++;
+    }
     els.channelLoading.classList.add('hidden');
-    buildChannelChips();
-    if (cached) renderQuiet(els.channelGrid, renderChannels);
-    else renderChannels(); // sets the (filtered) header count
+    if (changed) buildChannelChips();
+    if (changed || dirtyRender.channels) {
+      if (state.tab !== 'channels') {
+        // Hidden tab (auto-refresh / search lazy-load / custom
+        // facts): render on entry, not behind the current tab.
+        dirtyRender.channels = true;
+      } else {
+        dirtyRender.channels = false;
+        if (cached) renderQuiet(els.channelGrid, renderChannels);
+        else renderChannels(); // sets the (filtered) header count
+      }
+    }
   } catch (e) {
     if (src !== state.source) return; // switched mid-load: discard
     els.channelLoading.classList.add('hidden');
@@ -5176,10 +5579,10 @@ function renderHighlights() {
   els.hlEmpty.textContent = q
     ? `No highlights match “${state.hlQuery.trim()}”.`
     : 'No highlights available right now.';
+  const prevHeight = els.hlGrid.offsetHeight || 0;
   els.hlGrid.innerHTML = '';
-  const frag = document.createDocumentFragment();
   const shown = list.slice(0, state.hlShown);
-  shown.forEach((h) => {
+  const jobs = chunkJobs(shown, 24, 48, (h) => {
     const f = hlFields(h);
     const card = document.createElement('button');
     card.type = 'button';
@@ -5199,16 +5602,17 @@ function renderHighlights() {
     // Tap a highlight to play it (resolve_highlight -> MP4 via the
     // player). Highlights without an id have nothing to resolve.
     card.addEventListener('click', () => playHighlight(h));
-    frag.appendChild(card);
+    els.hlGrid.appendChild(card);
   });
-  els.hlGrid.appendChild(frag);
-  // Cached-state checks run after render, batched, never blocking it.
-  scheduleHlCacheChecks(shown.filter((h) => h.id != null).map((h) => h.id));
-  renderedKey.highlights = highlightsRenderKey();
-  appendShowMore(els.hlGrid, shown.length, list.length, () => {
-    state.hlShown += 400;
-    renderHighlights();
-  });
+  progressiveRender('highlights', els.hlGrid, jobs, () => {
+    // Cached-state checks run after render, batched, never blocking it.
+    scheduleHlCacheChecks(shown.filter((h) => h.id != null).map((h) => h.id));
+    renderedKey.highlights = highlightsRenderKey();
+    appendShowMore(els.hlGrid, shown.length, list.length, () => {
+      state.hlShown += 400;
+      renderHighlights();
+    });
+  }, prevHeight);
 }
 
 async function loadHighlights(force) {
@@ -5227,10 +5631,22 @@ async function loadHighlights(force) {
     if (src !== state.source) return; // switched mid-load: discard
     state.highlights = asArray(res);
     state.loaded.highlights = true;
-    state.dataVersion.highlights++;
+    const sig = highlightsSignature(state.highlights);
+    const changed = sig !== payloadSig.highlights;
+    if (changed) {
+      payloadSig.highlights = sig;
+      state.dataVersion.highlights++;
+    }
     els.hlLoading.classList.add('hidden');
-    if (cached) renderQuiet(els.hlGrid, renderHighlights);
-    else renderHighlights();
+    if (changed || dirtyRender.highlights) {
+      if (state.tab !== 'highlights') {
+        dirtyRender.highlights = true;
+      } else {
+        dirtyRender.highlights = false;
+        if (cached) renderQuiet(els.hlGrid, renderHighlights);
+        else renderHighlights();
+      }
+    }
     els.hlStatus.textContent = `${state.highlights.length} highlights${MOCK ? ' · demo data (no desktop shell)' : ''}`;
   } catch (e) {
     if (src !== state.source) return; // switched mid-load: discard
@@ -5465,7 +5881,7 @@ function syncScoreControls() {
 function scoreCrestHtml(name, logo) {
   return '<span class="score-crest" style="background:hsl(' + crestHue(name)
     + ',55%,38%)">' + (logo
-      ? '<img src="' + esc(logo) + '" alt="" loading="lazy" decoding="async" '
+      ? '<img src="' + esc(logo) + '" alt="" width="40" height="40" loading="lazy" decoding="async" '
         + 'onerror="this.remove()">'
       : '') + '<span>' + esc(scoreCrestText(name)) + '</span></span>';
 }
@@ -5632,7 +6048,10 @@ async function loadScores(force) {
   refreshVertexLivePool(force);
   if (!force && state.scoresData
       && Date.now() - state.scoresLoadedAt < 45000) {
-    if (renderedKey.scores !== scoresRenderKey()) renderScores();
+    if (dirtyRender.scores || renderedKey.scores !== scoresRenderKey()) {
+      dirtyRender.scores = false;
+      renderScores();
+    }
     return;
   }
   const offset = state.scoreDateOffset;
@@ -5702,11 +6121,23 @@ async function loadScores(force) {
     // instead of showing today's rows under that date.
     if (data.length || !state.scoresData || offset !== 0) {
       state.scoresData = data;
+    }
+    const sig = scoresSignature(state.scoresData, state.scoresSource, offset);
+    const changed = sig !== payloadSig.scores;
+    if (changed) {
+      payloadSig.scores = sig;
       state.dataVersion.scores++;
     }
     state.scoresLoadedAt = Date.now();
-    if (cached && data.length) renderQuiet(els.scoreList, renderScores);
-    else renderScores();
+    if (changed || dirtyRender.scores) {
+      if (state.tab !== 'scores') {
+        dirtyRender.scores = true;
+      } else {
+        dirtyRender.scores = false;
+        if (cached && data.length) renderQuiet(els.scoreList, renderScores);
+        else renderScores();
+      }
+    }
     els.scoreStatus.textContent = scoresStatusLine();
     if (!state.scoresData.length && offset === 0) {
       els.scoreError.innerHTML = 'Could not load scores — check your connection and retry.'
@@ -5746,6 +6177,7 @@ function fmtDateTime(ts) {
 
 function showIptvSub(which) {
   state.iptv.sub = which;
+  if (which !== 'browse') cancelProgressive('iptv');
   els.iptvList.classList.toggle('hidden', which !== 'list');
   els.iptvFormM3u.classList.toggle('hidden', which !== 'm3u');
   els.iptvFormXtream.classList.toggle('hidden', which !== 'xtream');
@@ -6022,6 +6454,7 @@ async function refreshIptvBrowseBehind(id, seq) {
       || data.playlist.updated_at !== before.playlist.updated_at
       || data.playlist.count !== before.playlist.count;
     state.iptv.browse = data;
+    if (moved) iptvBrowseDataVersion++;
     if (moved) {
       const scroller = els.mainScroll;
       const top = scroller ? scroller.scrollTop : 0;
@@ -6046,6 +6479,7 @@ async function loadIptvBrowseData(id, ui, seq, entry, fresh) {
   try {
     const data = await invoke('iptv_browse', { id });
     state.iptv.browse = data;
+    iptvBrowseDataVersion++;
     if (seq != null && seq !== navSeq) return; // navigated away mid-load
     state.iptv.kind = ui.kind || 'live';
     state.iptv.query = ui.query || '';
@@ -6109,7 +6543,7 @@ function iptvNowNext(progs) {
   return parts.join(' · ');
 }
 
-function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx) {
+function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx, snap) {
   const card = document.createElement('button');
   card.type = 'button';
   const live = kind === 'live';
@@ -6120,7 +6554,9 @@ function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx) {
     ? `<img class="logo" src="${esc(ch.logo)}" alt="" width="46" height="46" loading="lazy" decoding="async" onerror="this.outerHTML='<span class=&quot;logo logo-fallback&quot;>${letter}</span>'">`
     : `<span class="logo logo-fallback">${letter}</span>`;
   const sub = ch.group || (live ? 'Live channel' : kind === 'movie' ? 'Movie' : 'Series');
-  const fav = live && isIptvFav(playlistId, ch.id);
+  const fav = live && (snap && snap.favKeys !== undefined
+    ? !!(snap.favKeys && snap.favKeys.has(iptvFavKey(playlistId, ch.id)))
+    : isIptvFav(playlistId, ch.id));
   // Design B, same geometry as Krira channel cards: kebab top-right,
   // Play pill bottom-left, latency badge in its fixed slot
   // bottom-right (live only; movies/series keep the empty slot so
@@ -6133,9 +6569,12 @@ function iptvChannelCard(ch, kind, playlistTitle, playlistId, zapCtx) {
     </span><span class="card-kebab-slot"></span></span>
     <span class="card-foot"><span class="play-pill">${PLAY_SVG} Play</span><span class="badge-slot">${live ? latBadgeHtml('iptv', playlistId, ch.id, { inline: true }) : ''}</span></span>`;
   if (live) {
-    // Favourite / custom snapshots stay current.
-    refreshIptvFavSnapshot(ch, playlistId, playlistTitle);
-    refreshCustomFromIptv(ch, playlistId, playlistTitle);
+    // Favourite / custom snapshots stay current. With a grid
+    // snapshot, non-members skip in O(1) and an empty index skips
+    // the refresh entirely.
+    if (fav) refreshIptvFavSnapshot(ch, playlistId, playlistTitle);
+    refreshCustomFromIptv(ch, playlistId, playlistTitle,
+      snap ? snap.customKeys : undefined);
   }
   const kebabSlot = card.querySelector('.card-kebab-slot');
   if (kebabSlot) {
@@ -6253,33 +6692,95 @@ function bumpIptvLimit(key) {
   renderIptvBrowse();
 }
 
-function renderIptvBrowse() {
+// Browse render key: everything the browse DOM renders from.
+// Re-entering IPTV (or a background revalidate that changed nothing)
+// with the same key keeps the existing DOM instead of rebuilding up
+// to 400 cards. The key is stamped only when chunking completes, so
+// a cancelled render never masquerades as a complete one.
+let iptvBrowseRenderedKey = null;
+let iptvBrowseDataVersion = 0;
+function iptvBrowseRenderKey() {
   const browse = state.iptv.browse;
-  if (!browse) return;
+  if (!browse) return null;
   const pl = browse.playlist;
+  const openEps = state.iptv.openSeries
+    ? (state.iptv.episodes[state.iptv.openSeries]
+      ? state.iptv.episodes[state.iptv.openSeries].length : 'loading')
+    : '';
+  return [
+    pl.id, pl.title, browse.total, pl.expires_at || '',
+    (browse.channels || []).length, (browse.movies || []).length,
+    (browse.series || []).length, (browse.groups || []).length,
+    iptvBrowseDataVersion, state.iptv.kind, state.iptv.query,
+    state.iptv.openGroup, state.iptv.openSeries, openEps,
+    JSON.stringify(state.iptv.limits),
+    iptvFavList(pl.id).map((f) => f.itemId).join(','),
+  ].join('|');
+}
+function renderIptvBrowse(force) {
+  const browse = state.iptv.browse;
+  if (!browse) return false;
+  const pl = browse.playlist;
+  const renderKey = iptvBrowseRenderKey();
+  if (!force && renderKey === iptvBrowseRenderedKey
+      && !chunkPending('iptv')
+      && els.iptvBrowseBody.children.length) {
+    return false; // unchanged: keep the DOM (and its scroll) as-is
+  }
   els.iptvBrowseTitle.textContent = pl.title;
   els.iptvSeg.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.kind === state.iptv.kind));
   const q = state.iptv.query.trim().toLowerCase();
   const matchQ = (ch) => !q || (ch.name || '').toLowerCase().includes(q);
+  const prevHeight = els.iptvBrowseBody.offsetHeight || 0;
   els.iptvBrowseBody.innerHTML = '';
-  const body = document.createDocumentFragment();
-  const cardGrid = (items, kind) => {
+  // Progressive segments: weighted units in final DOM order, packed
+  // into frame chunks below (first chunk synchronous).
+  const units = [];
+  const addUnit = (fn, cards) => units.push({ fn, cards: cards || 1 });
+  const addNode = (node) => addUnit(() => els.iptvBrowseBody.appendChild(node));
+  const addShowMore = (shown, total, onMore) => {
+    if (shown < total) {
+      addUnit(() => appendShowMore(els.iptvBrowseBody, shown, total, onMore));
+    }
+  };
+  const cardGrid = (items, kind, spaced) => {
     const grid = document.createElement('div');
     grid.className = 'grid';
-    const frag = document.createDocumentFragment();
-    // Live grids zap over exactly the visible items, in order;
-    // movies/series never zap.
-    items.forEach((ch, idx) => frag.appendChild(iptvChannelCard(
-      ch, kind, pl.title, pl.id,
-      kind === 'live' ? iptvZapContext(items, pl.title, pl.id, idx) : null)));
-    grid.appendChild(frag);
-    return grid;
+    if (spaced) grid.style.marginBottom = '12px';
+    // Live grids zap over exactly the visible items, in order, over
+    // ONE shared items array; movies/series never zap. Snapshot
+    // indexes are built once per grid, not scanned per card.
+    const zapItems = kind === 'live' ? iptvZapItems(items, pl.title, pl.id) : null;
+    const snap = kind === 'live' ? {
+      customKeys: customKeyIndexSnapshot(),
+      favKeys: (() => {
+        const favs = iptvFavList(pl.id);
+        return favs.length
+          ? new Set(favs.map((f) => iptvFavKey(pl.id, f.itemId))) : null;
+      })(),
+    } : null;
+    if (!items.length) { addNode(grid); return; }
+    let gridAppended = false;
+    for (let at = 0; at < items.length;) {
+      const size = at === 0 ? 40 : 64;
+      const slice = items.slice(at, at + size);
+      at += slice.length;
+      const startAt = at;
+      addUnit(() => {
+        if (!gridAppended) { gridAppended = true; els.iptvBrowseBody.appendChild(grid); }
+        slice.forEach((ch, k) => grid.appendChild(iptvChannelCard(
+          ch, kind, pl.title, pl.id,
+          kind === 'live'
+            ? iptvZapContext(items, pl.title, pl.id, startAt + k, zapItems)
+            : null, snap)));
+      }, slice.length);
+    }
   };
   const emptyNote = (text) => {
     const p = document.createElement('p');
     p.className = 'muted empty';
     p.textContent = text;
-    body.appendChild(p);
+    addNode(p);
   };
   if (state.iptv.kind === 'live') {
     els.iptvBrowseStatus.textContent = `${browse.total} channels · ${pl.kind === 'xtream' ? 'Xtream Codes' : 'M3U'}${pl.expires_at ? ' · expires ' + fmtDateTime(pl.expires_at) : ''}`;
@@ -6298,9 +6799,9 @@ function renderIptvBrowse() {
       } else {
         const key = 'live|search|' + q;
         const shown = allHits.slice(0, iptvLimit(key));
-        body.appendChild(cardGrid(shown, 'live'));
+        cardGrid(shown, 'live');
         fetchIptvEpgForGroup(shown);
-        appendShowMore(body, shown.length, allHits.length, () => bumpIptvLimit(key));
+        addShowMore(shown.length, allHits.length, () => bumpIptvLimit(key));
       }
     } else {
       // Favourites pseudo-group, first, while any exist for this
@@ -6316,17 +6817,15 @@ function renderIptvBrowse() {
           renderIptvBrowse();
           scheduleNavReplace();
         });
-        body.appendChild(favRow);
+        addNode(favRow);
         if (state.iptv.openGroup === '__fav__') {
           const byId = new Map(browse.channels.map((ch) => [String(ch.id), ch]));
           const favItems = favs.map((f) => byId.get(String(f.itemId)) || iptvFavItem(f));
           const key = 'live|__fav__';
           const chans = favItems.slice(0, iptvLimit(key));
-          const grid = cardGrid(chans, 'live');
-          grid.style.marginBottom = '12px';
-          body.appendChild(grid);
+          cardGrid(chans, 'live', true);
           fetchIptvEpgForGroup(chans);
-          appendShowMore(body, chans.length, favItems.length, () => bumpIptvLimit(key));
+          addShowMore(chans.length, favItems.length, () => bumpIptvLimit(key));
         }
       }
       const allRow = document.createElement('button');
@@ -6338,18 +6837,17 @@ function renderIptvBrowse() {
         renderIptvBrowse();
         scheduleNavReplace();
       });
-      body.appendChild(allRow);
+      addNode(allRow);
       if (state.iptv.openGroup === '__all__') {
         const key = 'live|__all__';
         const all = browse.channels.filter(matchQ);
         const chans = all.slice(0, iptvLimit(key));
-        const grid = cardGrid(chans, 'live');
-        grid.style.marginBottom = '12px';
-        body.appendChild(grid);
+        cardGrid(chans, 'live', true);
         fetchIptvEpgForGroup(chans);
-        appendShowMore(body, chans.length, all.length, () => bumpIptvLimit(key));
+        addShowMore(chans.length, all.length, () => bumpIptvLimit(key));
       }
       browse.groups.forEach(([group, count]) => {
+        addUnit(() => {
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'iptv-cat' + (state.iptv.openGroup === group ? ' open' : '');
@@ -6359,16 +6857,15 @@ function renderIptvBrowse() {
           renderIptvBrowse();
           scheduleNavReplace();
         });
-        body.appendChild(row);
+        els.iptvBrowseBody.appendChild(row);
+        });
         if (state.iptv.openGroup === group) {
           const key = 'live|group|' + group;
           const all = browse.channels.filter((ch) => ch.group === group && matchQ(ch));
           const chans = all.slice(0, iptvLimit(key));
-          const grid = cardGrid(chans, 'live');
-          grid.style.marginBottom = '12px';
-          body.appendChild(grid);
+          cardGrid(chans, 'live', true);
           fetchIptvEpgForGroup(chans);
-          appendShowMore(body, chans.length, all.length, () => bumpIptvLimit(key));
+          addShowMore(chans.length, all.length, () => bumpIptvLimit(key));
         }
       });
       if (!browse.channels.length) emptyNote('No channels in this playlist.');
@@ -6386,8 +6883,8 @@ function renderIptvBrowse() {
       } else {
         const key = 'movie|' + q;
         const shown = hits.slice(0, iptvLimit(key));
-        body.appendChild(cardGrid(shown, 'movie'));
-        appendShowMore(body, shown.length, hits.length, () => bumpIptvLimit(key));
+        cardGrid(shown, 'movie');
+        addShowMore(shown.length, hits.length, () => bumpIptvLimit(key));
       }
     }
   } else {
@@ -6403,6 +6900,8 @@ function renderIptvBrowse() {
       const all = browse.series.filter(matchQ);
       const shown = all.slice(0, iptvLimit(key));
       shown.forEach((s) => {
+        let wrap = null;
+        addUnit(() => {
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'iptv-cat' + (state.iptv.openSeries === s.id ? ' open' : '');
@@ -6425,18 +6924,27 @@ function renderIptvBrowse() {
           }
           if (state.iptv.openSeries === s.id) renderIptvBrowse();
         });
-        body.appendChild(row);
+        els.iptvBrowseBody.appendChild(row);
         if (state.iptv.openSeries === s.id) {
           const eps = state.iptv.episodes[s.id];
-          const wrap = document.createElement('div');
+          wrap = document.createElement('div');
           wrap.className = 'iptv-ep-list';
           if (!eps) {
             wrap.innerHTML = '<p class="muted">Loading episodes…</p>';
           } else if (!eps.length) {
             wrap.innerHTML = '<p class="muted">No episodes returned for this series.</p>';
-          } else {
-            const epFrag = document.createDocumentFragment();
-            eps.slice(0, 400).forEach((ep) => {
+          }
+          els.iptvBrowseBody.appendChild(wrap);
+        }
+        });
+        if (state.iptv.openSeries === s.id) {
+          const eps = state.iptv.episodes[s.id];
+          if (eps && eps.length) {
+            for (let at = 0; at < Math.min(eps.length, 400); at += 64) {
+              const slice = eps.slice(at, at + 64);
+              addUnit(() => {
+                const epFrag = document.createDocumentFragment();
+                slice.forEach((ep) => {
               const item = { id: ep.id, name: `${s.name} — ${ep.title}`, group: `Season ${ep.season}` };
               const b = document.createElement('button');
               b.type = 'button';
@@ -6452,30 +6960,65 @@ function renderIptvBrowse() {
               }
               b.addEventListener('click', () => playIptvItem(item, 'series', pl.title, pl.id));
               epFrag.appendChild(b);
-            });
-            wrap.appendChild(epFrag);
+                });
+                if (wrap) wrap.appendChild(epFrag);
+              }, slice.length);
+            }
             if (eps.length > 400) {
-              const more = document.createElement('p');
-              more.className = 'muted';
-              more.textContent = `Showing 400 of ${eps.length} episodes.`;
-              wrap.appendChild(more);
+              addUnit(() => {
+                const more = document.createElement('p');
+                more.className = 'muted';
+                more.textContent = `Showing 400 of ${eps.length} episodes.`;
+                if (wrap) wrap.appendChild(more);
+              });
             }
           }
-          body.appendChild(wrap);
         }
       });
-      appendShowMore(body, shown.length, all.length, () => bumpIptvLimit(key));
+      addShowMore(shown.length, all.length, () => bumpIptvLimit(key));
     }
   }
-  els.iptvBrowseBody.appendChild(body);
-  // Restore already-fetched EPG lines after a re-render.
-  Object.entries(state.iptv.epg).forEach(([id, progs]) => {
-    const span = document.getElementById('epg-' + id);
-    if (span) span.textContent = iptvNowNext(progs);
+  // Pack units into chunks: first ~48 cards synchronous (fast entry
+  // paint), then ~64 per frame until everything is in the DOM.
+  const jobs = [];
+  let budget = 48;
+  let cur = [];
+  let curCards = 0;
+  const flush = () => {
+    if (!cur.length) return;
+    const run = cur;
+    jobs.push(() => run.forEach((u) => u()));
+    cur = [];
+    curCards = 0;
+    budget = 64;
+  };
+  units.forEach((u) => {
+    if (curCards > 0 && curCards + u.cards > budget) flush();
+    cur.push(u.fn);
+    curCards += u.cards;
+    if (curCards >= budget) flush();
   });
-  scheduleLatencyMeasureAfterPaint();
+  flush();
+  const restoreEpg = () => {
+    // Restore already-fetched EPG lines after a re-render.
+    Object.entries(state.iptv.epg).forEach(([id, progs]) => {
+      const span = document.getElementById('epg-' + id);
+      if (span) span.textContent = iptvNowNext(progs);
+    });
+  };
+  progressiveRender('iptv', els.iptvBrowseBody, jobs, () => {
+    iptvBrowseRenderedKey = renderKey;
+    restoreEpg();
+    scheduleLatencyMeasureAfterPaint();
+  }, prevHeight);
+  if (jobs.length > 1) {
+    // First chunk is on screen: EPG lines + visible badges now,
+    // not after the last chunk lands.
+    restoreEpg();
+    scheduleLatencyMeasureAfterPaint();
+  }
+  return true;
 }
-
 // --- latency + health badges ------------------------------------------------
 // Every Krira channel card + IPTV live row carries a corner chip
 // that morphs by health: "123ms" when online (fast <150 ms, slow
@@ -6740,8 +7283,9 @@ function updateLatBadges(kind, playlistId, id) {
       return;
     }
   }
-  // No index yet (result before the first measure pass): scan once.
-  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
+  // No index yet (result before the first measure pass): scan the
+  // visible container once. Hidden badges paint from cache on entry.
+  latBadgesInRoots().forEach((el) => {
     if (el.dataset.latKind === kind
         && el.dataset.latId === String(id)
         && (el.dataset.latPlaylist || '') === String(playlistId || '')) {
@@ -6872,9 +7416,37 @@ function paintLatUnknown(kind, ids) {
   });
   if (indexed) return;
   const wanted = new Set(ids.map(String));
-  document.querySelectorAll('[data-lat-badge]').forEach((el) => {
+  latBadgesInRoots().forEach((el) => {
     if (el.dataset.latKind === kind && wanted.has(el.dataset.latId)) paint(el);
   });
+}
+
+// Badge scan scope: only the container actually on screen. Retained
+// DOM from other tabs (Channels + IPTV grids can hold 800+ badges)
+// is never walked, rect'd or painted while hidden; its badges paint
+// from cache when that tab is entered and scanned then.
+function latScanRoots() {
+  const searchOpen = els.globalSearchResults
+    && !els.globalSearchResults.classList.contains('hidden');
+  if (searchOpen) return [els.globalSearchResults];
+  if (state.tab === 'channels') return [els.channelGrid];
+  if (state.tab === 'iptv') {
+    if (state.iptv.sub === 'browse') return [els.iptvBrowseBody];
+    if (state.iptv.sub === 'customBrowse' && els.customBrowseBody) {
+      return [els.customBrowseBody];
+    }
+    return []; // playlist list / forms carry no badges
+  }
+  return [];
+}
+function latBadgesInRoots() {
+  const out = [];
+  latScanRoots().forEach((root) => {
+    if (root && root.querySelectorAll) {
+      out.push(...root.querySelectorAll('[data-lat-badge]'));
+    }
+  });
+  return out;
 }
 
 async function measureLatency(force) {
@@ -6885,7 +7457,7 @@ async function measureLatency(force) {
   // Read phase first, write phase after: interleaving badge paints
   // (writes) with getBoundingClientRect (reads) forced a fresh
   // layout per badge — hundreds of reflows inside one scroll pass.
-  const badges = [...document.querySelectorAll('[data-lat-badge]')];
+  const badges = latBadgesInRoots();
   rebuildLatBadgeIndex(badges);
   const vh = window.innerHeight || 800;
   const scanned = [];

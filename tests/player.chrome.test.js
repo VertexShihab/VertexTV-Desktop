@@ -104,9 +104,9 @@ test('left-click hides all chrome; deliberate move shows it; jitter does not', a
   await sleep(300);
   assert.equal(h.root.classList.contains('idle'), true, 'click hides chrome');
   assert.equal(h.video.paused, false, 'click never pauses');
-  h.fire('mousemove', { target: h.video, clientX: 804, clientY: 453 });
+  h.fire('pointermove', { buttons: 0, target: h.video, clientX: 804, clientY: 453 });
   assert.equal(h.root.classList.contains('idle'), true, 'jitter keeps it hidden');
-  h.fire('mousemove', { target: h.video, clientX: 900, clientY: 500 });
+  h.fire('pointermove', { buttons: 0, target: h.video, clientX: 900, clientY: 500 });
   assert.equal(h.root.classList.contains('idle'), false, 'deliberate move shows chrome');
 });
 
@@ -197,7 +197,7 @@ test('tap drift while finger down does not wake-then-retoggle', async () => {
   h.P._hideChrome({ x: 800, y: 450 });
   h.fire('pointerdown', { button: 0, pointerId: 7, target: h.video, clientX: 800, clientY: 450 });
   h.fire('pointermove', { buttons: 1, target: h.video, clientX: 900, clientY: 500 });
-  h.fire('mousemove', { target: h.video, clientX: 900, clientY: 500 });
+  h.fire('pointermove', { buttons: 1, target: h.video, clientX: 920, clientY: 510 });
   assert.equal(h.root.classList.contains('idle'), true, 'move during press does not wake');
   h.fire('pointerup', { button: 0, pointerId: 7, target: h.video, clientX: 806, clientY: 454 });
   await sleep(300);
@@ -323,9 +323,14 @@ test('mini drags anywhere, clamps to window, remembers spot; click pauses, dblcl
   // Drag from bottom-right toward top-left.
   h.fire('pointerdown', { button: 0, pointerId: 3, target: h.video, clientX: 1200, clientY: 700 });
   h.fire('pointermove', { buttons: 1, pointerId: 3, target: h.video, clientX: 200, clientY: 200 });
+  // During the drag the box moves by transform only (no left/top
+  // layout writes); left/top commit on release, same final spot.
+  assert.equal(h.root.style.transform, 'translate(-1000px, -500px)');
+  assert.equal(h.root.style.left, '', 'left untouched mid-drag');
+  h.fire('pointerup', { button: 0, pointerId: 3, target: h.video, clientX: 200, clientY: 200 });
   assert.equal(h.root.style.left, '64px');
   assert.equal(h.root.style.top, '148px');
-  h.fire('pointerup', { button: 0, pointerId: 3, target: h.video, clientX: 200, clientY: 200 });
+  assert.equal(h.root.style.transform, '', 'transform cleared on commit');
   h.fire('click', { button: 0, target: h.video, clientX: 200, clientY: 200 });
   await sleep(300);
   assert.equal(h.video.paused, false, 'drag end click does not play/pause');

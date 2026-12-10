@@ -18,8 +18,10 @@
 //! plus logo + shortName (abbreviation) for the Watch join.
 
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::State;
 use tokio::sync::Semaphore;
 
@@ -90,23 +92,54 @@ fn read_cache(dir: &std::path::Path, date: &str) -> Option<Vec<Value>> {
     }
 }
 
-fn write_cache(dir: &std::path::Path, date: &str, data: &[Value]) {
+fn write_cache(dir: &Path, date: &str, data: &[Value]) {
     if data.is_empty() || std::fs::create_dir_all(dir).is_err() {
         return;
     }
+    // Serialize the slice directly (no cloned array value), and
+    // skip the write when the content is unchanged since the last
+    // landed write for this date.
+    let Ok(text) = serde_json::to_string(data) else {
+        return;
+    };
+    use sha2::{Digest, Sha256};
+    static WRITTEN: OnceLock<Mutex<HashMap<(PathBuf, String), [u8; 32]>>> = OnceLock::new();
+    let hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+    let slot = (dir.to_path_buf(), date.to_string());
+    {
+        let written = WRITTEN
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        if written.get(&slot) == Some(&hash) && dir.join(cache_file(date)).exists() {
+            return;
+        }
+    }
     let tmp = dir.join(format!("{}.tmp", cache_file(date)));
-    if std::fs::write(&tmp, Value::Array(data.to_vec()).to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(cache_file(date)));
+    if std::fs::write(&tmp, text).is_ok()
+        && std::fs::rename(&tmp, dir.join(cache_file(date))).is_ok()
+    {
+        // Recorded only once the write has actually landed.
+        WRITTEN
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(slot, hash);
     }
 }
 
 fn team(c: &Value) -> Value {
-    let t = c.get("team").cloned().unwrap_or_else(|| json!({}));
+    let t = c.get("team");
+    let field = |key: &str| {
+        t.and_then(|t| t.get(key))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+    };
     json!({
-        "name": t.get("displayName").and_then(|x| x.as_str()).unwrap_or(""),
-        "shortName": t.get("abbreviation").and_then(|x| x.as_str()).unwrap_or(""),
-        "altName": t.get("shortDisplayName").and_then(|x| x.as_str()).unwrap_or(""),
-        "logo": t.get("logo").and_then(|x| x.as_str()).unwrap_or(""),
+        "name": field("displayName"),
+        "shortName": field("abbreviation"),
+        "altName": field("shortDisplayName"),
+        "logo": field("logo"),
     })
 }
 
@@ -127,12 +160,18 @@ fn goal(c: &Value, started: bool) -> Value {
 /// ESPN status -> API-Sports-ish {short,long,elapsed} the Scores
 /// UI already classifies (live minute / HT / FT / NS + kickoff).
 fn status(comp: &Value) -> (Value, bool) {
-    let st = comp.get("status").cloned().unwrap_or_else(|| json!({}));
-    let ty = st.get("type").cloned().unwrap_or_else(|| json!({}));
-    let name = ty.get("name").and_then(|x| x.as_str()).unwrap_or("");
-    let state = ty.get("state").and_then(|x| x.as_str()).unwrap_or("");
+    let st = comp.get("status");
+    let ty = st.and_then(|st| st.get("type"));
+    let name = ty
+        .and_then(|ty| ty.get("name"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let state = ty
+        .and_then(|ty| ty.get("state"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
     let clock = st
-        .get("displayClock")
+        .and_then(|st| st.get("displayClock"))
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .trim()
@@ -163,7 +202,7 @@ fn status(comp: &Value) -> (Value, bool) {
         ("HT", "Halftime".to_string(), Some(45), true)
     } else if state == "post"
         || ty
-            .get("completed")
+            .and_then(|ty| ty.get("completed"))
             .and_then(|x| x.as_bool())
             .unwrap_or(false)
     {
@@ -203,23 +242,20 @@ fn status(comp: &Value) -> (Value, bool) {
 /// Normalize one ESPN scoreboard payload for a curated league.
 pub fn normalize(payload: &Value, slug: &str, lname: &str, country: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    let events = payload
-        .get("events")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for e in &events {
-        let comp = e
+    let Some(events) = payload.get("events").and_then(|x| x.as_array()) else {
+        return out;
+    };
+    for e in events {
+        let Some(comp) = e
             .get("competitions")
             .and_then(|x| x.as_array())
             .and_then(|a| a.first())
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let competitors = comp
-            .get("competitors")
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
+        else {
+            continue;
+        };
+        let Some(competitors) = comp.get("competitors").and_then(|x| x.as_array()) else {
+            continue;
+        };
         let home = competitors
             .iter()
             .find(|c| c.get("homeAway").and_then(|x| x.as_str()) == Some("home"))
@@ -231,7 +267,7 @@ pub fn normalize(payload: &Value, slug: &str, lname: &str, country: &str) -> Vec
         let (Some(home), Some(away)) = (home, away) else {
             continue;
         };
-        let (status, started) = status(&comp);
+        let (status, started) = status(comp);
         out.push(json!({
             "teams": { "home": team(home), "away": team(away) },
             "goals": { "home": goal(home, started), "away": goal(away, started) },
@@ -264,6 +300,56 @@ pub fn get_espn_scores_cached(
     }
 }
 
+/// How long a fetched ESPN result is reused from memory. Shorter
+/// than the frontend's 45 s visible-page poll, so every poll still
+/// fetches fresh exactly as before; this only dedupes duplicate /
+/// concurrent calls inside the window (page open + poll + date
+/// strip can all ask for the same date at once).
+const MEM_TTL: Duration = Duration::from_secs(40);
+
+/// Memory cache key: (cache dir, date, allow_cache). The
+/// allow_cache flag is part of the key so a fresh-only (today)
+/// call can never be served rows that were merged with last-good
+/// cache, and vice versa — the frontend's ESPN -> Vertex -> cached
+/// fallback order is unchanged.
+type MemKey = (PathBuf, String, bool);
+
+fn mem_cache() -> &'static Mutex<HashMap<MemKey, (Arc<Vec<Value>>, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<MemKey, (Arc<Vec<Value>>, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mem_get(key: &MemKey) -> Option<Arc<Vec<Value>>> {
+    let cache = mem_cache().lock().unwrap();
+    match cache.get(key) {
+        Some((rows, at)) if at.elapsed() < MEM_TTL => Some(Arc::clone(rows)),
+        _ => None,
+    }
+}
+
+fn mem_put(key: MemKey, rows: Arc<Vec<Value>>) {
+    let mut cache = mem_cache().lock().unwrap();
+    // Opportunistic prune so browsing many dates cannot grow the
+    // cache without bound.
+    cache.retain(|_, (_, at)| at.elapsed() < MEM_TTL);
+    cache.insert(key, (rows, Instant::now()));
+}
+
+/// One in-flight fetch lock per memory key (single-flight):
+/// concurrent callers for the same date + mode share one 35-league
+/// fetch instead of stampeding ESPN in parallel.
+fn flight_lock(key: &MemKey) -> Arc<tokio::sync::Mutex<()>> {
+    static FLIGHTS: OnceLock<Mutex<HashMap<MemKey, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut flights = FLIGHTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    if flights.len() > 64 {
+        flights.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    Arc::clone(flights.entry(key.clone()).or_default())
+}
+
 #[tauri::command]
 pub async fn get_espn_scores(
     state: State<'_, crate::AppState>,
@@ -279,7 +365,36 @@ pub async fn get_espn_scores(
     if !valid_date(&date) {
         return Err("invalid date (expected YYYYMMDD)".to_string());
     }
-    let client = state.api.client();
+    let key: MemKey = (state.cache_dir.clone(), date.clone(), allow_cache);
+    if let Some(rows) = mem_get(&key) {
+        return Ok(Value::Array((*rows).clone()));
+    }
+    // Single-flight: wait for any in-flight fetch of this exact
+    // key, then re-check the memory cache before fetching. A
+    // failed leader caches nothing, so the next waiter retries as
+    // the new leader (errors are never cached or shared).
+    let flight = flight_lock(&key);
+    let _guard = flight.lock().await;
+    if let Some(rows) = mem_get(&key) {
+        return Ok(Value::Array((*rows).clone()));
+    }
+    let rows = fetch_espn_scores(&state.api.client(), &state.cache_dir, &date, allow_cache).await?;
+    mem_put(key, Arc::clone(&rows));
+    Ok(Value::Array((*rows).clone()))
+}
+
+/// One full ESPN fetch cycle for a date: all curated leagues in
+/// parallel, deduped, with the last-good disk cache merged/served
+/// exactly as `allow_cache` dictates. The disk write lands on the
+/// background persist queue.
+async fn fetch_espn_scores(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    date: &str,
+    allow_cache: bool,
+) -> Result<Arc<Vec<Value>>, String> {
+    let client = client.clone();
+    let date = date.to_string();
     // Parallel per-league fetch, throttled to 8 in flight so a
     // 45s visible-page poll never bursts ESPN.
     let sem = Arc::new(Semaphore::new(8));
@@ -327,8 +442,8 @@ pub async fn get_espn_scores(
         // serve last-good; fresh-only (today) errors so the
         // frontend falls back to Vertex scores before cache.
         if allow_cache {
-            if let Some(cached) = read_cache(&state.cache_dir, &date) {
-                return Ok(Value::Array(cached));
+            if let Some(cached) = read_cache(cache_dir, &date) {
+                return Ok(Arc::new(cached));
             }
         }
         return Err(if last_err.is_empty() {
@@ -352,7 +467,7 @@ pub async fn get_espn_scores(
     // Fresh-only mode skips this too — no cached rows at all
     // until the Vertex fallback has had its turn.
     if allow_cache && ok_leagues.len() < LEAGUES.len() {
-        if let Some(cached) = read_cache(&state.cache_dir, &date) {
+        if let Some(cached) = read_cache(cache_dir, &date) {
             for row in cached {
                 let slug = row.get("leagueSlug").and_then(|x| x.as_str()).unwrap_or("");
                 if !ok_leagues.contains(slug) {
@@ -361,10 +476,12 @@ pub async fn get_espn_scores(
             }
         }
     }
+    let out = Arc::new(out);
     if !out.is_empty() {
-        write_cache(&state.cache_dir, &date, &out);
+        let (dir, date, rows) = (cache_dir.to_path_buf(), date.clone(), Arc::clone(&out));
+        crate::last_good::spawn_persist(move || write_cache(&dir, &date, &rows));
     }
-    Ok(Value::Array(out))
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -444,6 +561,28 @@ mod tests {
         );
         assert_eq!(ns[0]["status"]["short"], "NS");
         assert!(ns[0]["goals"]["home"].is_null());
+    }
+
+    #[test]
+    fn mem_cache_keys_separate_allow_cache_modes() {
+        let dir = std::env::temp_dir().join("vertex-espn-mem-test");
+        let fresh_key: MemKey = (dir.clone(), "20261210".to_string(), false);
+        let cached_key: MemKey = (dir, "20261210".to_string(), true);
+        mem_put(fresh_key.clone(), Arc::new(vec![json!({"n": 1})]));
+        // Same date, other mode: no hit (fresh-only rows must never
+        // leak into cache-allowed mode or the reverse).
+        assert!(mem_get(&cached_key).is_none());
+        let hit = mem_get(&fresh_key).expect("fresh-mode hit");
+        assert_eq!(hit[0]["n"], 1);
+        // The flight lock is stable per key and distinct across modes.
+        assert!(Arc::ptr_eq(
+            &flight_lock(&fresh_key),
+            &flight_lock(&fresh_key)
+        ));
+        assert!(!Arc::ptr_eq(
+            &flight_lock(&fresh_key),
+            &flight_lock(&cached_key)
+        ));
     }
 
     #[test]

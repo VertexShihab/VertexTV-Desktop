@@ -362,6 +362,9 @@
     _behindPaintedS: -1,   // last behind-live second painted (avoid per-frame text writes)
     _badgeDims: '',        // last videoWidth x videoHeight the quality badge painted
     _paintQueued: false,   // a rAF-coalesced _paintTime is already scheduled
+    _miniPos: null,        // last clamped mini { x, y } (resize clamp without a rect read)
+    _miniSize: null,       // last measured mini { w, h } (drag/resize clamp cache)
+    _miniSaveTimer: null,  // debounced mini-position localStorage save (window resize)
     _liveDelayS: 0,        // DASH liveDelay the current stream attached with (live-position maths)
   };
 
@@ -372,9 +375,13 @@
   // dead end. Playing again hands the picture back to the idle timer.
   P._wake = function (hold) {
     P._clickHiddenAt = null;
-    els.root.classList.remove('idle');
+    // Already awake (the common pointermove case): the chrome and
+    // top bars are already in their shown state, so only the idle
+    // timer needs work — no class writes, no top-bar re-sync.
+    const wasIdle = els.root.classList.contains('idle');
+    if (wasIdle) els.root.classList.remove('idle');
     clearTimeout(P._idle);
-    P._syncTopBars(); // bars return with the chrome (wake = mouse move)
+    if (wasIdle) P._syncTopBars(); // bars return with the chrome (wake = mouse move)
     if (hold || P._overChrome || P.menuOpen) return; // sheet open: chrome stays up
     P._idle = setTimeout(() => {
       if (!els.video.paused && !P.menuOpen && !P._overChrome) els.root.classList.add('idle');
@@ -2129,6 +2136,14 @@
     }
   };
 
+  // Write-on-change DOM writes: _paintTime/_paintBuffer run on
+  // timeupdate/progress, and at the live edge (or a stalled buffer)
+  // the label and widths are identical paint after paint. Comparing
+  // against the live DOM value (not a cached copy) keeps this safe
+  // when the scrub painter wrote the same elements in between.
+  const setText = (el, txt) => { if (el.textContent !== txt) el.textContent = txt; };
+  const setStyle = (el, prop, val) => { if (el.style[prop] !== val) el.style[prop] = val; };
+
   P._paintTime = function () {
     const v = els.video;
     if (P.pendingSeek != null) {
@@ -2152,8 +2167,8 @@
       P._paintSeekState(dvr, true);
       let ratio = 1; // at the live edge: pinned far right
       if (P._behindLive) {
-        els.time.textContent = '-' + fmtClock(P._behindSeconds())
-          + (dvr ? ' / ' + fmtClock(dvr.span) : '') + ' behind live';
+        setText(els.time, '-' + fmtClock(P._behindSeconds())
+          + (dvr ? ' / ' + fmtClock(dvr.span) : '') + ' behind live');
         if (dvr) {
           ratio = Math.max(0, Math.min(1, (v.currentTime - dvr.start) / dvr.span));
         } else {
@@ -2165,17 +2180,17 @@
           ratio = span > 0 ? Math.max(0, Math.min(1, (v.currentTime - win.start) / span)) : 0;
         }
       } else {
-        els.time.textContent = 'LIVE';
+        setText(els.time, 'LIVE');
       }
-      els.fill.style.width = (ratio * 100) + '%';
-      els.thumb.style.left = (ratio * 100) + '%';
+      setStyle(els.fill, 'width', (ratio * 100) + '%');
+      setStyle(els.thumb, 'left', (ratio * 100) + '%');
       return;
     }
     P._paintSeekState(null, false);
-    els.time.textContent = fmt(v.currentTime) + ' / ' + fmt(v.duration);
+    setText(els.time, fmt(v.currentTime) + ' / ' + fmt(v.duration));
     const ratio = v.duration ? v.currentTime / v.duration : 0;
-    els.fill.style.width = (ratio * 100) + '%';
-    els.thumb.style.left = (ratio * 100) + '%';
+    setStyle(els.fill, 'width', (ratio * 100) + '%');
+    setStyle(els.thumb, 'left', (ratio * 100) + '%');
   };
 
   // timeupdate fires ~4x/s and _paintTime writes text + two style
@@ -2198,20 +2213,22 @@
       // bar spans the whole track too (buffered.end / Infinity
       // would paint 0%).
       const dvr = (P.ctx && P.ctx.isLive) ? P._dvrWindow() : null;
-      if (!dvr) { els.buffer.style.width = '100%'; return; }
+      if (!dvr) { setStyle(els.buffer, 'width', '100%'); return; }
       const ratio = Math.max(0, Math.min(1, (P._bufEnd() - dvr.start) / dvr.span));
-      els.buffer.style.width = (ratio * 100) + '%';
+      setStyle(els.buffer, 'width', (ratio * 100) + '%');
       return;
     }
     if (!v.duration || !v.buffered.length) return;
     const end = v.buffered.end(v.buffered.length - 1) / v.duration;
-    els.buffer.style.width = Math.min(100, end * 100) + '%';
+    setStyle(els.buffer, 'width', Math.min(100, end * 100) + '%');
   };
 
   // Seek position (0..1) from a pointer event on the track
   // (AniStation seekRatio): the track's own box, clamped.
-  P._seekRatio = function (e) {
-    const r = els.track.getBoundingClientRect();
+  // `rect` lets hover/scrub pass the track box measured once for
+  // the whole gesture instead of forcing layout per pointermove.
+  P._seekRatio = function (e, rect) {
+    const r = rect || els.track.getBoundingClientRect();
     return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
   };
 
@@ -2339,11 +2356,19 @@
   // mode; closing the player clears it. Mini restores the full app
   // title bar (player-mode off) so the list is browsable.
   const MINI_POS_KEY = 'vertex.miniPlayerPos';
-  P._clampMiniPos = function (x, y) {
-    const r = els.root.getBoundingClientRect
-      ? els.root.getBoundingClientRect() : null;
-    const w = (r && r.width) || 360;
-    const h = (r && r.height) || 236;
+  // `size` ({ w, h }) lets drag/resize clamp against the box
+  // measured once instead of a getBoundingClientRect per move;
+  // a fresh measure refreshes the cache for those paths.
+  P._clampMiniPos = function (x, y, size) {
+    let w = size && size.w;
+    let h = size && size.h;
+    if (!w || !h) {
+      const r = els.root.getBoundingClientRect
+        ? els.root.getBoundingClientRect() : null;
+      w = (r && r.width) || 360;
+      h = (r && r.height) || 236;
+      P._miniSize = { w, h };
+    }
     const vw = window.innerWidth
       || (document.documentElement && document.documentElement.clientWidth) || w;
     const vh = window.innerHeight
@@ -2353,19 +2378,37 @@
       y: Math.max(0, Math.min(y, Math.max(0, vh - h))),
     };
   };
-  P._setMiniPos = function (x, y, save) {
-    const pos = P._clampMiniPos(x, y);
+  P._setMiniPos = function (x, y, save, size) {
+    const pos = P._clampMiniPos(x, y, size);
+    P._miniPos = pos;
+    els.root.style.transform = ''; // left/top are authoritative again (drag end)
     els.root.style.left = pos.x + 'px';
     els.root.style.top = pos.y + 'px';
     els.root.style.right = 'auto';
     els.root.style.bottom = 'auto';
     if (save) {
+      // An immediate save (drag end) supersedes any debounced
+      // resize save still holding an older spot.
+      clearTimeout(P._miniSaveTimer);
+      P._miniSaveTimer = null;
       try { localStorage.setItem(MINI_POS_KEY, JSON.stringify(pos)); } catch { /* private mode */ }
     }
     return pos;
   };
+  // Window-resize clamp paints at once but persists debounced:
+  // a drag-resize fires resize continuously, and a localStorage
+  // write per event is pure churn — only the settled spot matters.
+  P._saveMiniPosSoon = function (pos) {
+    clearTimeout(P._miniSaveTimer);
+    P._miniSaveTimer = setTimeout(() => {
+      P._miniSaveTimer = null;
+      try { localStorage.setItem(MINI_POS_KEY, JSON.stringify(pos)); } catch { /* private mode */ }
+    }, 250);
+  };
   P._clearMiniPosInline = function () {
+    P._miniPos = null;
     if (!els.root.style) return;
+    els.root.style.transform = '';
     els.root.style.left = '';
     els.root.style.top = '';
     els.root.style.right = '';
@@ -2782,6 +2825,9 @@
     ['T', 'Show time / speed'],
     ['Esc', 'Close settings, then player'],
   ];
+  // Shortcut rows are static: build their HTML once, not on every
+  // sheet re-render (quality/server/speed/aspect picks re-render).
+  const KEYS_HTML = KEYS_HELP.map(([k, a]) => '<div class="p-sheet-row"><div class="row-head"><div><div class="lbl">' + escHtml(k) + '</div></div></div><div class="val">' + escHtml(a) + '</div></div>').join('');
 
   P._renderMenu = function (preservePop) {
     if (!P.menuOpen) return;
@@ -2811,7 +2857,7 @@
     const keysOpen = (() => { try { return localStorage.getItem('vertex.player.keysOpen') === '1'; } catch { return false; } })();
     html += '<button type="button" class="p-keys-head" id="keysToggle" aria-expanded="' + keysOpen + '" aria-controls="keysList"><span>Keyboard shortcuts</span><span class="row-chev">' + SVG.chevronDown + '</span></button>';
     html += '<div class="p-keys-list' + (keysOpen ? ' open' : '') + '" id="keysList">'
-      + KEYS_HELP.map(([k, a]) => '<div class="p-sheet-row"><div class="row-head"><div><div class="lbl">' + escHtml(k) + '</div></div></div><div class="val">' + escHtml(a) + '</div></div>').join('') + '</div>';
+      + KEYS_HTML + '</div>';
     // Diagnostics footer (AniStation): one muted line — how long the
     // stream took to reach its first frame. "—" until it has.
     const ttf = P._diag && P._diag.tFirstFrame
@@ -3649,7 +3695,7 @@
     // the video NEVER pauses and NEVER fullscreens. It toggles ALL
     // player chrome: chrome visible → hide everything (idle class);
     // chrome hidden → show everything (wake). Mouse move also shows
-    // it (see the mousemove handler below), and the 3 s idle timer
+    // it (see the pointermove handler below), and the 3 s idle timer
     // hides it again on its own. Single vs double click is separated
     // by a 220 ms timer; a press held > 400 ms is a hold, not a click,
     // and fires no toggle on release. Handlers live on the <video>
@@ -3683,7 +3729,7 @@
     // (two-finger gesture) or pointercancel kills the tap, and
     // two-finger scroll stays a wheel event — untouched here.
     let tapDown = null; // { id, x, y, t, target }
-    let miniDrag = null; // { id, startX, startY, origLeft, origTop, moved }
+    let miniDrag = null; // { id, startX, startY, origLeft, origTop, size, pos, moved }
     const activePointers = new Set();
     let suppressClickUntil = 0;
     els.root.addEventListener('pointerdown', (e) => {
@@ -3702,25 +3748,61 @@
       // suppressed); a still press stays a click (play/pause).
       if (P.mini && !(e.target.closest
           && e.target.closest('button, input, select, a'))) {
+        // Measure once for the whole drag: size + origin are
+        // cached, moves paint by transform only (below).
         const r = els.root.getBoundingClientRect();
         miniDrag = {
           id, startX: e.clientX || 0, startY: e.clientY || 0,
-          origLeft: r.left || 0, origTop: r.top || 0, moved: false,
+          origLeft: r.left || 0, origTop: r.top || 0,
+          size: { w: r.width || 360, h: r.height || 236 },
+          pos: null, moved: false,
         };
         try { els.root.setPointerCapture(e.pointerId); } catch { /* stub/old engine */ }
       }
     });
+    // ONE pointermove handler for the root: mini drag + chrome
+    // wake. (This used to be three listeners — mini pointermove,
+    // root mousemove and root pointermove — so every mouse move
+    // ran the wake path twice; pointermove covers mouse, touchpad
+    // and pen alike.) The pointer resting on the chrome itself
+    // keeps it up — hiding the bar out from under the button being
+    // aimed at is the one case where going quiet is worse than
+    // clutter; the closest() verdict is cached per target element.
+    let overChromeTarget = null;
     els.root.addEventListener('pointermove', (e) => {
-      if (!miniDrag) return;
+      if (e.target !== overChromeTarget) {
+        overChromeTarget = e.target;
+        P._overChrome = !!(e.target.closest && e.target.closest('.p-top, .p-bottom, #pSheet, #pSheetPop'));
+      }
       const id = e.pointerId != null ? e.pointerId : 'mouse';
-      if (miniDrag.id !== id) return;
-      const dx = (e.clientX || 0) - miniDrag.startX;
-      const dy = (e.clientY || 0) - miniDrag.startY;
-      if (!miniDrag.moved && Math.hypot(dx, dy) <= 4) return;
-      miniDrag.moved = true;
-      els.root.classList.add('dragging');
-      P._setMiniPos(miniDrag.origLeft + dx, miniDrag.origTop + dy, false);
-      if (e.preventDefault) e.preventDefault();
+      if (miniDrag && miniDrag.id === id) {
+        const dx = (e.clientX || 0) - miniDrag.startX;
+        const dy = (e.clientY || 0) - miniDrag.startY;
+        if (!miniDrag.moved && Math.hypot(dx, dy) <= 4) return;
+        if (!miniDrag.moved) {
+          miniDrag.moved = true;
+          els.root.classList.add('dragging');
+        }
+        // Transform only during the drag: no rect read, no
+        // left/top layout writes per move. The clamped target is
+        // remembered and committed to left/top on release.
+        const pos = P._clampMiniPos(miniDrag.origLeft + dx, miniDrag.origTop + dy, miniDrag.size);
+        miniDrag.pos = pos;
+        els.root.style.transform = 'translate(' + (pos.x - miniDrag.origLeft) + 'px, '
+          + (pos.y - miniDrag.origTop) + 'px)';
+        if (e.preventDefault) e.preventDefault();
+        return;
+      }
+      // Finger/button still down (tap drift, drag): not a free
+      // move — waking here would undo the tap toggle that follows.
+      if (e.buttons || tapDown) return;
+      // Click-hidden chrome ignores jitter around the click point;
+      // a deliberate move brings back title, LIVE, controls and
+      // seekbar together. Idle-hidden chrome wakes on any move.
+      if (P._clickHiddenAt && els.root.classList.contains('idle')
+          && Math.hypot((e.clientX || 0) - P._clickHiddenAt.x,
+                        (e.clientY || 0) - P._clickHiddenAt.y) <= 10) return;
+      P._wake();
     });
     els.root.addEventListener('pointerup', (e) => {
       const id = e.pointerId != null ? e.pointerId : 'mouse';
@@ -3730,10 +3812,12 @@
         miniDrag = null;
         els.root.classList.remove('dragging');
         if (drag.moved) {
-          // Remember the spot; the compatibility click must not
-          // play/pause after a drag.
-          const r = els.root.getBoundingClientRect();
-          P._setMiniPos(r.left || 0, r.top || 0, true);
+          // Commit the transform drag to left/top and remember the
+          // spot; the compatibility click must not play/pause
+          // after a drag. No rect read: the clamped target was
+          // tracked per move.
+          const pos = drag.pos || { x: drag.origLeft, y: drag.origTop };
+          P._setMiniPos(pos.x, pos.y, true, drag.size);
           suppressClickUntil = Date.now() + 600;
           tapDown = null;
           return;
@@ -3769,8 +3853,13 @@
       activePointers.delete(id);
       if (tapDown && tapDown.id === id) tapDown = null;
       if (miniDrag && miniDrag.id === id) {
+        const drag = miniDrag;
         miniDrag = null;
         els.root.classList.remove('dragging');
+        // Cancel keeps the dragged spot on screen (unsaved), as
+        // the old left/top drag did — just commit the transform.
+        if (drag.moved && drag.pos) P._setMiniPos(drag.pos.x, drag.pos.y, false, drag.size);
+        else els.root.style.transform = '';
       }
     });
     els.root.addEventListener('click', (e) => {
@@ -3848,21 +3937,42 @@
       const behind = (1 - ratio) * dvr.span;
       return behind < BEHIND_LIVE_MIN_S ? 'LIVE' : '-' + fmtClock(behind);
     };
-    els.track.addEventListener('mousemove', (e) => {
-      if (P.scrubbing) return;
-      const ratio = P._seekRatio(e);
+    // The track box is measured once per hover (invalidated on
+    // leave / window resize / fullscreen change) and tip paints
+    // are rAF-coalesced: a pointermove burst paints once, with the
+    // latest position, and never forces layout per move.
+    let hoverRect = null;
+    let hoverX = null;
+    let hoverQueued = false;
+    const paintHoverTip = () => {
+      hoverQueued = false;
+      if (hoverX == null || P.scrubbing) return;
+      const ratio = P._seekRatio({ clientX: hoverX }, hoverRect);
       if (P.ctx && P.ctx.isLive) {
         const dvr = P._dvrWindow();
         if (!dvr) { els.tip.classList.remove('on'); return; }
-        els.tip.textContent = dvrTip(dvr, ratio);
+        setText(els.tip, dvrTip(dvr, ratio));
       } else {
         if (!isFinite(v.duration)) return;
-        els.tip.textContent = fmt(ratio * (v.duration || 0));
+        setText(els.tip, fmt(ratio * (v.duration || 0)));
       }
-      els.tip.style.left = (ratio * 100) + '%';
-      els.tip.classList.add('on');
+      setStyle(els.tip, 'left', (ratio * 100) + '%');
+      if (!els.tip.classList.contains('on')) els.tip.classList.add('on');
+    };
+    els.track.addEventListener('pointermove', (e) => {
+      if (P.scrubbing) return;
+      if (!hoverRect) hoverRect = els.track.getBoundingClientRect();
+      hoverX = e.clientX || 0;
+      if (hoverQueued) return;
+      if (typeof requestAnimationFrame !== 'function') { paintHoverTip(); return; }
+      hoverQueued = true;
+      requestAnimationFrame(paintHoverTip);
     });
-    els.track.addEventListener('mouseleave', () => { if (!P.scrubbing) els.tip.classList.remove('on'); });
+    els.track.addEventListener('pointerleave', () => {
+      hoverRect = null;
+      hoverX = null;
+      if (!P.scrubbing) els.tip.classList.remove('on');
+    });
     // Seek (AniStation track-pointer pattern): pointerdown on the
     // track -> document pointermove / pointerup, pendingSeek + 5 s
     // seekGuard. Live scrubs inside the DVR window when the
@@ -3875,18 +3985,21 @@
       if (live && !dvr) return;
       if (!live && !isFinite(v.duration)) return;
       P._beginScrub();
+      // Track box measured once for the whole scrub gesture.
+      const trackRect = els.track.getBoundingClientRect();
+      hoverRect = trackRect; // hover after release reuses it until leave/resize
       const paintScrub = (ratio) => {
-        els.fill.style.width = (ratio * 100) + '%';
-        els.thumb.style.left = (ratio * 100) + '%';
-        els.tip.textContent = live ? dvrTip(dvr, ratio) : fmt(ratio * (v.duration || 0));
-        els.tip.style.left = (ratio * 100) + '%';
-        els.time.textContent = live
-          ? (dvrTip(dvr, ratio) === 'LIVE' ? 'LIVE'
-            : dvrTip(dvr, ratio) + ' / ' + fmtClock(dvr.span) + ' behind live')
-          : fmt(ratio * (v.duration || 0)) + ' / ' + fmt(v.duration);
+        setStyle(els.fill, 'width', (ratio * 100) + '%');
+        setStyle(els.thumb, 'left', (ratio * 100) + '%');
+        const tip = live ? dvrTip(dvr, ratio) : fmt(ratio * (v.duration || 0));
+        setText(els.tip, tip);
+        setStyle(els.tip, 'left', (ratio * 100) + '%');
+        setText(els.time, live
+          ? (tip === 'LIVE' ? 'LIVE' : tip + ' / ' + fmtClock(dvr.span) + ' behind live')
+          : fmt(ratio * (v.duration || 0)) + ' / ' + fmt(v.duration));
       };
-      paintScrub(P._seekRatio(e));
-      const move = (ev) => paintScrub(P._seekRatio(ev));
+      paintScrub(P._seekRatio(e, trackRect));
+      const move = (ev) => paintScrub(P._seekRatio(ev, trackRect));
       const up = (ev) => {
         document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
@@ -3896,11 +4009,11 @@
         if (live) {
           // Window recalculated at release: the playlist slid
           // during the drag, the ratio is what the user picked.
-          if (P._dvrSeekToRatio(P._seekRatio(ev)) === false) P._paintTime();
+          if (P._dvrSeekToRatio(P._seekRatio(ev, trackRect)) === false) P._paintTime();
           return;
         }
         if (!v.duration) return;
-        const t = P._seekRatio(ev) * v.duration;
+        const t = P._seekRatio(ev, trackRect) * v.duration;
         P.pendingSeek = t;
         v.currentTime = Math.max(0, Math.min(v.duration, t));
         clearTimeout(P._seekGuard);
@@ -3913,29 +4026,8 @@
       if (P.pendingSeek != null) { clearTimeout(P._seekGuard); P.pendingSeek = null; P._paintTime(); }
     });
 
-    // Idle cursor / control hiding. The pointer resting on the chrome itself
-    // keeps it up — hiding the bar out from under the button being aimed at
-    // is the one case where going quiet is worse than clutter.
-    const onPointerMoveShow = (e) => {
-      P._overChrome = !!(e.target.closest && e.target.closest('.p-top, .p-bottom, #pSheet, #pSheetPop'));
-      // Finger/button still down (tap drift, drag): not a free
-      // move — waking here would undo the tap toggle that follows.
-      if (tapDown) return;
-      // Click-hidden chrome ignores jitter around the click point;
-      // a deliberate move brings back title, LIVE, controls and
-      // seekbar together. Idle-hidden chrome wakes on any move.
-      if (P._clickHiddenAt && els.root.classList.contains('idle')
-          && Math.hypot((e.clientX || 0) - P._clickHiddenAt.x,
-                        (e.clientY || 0) - P._clickHiddenAt.y) <= 10) return;
-      P._wake();
-    };
-    els.root.addEventListener('mousemove', onPointerMoveShow);
-    // Touchpad / pen movement also arrives as pointermove (free
-    // move only — buttons pressed means drag, handled above).
-    els.root.addEventListener('pointermove', (e) => {
-      if (e.buttons) return;
-      onPointerMoveShow(e);
-    });
+    // (Idle cursor / control hiding lives in the single root
+    // pointermove handler above, next to the mini drag.)
 
     // Capture phase, so the player's Escape is answered before any other
     // keydown handler on the page can swallow it.
@@ -4040,6 +4132,7 @@
     }, true);
 
     document.addEventListener('fullscreenchange', () => {
+      hoverRect = null; // track moved with the surface: re-measure on next hover
       P._onFullscreenChange();
       // Leaving fullscreen can land on a maximised window — re-read the
       // state so the title-bar rule stays right.
@@ -4050,9 +4143,20 @@
     // the window behind the player's back — re-read the state, debounced,
     // while the player is open.
     window.addEventListener('resize', () => {
+      hoverRect = null; // track moved with the window: re-measure on next hover
       if (P.mini && !els.root.hidden) {
-        const r = els.root.getBoundingClientRect();
-        P._setMiniPos(r.left || 0, r.top || 0, true); // stay in window
+        // Stay in window: clamp+paint now, persist debounced
+        // (resize fires continuously during a window drag). With
+        // a known spot+size this needs no rect read at all; the
+        // CSS corner default (no inline spot yet) still measures.
+        let pos;
+        if (P._miniPos && P._miniSize) {
+          pos = P._setMiniPos(P._miniPos.x, P._miniPos.y, false, P._miniSize);
+        } else {
+          const r = els.root.getBoundingClientRect();
+          pos = P._setMiniPos(r.left || 0, r.top || 0, false);
+        }
+        P._saveMiniPosSoon(pos);
       }
       if (els.root.hidden) return;
       clearTimeout(P._maxTimer);

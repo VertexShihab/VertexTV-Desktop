@@ -33,8 +33,8 @@ test('Rust: ESPN + dormant FotMob commands registered', () => {
   assert.match(espn, /"arg\.1", "Liga Profesional", "Argentina"/);
   // Live minute + logo normalization.
   assert.match(espn, /displayClock/);
-  assert.match(espn, /"logo": t\.get\("logo"\)/);
-  assert.match(espn, /"shortName": t\.get\("abbreviation"\)/);
+  assert.match(espn, /"logo": field\("logo"\)/);
+  assert.match(espn, /"shortName": field\("abbreviation"\)/);
   // FotMob stays dormant: 401 documented, no token forging, and
   // the frontend never calls it.
   assert.match(fotmob, /HTTP 401/);

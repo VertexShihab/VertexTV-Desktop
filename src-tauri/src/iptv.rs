@@ -61,6 +61,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
 
 use crate::feeds::now_secs;
@@ -1759,9 +1760,25 @@ fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) {
     // Every successful catalog load lands here (add / edit /
     // refresh / background auto-refresh), so this is the one place
     // the encrypted last-good copy is written. An empty catalog
-    // never overwrites a saved non-empty one.
+    // never overwrites a saved non-empty one. The catalog is shared
+    // as an `Arc` between the memory cache and the background
+    // persist job, so neither path clones it and the load that
+    // fetched it never waits on serialize + encrypt + fsync (an
+    // unchanged catalog is hash-skipped inside `put_json`).
+    let catalog = Arc::new(catalog);
     if catalog_total(&catalog) > 0 {
-        persist_catalog(&state.cache_dir, id, &catalog);
+        let (dir, id, catalog) = (
+            state.cache_dir.clone(),
+            id.to_string(),
+            Arc::clone(&catalog),
+        );
+        // Captured now, not when the job runs: deleting the
+        // playlist while the write is queued cancels it instead of
+        // resurrecting the deleted catalog slot.
+        let generation = crate::last_good::slot_generation(&dir, &catalog_last_good_name(&id));
+        crate::last_good::spawn_persist(move || {
+            persist_catalog_at(&dir, &id, &catalog, generation)
+        });
     }
     if let Ok(mut cache) = state.iptv_catalogs.lock() {
         cache.insert(id.to_string(), (catalog, now_secs()));
@@ -1861,7 +1878,16 @@ struct StoredCatalog {
     series: Vec<StoredChannel>,
 }
 
+#[cfg(test)]
 fn persist_catalog(cache_dir: &Path, playlist_id: &str, catalog: &IptvCatalog) {
+    let generation =
+        crate::last_good::slot_generation(cache_dir, &catalog_last_good_name(playlist_id));
+    persist_catalog_at(cache_dir, playlist_id, catalog, generation);
+}
+
+/// `persist_catalog` landing only if the slot was not deleted
+/// since `generation` was captured (background-write path).
+fn persist_catalog_at(cache_dir: &Path, playlist_id: &str, catalog: &IptvCatalog, generation: u64) {
     if catalog_total(catalog) > MAX_PERSISTED_CATALOG_ITEMS {
         eprintln!("[vertex] IPTV catalog too large to persist as last-good, skipped");
         return;
@@ -1872,7 +1898,12 @@ fn persist_catalog(cache_dir: &Path, playlist_id: &str, catalog: &IptvCatalog) {
         series: catalog.series.iter().map(StoredChannel::from).collect(),
     };
     if let Ok(data) = serde_json::to_value(&stored) {
-        crate::last_good::put_json(cache_dir, &catalog_last_good_name(playlist_id), &data);
+        crate::last_good::put_json_at_generation(
+            cache_dir,
+            &catalog_last_good_name(playlist_id),
+            &data,
+            generation,
+        );
     }
 }
 
@@ -1908,7 +1939,7 @@ fn warm_catalog_from_disk(state: &crate::AppState, playlist_id: &str) -> bool {
     if let Ok(mut cache) = state.iptv_catalogs.lock() {
         cache
             .entry(playlist_id.to_string())
-            .or_insert((catalog, saved_at));
+            .or_insert((Arc::new(catalog), saved_at));
         return true;
     }
     false
@@ -1916,8 +1947,7 @@ fn warm_catalog_from_disk(state: &crate::AppState, playlist_id: &str) -> bool {
 
 /// Run `f` against one playlist's cached catalog WITHOUT cloning
 /// it. The catalog cache lives in `AppState` (main.rs) as
-/// `HashMap<String, (IptvCatalog, u64)>`; wrapping the value in an
-/// `Arc` would need a type change there, so instead every reader
+/// `HashMap<String, (Arc<IptvCatalog>, u64)>`; every reader
 /// extracts only what it needs under the lock (views for browse,
 /// one cloned item for resolve, hit rows for search, host names
 /// for ping) and the catalog itself is never copied. `f` must be
@@ -5312,7 +5342,7 @@ pub async fn search_iptv(
         .filter_map(|pl| {
             cache
                 .get(&pl.id)
-                .map(|(cat, _)| (pl.id.as_str(), pl.title.as_str(), cat))
+                .map(|(cat, _)| (pl.id.as_str(), pl.title.as_str(), &**cat))
         })
         .collect();
     Ok(search_in_catalogs(&catalogs, &query))

@@ -175,16 +175,37 @@ pub fn load_device_state(cache_dir: &Path) -> ResolverState {
 }
 
 pub fn save_device_state(cache_dir: &Path, state: &ResolverState) {
-    if std::fs::create_dir_all(cache_dir).is_err() {
-        return;
-    }
     // Only the persisted fields are serialized (the rest are
-    // #[serde(skip)]). Atomic + owner-only: the file carries the
-    // tv_link pass.
-    let _ = crate::last_good::atomic_write_restricted(
-        &cache_dir.join(DEVICE_FILE),
-        serde_json::to_string(state).unwrap_or_default().as_bytes(),
-    );
+    // #[serde(skip)]).
+    let text = serde_json::to_string(state).unwrap_or_default();
+    // Every resolve calls this, usually with nothing changed:
+    // skip the write (create_dir_all + fsync + rename) when the
+    // serialized state matches the last landed write for this dir
+    // and the file is still there. The first save in a process
+    // always writes, so a legacy-only install still gains the
+    // current file name.
+    {
+        use std::sync::{Mutex, OnceLock};
+        static WRITTEN: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, [u8; 32]>>> =
+            OnceLock::new();
+        let hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        let mut written = WRITTEN
+            .get_or_init(|| Mutex::new(Default::default()))
+            .lock()
+            .unwrap();
+        if written.get(cache_dir) == Some(&hash) && cache_dir.join(DEVICE_FILE).exists() {
+            return;
+        }
+        if std::fs::create_dir_all(cache_dir).is_err() {
+            return;
+        }
+        // Atomic + owner-only: the file carries the tv_link pass.
+        if crate::last_good::atomic_write_restricted(&cache_dir.join(DEVICE_FILE), text.as_bytes())
+            .is_ok()
+        {
+            written.insert(cache_dir.to_path_buf(), hash);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

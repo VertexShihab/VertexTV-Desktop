@@ -40,6 +40,7 @@ use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 
@@ -158,12 +159,22 @@ pub fn now_secs() -> u64 {
 /// JSON wins. Errors name the failed step and never include any
 /// part of the body.
 pub fn decrypt_feed(body: &str) -> Result<serde_json::Value, String> {
-    let blob_b64 = match serde_json::from_str::<serde_json::Value>(body.trim()) {
-        Ok(v) => match v.get("data").and_then(|d| d.as_str()) {
-            Some(d) => d.to_string(),
-            None => body.trim().to_string(),
-        },
-        Err(_) => body.trim().to_string(),
+    let trimmed = body.trim();
+    // Only an object body can be the {"data": ...} envelope; a raw
+    // base64 body skips the doomed JSON parse (and the copy).
+    let envelope;
+    let blob_b64: &str = if trimmed.starts_with('{') {
+        envelope = serde_json::from_str::<serde_json::Value>(trimmed).ok();
+        match envelope
+            .as_ref()
+            .and_then(|v| v.get("data"))
+            .and_then(|d| d.as_str())
+        {
+            Some(d) => d,
+            None => trimmed,
+        }
+    } else {
+        trimmed
     };
     let raw = B64
         .decode(blob_b64.as_bytes())
@@ -171,15 +182,35 @@ pub fn decrypt_feed(body: &str) -> Result<serde_json::Value, String> {
     if raw.len() <= 16 {
         return Err("feed blob too short (no IV + ciphertext)".to_string());
     }
-    // New key first, legacy fallback. Both failing reports the
-    // legacy-key error (the key the current feeds use), so the
-    // failure still names the real step.
-    for key in [FEED_KEY_V2, FEED_KEY] {
-        if let Ok(value) = decrypt_feed_with_key(&raw, key) {
-            return Ok(value);
+    // The last key that worked goes first (0 = unknown yet, the
+    // historical new-key-first order; 1 = v2, 2 = legacy), so a
+    // feed still on the legacy key does not pay a failed AES +
+    // JSON attempt on every fetch. Both keys are always tried, so
+    // a server-side rotation is picked up on the next fetch; both
+    // failing reports the legacy-key error (the key the current
+    // feeds use), so the failure still names the real step.
+    static LAST_WORKING_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let order: [(u8, &[u8]); 2] =
+        if LAST_WORKING_KEY.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+            [(2, FEED_KEY), (1, FEED_KEY_V2)]
+        } else {
+            [(1, FEED_KEY_V2), (2, FEED_KEY)]
+        };
+    let mut legacy_error = None;
+    for (tag, key) in order {
+        match decrypt_feed_with_key(&raw, key) {
+            Ok(value) => {
+                LAST_WORKING_KEY.store(tag, std::sync::atomic::Ordering::Relaxed);
+                return Ok(value);
+            }
+            Err(e) => {
+                if tag == 2 {
+                    legacy_error = Some(e);
+                }
+            }
         }
     }
-    decrypt_feed_with_key(&raw, FEED_KEY)
+    Err(legacy_error.expect("legacy key was tried"))
 }
 
 /// Decrypt one decoded feed blob with one key: key = SHA-256 of the
@@ -189,9 +220,8 @@ fn decrypt_feed_with_key(raw: &[u8], key: &[u8]) -> Result<serde_json::Value, St
     let aes_key = Sha256::digest(key);
     let (iv, ciphertext) = raw.split_at(16);
     let decryptor = cbc::Decryptor::<Aes256>::new(aes_key.as_slice().into(), iv.into());
-    let buf = ciphertext.to_vec();
     let plain = decryptor
-        .decrypt_padded_vec_mut::<Pkcs7>(&buf)
+        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
         .map_err(|e| format!("feed AES-CBC decrypt failed: {e}"))?;
     let text = String::from_utf8(plain).map_err(|e| format!("feed plaintext is not UTF-8: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("feed plaintext is not JSON: {e}"))
@@ -342,25 +372,41 @@ impl RuntimeConfig {
 // Cache helpers
 // ---------------------------------------------------------------------------
 
-fn read_cache(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+fn read_cache(cache_dir: &Path, file: &str) -> Option<(Arc<serde_json::Value>, u64)> {
     let text = std::fs::read_to_string(cache_dir.join(file)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let fetched_at = value.get("fetched_at")?.as_u64()?;
-    let data = value.get("data")?.clone();
-    Some((data, fetched_at))
+    // Take the feed out of the envelope instead of cloning it; the
+    // Arc is what the memory cache and every reader share.
+    let data = value.as_object_mut()?.remove("data")?;
+    Some((Arc::new(data), fetched_at))
 }
 
 fn write_cache(cache_dir: &Path, file: &str, data: &serde_json::Value) {
-    let envelope = serde_json::json!({"fetched_at": now_secs(), "data": data});
+    // Same envelope shape as before, built around the serialized
+    // feed so the payload is never cloned into an envelope value.
+    let text = format!(
+        "{{\"fetched_at\":{},\"data\":{}}}",
+        now_secs(),
+        serde_json::to_string(data).unwrap_or_else(|_| "null".to_string())
+    );
     // Atomic + owner-only: this file is the last-good copy, so a
     // crash mid-write must leave the previous feed intact, and the
     // decrypted JSON (stream tokens included) stays owner-readable.
-    let _ = crate::last_good::atomic_write_restricted(
-        &cache_dir.join(file),
-        serde_json::to_string(&envelope)
-            .unwrap_or_default()
-            .as_bytes(),
-    );
+    let _ =
+        crate::last_good::atomic_write_restricted(cache_dir.join(file).as_path(), text.as_bytes());
+}
+
+/// `write_cache` on the background persist queue: serializing +
+/// fsyncing a multi-MB feed never blocks the load that fetched it.
+/// The memory cache is updated synchronously by the caller, so
+/// readers in this process see the new feed immediately either way.
+fn write_cache_background(
+    cache_dir: std::path::PathBuf,
+    file: String,
+    data: Arc<serde_json::Value>,
+) {
+    crate::last_good::spawn_persist(move || write_cache(&cache_dir, &file, &data));
 }
 
 /// Does a decoded feed actually carry content? A fetch can succeed
@@ -408,12 +454,17 @@ fn accept_or_stale(
     cache_dir: &Path,
     cache_file: &str,
     fetched: Result<serde_json::Value, String>,
-) -> Result<(serde_json::Value, u64), String> {
+) -> Result<(Arc<serde_json::Value>, u64), String> {
     match fetched {
         Ok(json) if feed_has_content(&json) => {
-            write_cache(cache_dir, cache_file, &json);
+            let json = Arc::new(json);
+            write_cache_background(
+                cache_dir.to_path_buf(),
+                cache_file.to_string(),
+                Arc::clone(&json),
+            );
             let fetched_at = now_secs();
-            feed_mem_put(cache_dir, cache_file, &json, fetched_at);
+            feed_mem_put(cache_dir, cache_file, Arc::clone(&json), fetched_at);
             Ok((json, fetched_at))
         }
         Ok(json) => match stale_cache(cache_dir, cache_file) {
@@ -423,7 +474,7 @@ fn accept_or_stale(
             }
             // Nothing better saved: an empty feed is the truth.
             // Not cached, so the next load retries the network.
-            _ => Ok((json, now_secs())),
+            _ => Ok((Arc::new(json), now_secs())),
         },
         Err(e) => stale_or_error(Err(e), stale_cache(cache_dir, cache_file)),
     }
@@ -452,8 +503,10 @@ fn cache_is_fresh(fetched_at: u64) -> bool {
 // decrypted JSON).
 
 /// Parsed feed JSON by (cache_dir, cache file) with its fetch time.
+/// Values are `Arc`s: a cache hit clones the pointer, never the
+/// whole feed JSON (and never under the lock).
 type FeedMemCache = std::sync::Mutex<
-    std::collections::HashMap<(std::path::PathBuf, String), (serde_json::Value, u64)>,
+    std::collections::HashMap<(std::path::PathBuf, String), (Arc<serde_json::Value>, u64)>,
 >;
 
 fn feed_mem_cache() -> &'static FeedMemCache {
@@ -461,11 +514,11 @@ fn feed_mem_cache() -> &'static FeedMemCache {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn feed_mem_get(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+fn feed_mem_get(cache_dir: &Path, file: &str) -> Option<(Arc<serde_json::Value>, u64)> {
     let cache = feed_mem_cache().lock().unwrap();
     match cache.get(&(cache_dir.to_path_buf(), file.to_string())) {
         Some((data, fetched_at)) if cache_is_fresh(*fetched_at) => {
-            Some((data.clone(), *fetched_at))
+            Some((Arc::clone(data), *fetched_at))
         }
         _ => None,
     }
@@ -473,15 +526,15 @@ fn feed_mem_get(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)
 
 /// Any in-memory entry regardless of age (stale-cache fallback when
 /// a refetch fails outright: old matches beat an error screen).
-fn feed_mem_get_stale(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+fn feed_mem_get_stale(cache_dir: &Path, file: &str) -> Option<(Arc<serde_json::Value>, u64)> {
     let cache = feed_mem_cache().lock().unwrap();
     cache
         .get(&(cache_dir.to_path_buf(), file.to_string()))
-        .map(|(data, fetched_at)| (data.clone(), *fetched_at))
+        .map(|(data, fetched_at)| (Arc::clone(data), *fetched_at))
 }
 
 /// Stale copy of a feed from memory or disk, any age.
-fn stale_cache(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)> {
+fn stale_cache(cache_dir: &Path, file: &str) -> Option<(Arc<serde_json::Value>, u64)> {
     feed_mem_get_stale(cache_dir, file).or_else(|| read_cache(cache_dir, file))
 }
 
@@ -489,9 +542,9 @@ fn stale_cache(cache_dir: &Path, file: &str) -> Option<(serde_json::Value, u64)>
 /// exists. The stale fetch time is preserved, so the next load
 /// retries the network instead of trusting the stale copy afresh.
 fn stale_or_error(
-    result: Result<(serde_json::Value, u64), String>,
-    stale: Option<(serde_json::Value, u64)>,
-) -> Result<(serde_json::Value, u64), String> {
+    result: Result<(Arc<serde_json::Value>, u64), String>,
+    stale: Option<(Arc<serde_json::Value>, u64)>,
+) -> Result<(Arc<serde_json::Value>, u64), String> {
     match (result, stale) {
         (Ok(v), _) => Ok(v),
         (Err(e), Some(stale)) => {
@@ -502,10 +555,10 @@ fn stale_or_error(
     }
 }
 
-fn feed_mem_put(cache_dir: &Path, file: &str, data: &serde_json::Value, fetched_at: u64) {
+fn feed_mem_put(cache_dir: &Path, file: &str, data: Arc<serde_json::Value>, fetched_at: u64) {
     feed_mem_cache().lock().unwrap().insert(
         (cache_dir.to_path_buf(), file.to_string()),
-        (data.clone(), fetched_at),
+        (data, fetched_at),
     );
 }
 
@@ -513,7 +566,10 @@ fn feed_mem_put(cache_dir: &Path, file: &str, data: &serde_json::Value, fetched_
 /// (oldest input fetch + TTL; sooner when the mirror was missing —
 /// see `load_merged_live_feeds`).
 type MergedLiveMemCache = std::sync::Mutex<
-    std::collections::HashMap<std::path::PathBuf, (LiveEventsResult, serde_json::Value, u64)>,
+    std::collections::HashMap<
+        std::path::PathBuf,
+        (Arc<LiveEventsResult>, Arc<serde_json::Value>, u64),
+    >,
 >;
 
 fn merged_live_mem_cache() -> &'static MergedLiveMemCache {
@@ -524,7 +580,7 @@ fn merged_live_mem_cache() -> &'static MergedLiveMemCache {
 /// Merged channels feed by cache dir, with its expiry (same rule as
 /// the merged live cache).
 type MergedChannelsMemCache =
-    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (serde_json::Value, u64)>>;
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Arc<serde_json::Value>, u64)>>;
 
 fn merged_channels_mem_cache() -> &'static MergedChannelsMemCache {
     static CACHE: std::sync::OnceLock<MergedChannelsMemCache> = std::sync::OnceLock::new();
@@ -851,14 +907,14 @@ async fn load_feed_at(
     cache_file: &str,
     path: &str,
     force: bool,
-) -> Result<(serde_json::Value, u64), String> {
+) -> Result<(Arc<serde_json::Value>, u64), String> {
     if !force {
         if let Some(hit) = feed_mem_get(cache_dir, cache_file) {
             return Ok(hit);
         }
         if let Some((cached, fetched_at)) = read_cache(cache_dir, cache_file) {
             if cache_is_fresh(fetched_at) {
-                feed_mem_put(cache_dir, cache_file, &cached, fetched_at);
+                feed_mem_put(cache_dir, cache_file, Arc::clone(&cached), fetched_at);
                 return Ok((cached, fetched_at));
             }
         }
@@ -873,15 +929,19 @@ async fn load_feed(
     cache_file: &str,
     path: &str,
     force: bool,
-) -> Result<serde_json::Value, String> {
-    let (mut feed, fetched_at) = load_feed_at(client, cache_dir, cache_file, path, force).await?;
+) -> Result<Arc<serde_json::Value>, String> {
+    let (feed, fetched_at) = load_feed_at(client, cache_dir, cache_file, path, force).await?;
     // Additive stale marker (frontend may ignore it): present only
     // when the copy served is past the cache TTL, i.e. a refetch
     // failed or came back empty and this is the last-good copy.
-    if !cache_is_fresh(fetched_at) {
-        if let Some(obj) = feed.as_object_mut() {
+    // Only that stale path pays a clone to attach the marker; the
+    // shared cached copy is never mutated.
+    if !cache_is_fresh(fetched_at) && feed.is_object() {
+        let mut marked = (*feed).clone();
+        if let Some(obj) = marked.as_object_mut() {
             obj.insert("stale".to_string(), serde_json::Value::Bool(true));
         }
+        return Ok(Arc::new(marked));
     }
     Ok(feed)
 }
@@ -890,7 +950,7 @@ pub async fn load_config_feed(
     client: &reqwest::Client,
     cache_dir: &Path,
     force: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<Arc<serde_json::Value>, String> {
     load_feed(
         client,
         cache_dir,
@@ -909,7 +969,7 @@ pub async fn load_live_feed(
     client: &reqwest::Client,
     cache_dir: &Path,
     force: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<Arc<serde_json::Value>, String> {
     load_feed(client, cache_dir, LIVE_CACHE_FILE, "/live.json", force).await
 }
 
@@ -924,14 +984,14 @@ async fn load_repo_feed_freshest(
     repo: &str,
     path: &str,
     force: bool,
-) -> Result<(serde_json::Value, u64), String> {
+) -> Result<(Arc<serde_json::Value>, u64), String> {
     if !force {
         if let Some(hit) = feed_mem_get(cache_dir, cache_file) {
             return Ok(hit);
         }
         if let Some((cached, fetched_at)) = read_cache(cache_dir, cache_file) {
             if cache_is_fresh(fetched_at) {
-                feed_mem_put(cache_dir, cache_file, &cached, fetched_at);
+                feed_mem_put(cache_dir, cache_file, Arc::clone(&cached), fetched_at);
                 return Ok((cached, fetched_at));
             }
         }
@@ -947,7 +1007,7 @@ pub async fn load_highlights_feed(
     client: &reqwest::Client,
     cache_dir: &Path,
     force: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<Arc<serde_json::Value>, String> {
     load_feed(
         client,
         cache_dir,
@@ -979,6 +1039,16 @@ fn id_str(v: Option<&serde_json::Value>) -> String {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Number(n)) => n.to_string(),
         _ => String::new(),
+    }
+}
+
+/// `id_str` without allocating when the id is already a string
+/// (the common case in merge/annotate loops over every stream).
+fn id_cow<'a>(v: Option<&'a serde_json::Value>) -> std::borrow::Cow<'a, str> {
+    match v {
+        Some(serde_json::Value::String(s)) => std::borrow::Cow::Borrowed(s),
+        Some(serde_json::Value::Number(n)) => std::borrow::Cow::Owned(n.to_string()),
+        _ => std::borrow::Cow::Borrowed(""),
     }
 }
 
@@ -1161,23 +1231,29 @@ pub fn parse_live_events(feed: &serde_json::Value) -> LiveEventsResult {
 // Feed merging (primary + mirror)
 // ---------------------------------------------------------------------------
 
-/// Which feed a stream's token came from, keyed by
-/// (event id, stream id). Built from both raw feeds before merging.
+/// Which feed a stream's token came from, keyed by event id then
+/// stream id (nested so lookups borrow instead of allocating a
+/// tuple key per stream). Built from both raw feeds before merging;
+/// primary wins where both carry a token.
 fn token_source_map(
     primary: &serde_json::Value,
     mirror: &serde_json::Value,
-) -> std::collections::HashMap<(String, String), String> {
-    let mut map = std::collections::HashMap::new();
+) -> std::collections::HashMap<String, std::collections::HashMap<String, &'static str>> {
+    let mut map: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, &'static str>,
+    > = std::collections::HashMap::new();
     for (feed, source) in [(primary, "primary"), (mirror, "mirror")] {
         for section in ["live", "upcoming", "ended"] {
             if let Some(events) = feed.get(section).and_then(|v| v.as_array()) {
                 for ev in events {
-                    let event_id = id_str(ev.get("id"));
                     if let Some(streams) = ev.get("streams").and_then(|v| v.as_array()) {
-                        for s in streams {
-                            if stream_has_token(s) {
-                                map.entry((event_id.clone(), id_str(s.get("id"))))
-                                    .or_insert_with(|| source.to_string());
+                        for stream in streams {
+                            if stream_has_token(stream) {
+                                map.entry(id_cow(ev.get("id")).into_owned())
+                                    .or_default()
+                                    .entry(id_cow(stream.get("id")).into_owned())
+                                    .or_insert(source);
                             }
                         }
                     }
@@ -1188,82 +1264,138 @@ fn token_source_map(
     map
 }
 
+/// Clone a JSON object without the named keys (the merge rebuilds
+/// those keys, so cloning them first would be pure waste). A
+/// non-object clones as-is, matching the old whole-value clone.
+fn clone_without(value: &serde_json::Value, keys: &[&str]) -> serde_json::Value {
+    match value.as_object() {
+        Some(obj) => serde_json::Value::Object(
+            obj.iter()
+                .filter(|(k, _)| !keys.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        None => value.clone(),
+    }
+}
+
+/// Union two stream lists by stream id (first occurrence wins for
+/// metadata), filling empty token fields from the mirror copy.
+/// HashMap-indexed: the old linear `find` per mirror stream made
+/// the merge O(streams^2) with an id allocation per comparison.
+fn merge_stream_lists(
+    primary: Option<&Vec<serde_json::Value>>,
+    mirror: Option<&Vec<serde_json::Value>>,
+) -> Vec<serde_json::Value> {
+    let mut streams: Vec<serde_json::Value> = primary.cloned().unwrap_or_default();
+    if let Some(mstreams) = mirror {
+        let mut index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(streams.len() + mstreams.len());
+        for (i, stream) in streams.iter().enumerate() {
+            index
+                .entry(id_cow(stream.get("id")).into_owned())
+                .or_insert(i);
+        }
+        for ms in mstreams {
+            let ms_id = id_cow(ms.get("id"));
+            match index.get(ms_id.as_ref()) {
+                Some(&i) => {
+                    let stream = &mut streams[i];
+                    for key in ["stream_url", "stream_url_n"] {
+                        let empty = stream
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .map(|t| t.trim().is_empty())
+                            .unwrap_or(true);
+                        if empty {
+                            if let Some(tok) = ms.get(key) {
+                                stream[key] = tok.clone();
+                            }
+                        }
+                    }
+                }
+                None => {
+                    index.insert(ms_id.into_owned(), streams.len());
+                    streams.push(ms.clone());
+                }
+            }
+        }
+    }
+    streams
+}
+
 /// Merge two raw `live.json` values: union by event id (primary wins
 /// for metadata) and by stream id, with token fields filled from
 /// whichever feed carries them. The merged raw feed is what
 /// `resolve_stream` looks tokens up in, so the list and the resolver
 /// can no longer disagree. Mirror-only events are appended to their
 /// section. `server_time_utc` is the newer of the two feeds'.
+/// HashMap-indexed throughout (first occurrence wins, exactly like
+/// the linear finds this replaced).
 fn merge_live_feed_json(
     primary: &serde_json::Value,
     mirror: &serde_json::Value,
 ) -> serde_json::Value {
-    let mut out = primary.clone();
+    let mut out = clone_without(primary, &["live", "upcoming", "ended"]);
     if out.get("status").is_none() {
         if let Some(status) = mirror.get("status") {
             out["status"] = status.clone();
         }
     }
-    let newer_time = feed_server_time(mirror) > feed_server_time(primary);
-    if newer_time {
+    if feed_server_time(mirror) > feed_server_time(primary) {
         if let Some(t) = mirror.get("server_time_utc") {
             out["server_time_utc"] = t.clone();
         }
     }
     for section in ["live", "upcoming", "ended"] {
-        let primary_events = primary
-            .get(section)
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mirror_events = mirror
-            .get(section)
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut merged: Vec<serde_json::Value> = Vec::new();
-        for mut ev in primary_events {
-            if let Some(mirror_ev) = mirror_events.iter().find(|m| {
-                id_str(m.get("id")) == id_str(ev.get("id")) && !id_str(ev.get("id")).is_empty()
-            }) {
-                // Union streams by id; fill empty token fields from the
-                // mirror's copy of the same stream.
-                let mut streams = ev
-                    .get("streams")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(mstreams) = mirror_ev.get("streams").and_then(|v| v.as_array()) {
-                    for ms in mstreams {
-                        let ms_id = id_str(ms.get("id"));
-                        match streams.iter_mut().find(|s| id_str(s.get("id")) == ms_id) {
-                            Some(s) => {
-                                for key in ["stream_url", "stream_url_n"] {
-                                    let empty = s
-                                        .get(key)
-                                        .and_then(|v| v.as_str())
-                                        .map(|t| t.trim().is_empty())
-                                        .unwrap_or(true);
-                                    if empty {
-                                        if let Some(tok) = ms.get(key) {
-                                            s[key] = tok.clone();
-                                        }
-                                    }
-                                }
-                            }
-                            None => streams.push(ms.clone()),
-                        }
-                    }
+        let primary_events = primary.get(section).and_then(|v| v.as_array());
+        let mirror_events = mirror.get(section).and_then(|v| v.as_array());
+        // Mirror events by id (first occurrence, non-empty ids only:
+        // an empty id never matches, as before).
+        let mut mirror_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        if let Some(events) = mirror_events {
+            for (i, ev) in events.iter().enumerate() {
+                let id = id_cow(ev.get("id"));
+                if !id.is_empty() {
+                    mirror_index.entry(id.into_owned()).or_insert(i);
                 }
-                ev["streams"] = serde_json::Value::Array(streams);
             }
-            merged.push(ev);
+        }
+        let mut merged: Vec<serde_json::Value> =
+            Vec::with_capacity(primary_events.map_or(0, |e| e.len()));
+        let mut merged_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(events) = primary_events {
+            for ev in events {
+                let event_id = id_cow(ev.get("id"));
+                let mirror_ev = if event_id.is_empty() {
+                    None
+                } else {
+                    merged_ids.insert(event_id.clone().into_owned());
+                    mirror_index
+                        .get(event_id.as_ref())
+                        .and_then(|&i| mirror_events.and_then(|e| e.get(i)))
+                };
+                match mirror_ev {
+                    Some(mirror_ev) => {
+                        let mut merged_ev = clone_without(ev, &["streams"]);
+                        merged_ev["streams"] = serde_json::Value::Array(merge_stream_lists(
+                            ev.get("streams").and_then(|v| v.as_array()),
+                            mirror_ev.get("streams").and_then(|v| v.as_array()),
+                        ));
+                        merged.push(merged_ev);
+                    }
+                    None => merged.push(ev.clone()),
+                }
+            }
         }
         // Mirror-only events (e.g. went live after the primary copy).
-        for mev in mirror_events {
-            let mid = id_str(mev.get("id"));
-            if !mid.is_empty() && !merged.iter().any(|e| id_str(e.get("id")) == mid) {
-                merged.push(mev);
+        if let Some(events) = mirror_events {
+            for mev in events {
+                let mid = id_cow(mev.get("id"));
+                if !mid.is_empty() && merged_ids.insert(mid.into_owned()) {
+                    merged.push(mev.clone());
+                }
             }
         }
         out[section] = serde_json::Value::Array(merged);
@@ -1293,9 +1425,11 @@ pub fn merge_live_feeds(
                     for s in ev.streams.iter_mut() {
                         if s.has_token {
                             s.token_source = sources
-                                .get(&(ev.id.clone(), s.id.clone()))
-                                .cloned()
-                                .unwrap_or_else(|| "primary".to_string());
+                                .get(ev.id.as_str())
+                                .and_then(|by_stream| by_stream.get(s.id.as_str()))
+                                .copied()
+                                .unwrap_or("primary")
+                                .to_string();
                         } else {
                             s.token_source = "none".to_string();
                         }
@@ -1335,12 +1469,12 @@ pub async fn load_merged_live_feeds(
     client: &reqwest::Client,
     cache_dir: &Path,
     force: bool,
-) -> Result<(LiveEventsResult, serde_json::Value), String> {
+) -> Result<(Arc<LiveEventsResult>, Arc<serde_json::Value>), String> {
     if !force {
         let cache = merged_live_mem_cache().lock().unwrap();
         if let Some((result, feed, expires_at)) = cache.get(cache_dir) {
             if now_secs() < *expires_at {
-                return Ok((result.clone(), feed.clone()));
+                return Ok((Arc::clone(result), Arc::clone(feed)));
             }
         }
     }
@@ -1390,14 +1524,17 @@ pub async fn load_merged_live_feeds(
                 let cache = merged_live_mem_cache().lock().unwrap();
                 cache
                     .get(cache_dir)
-                    .map(|(result, feed, _)| (result.clone(), feed.clone()))
+                    .map(|(result, feed, _)| (Arc::clone(result), Arc::clone(feed)))
             };
-            if let Some((mut result, feed)) = stale {
+            if let Some((result, feed)) = stale {
                 eprintln!(
                     "[vertex] live feeds failed, serving stale merged cache: primary: {primary_err}; mirror: {mirror_err}"
                 );
+                // Only this stale path clones the result, to mark
+                // it stale without mutating the shared cached copy.
+                let mut result = (*result).clone();
                 result.stale = true;
-                return Ok((result, feed));
+                return Ok((Arc::new(result), feed));
             }
             return Err(join_feed_errors(
                 "live feed failed from primary and mirror repos",
@@ -1405,9 +1542,11 @@ pub async fn load_merged_live_feeds(
             ));
         }
     };
+    let result = Arc::new(result);
+    let feed = Arc::new(feed);
     merged_live_mem_cache().lock().unwrap().insert(
         cache_dir.to_path_buf(),
-        (result.clone(), feed.clone(), expiry),
+        (Arc::clone(&result), Arc::clone(&feed), expiry),
     );
     Ok((result, feed))
 }
@@ -1418,7 +1557,8 @@ pub async fn load_merged_live_feeds(
 /// mirror, and annotate every stream with `has_token` /
 /// `token_source` so the picker can show availability. Mirror-only
 /// channels are appended to their category (by name); a mirror-only
-/// category is appended whole.
+/// category is appended whole. HashMap-indexed throughout (first
+/// occurrence wins, exactly like the linear finds this replaced).
 pub fn merge_channels_feeds(
     primary: &serde_json::Value,
     mirror: Option<&serde_json::Value>,
@@ -1427,7 +1567,14 @@ pub fn merge_channels_feeds(
         Some(m) => channel_token_source_map(primary, m),
         None => std::collections::HashMap::new(),
     };
-    let mut out = primary.clone();
+    // With a mirror the categories are rebuilt below, so they are
+    // not cloned into `out` first; without one `out` is the primary
+    // itself, annotated in place.
+    let mut out = if mirror.is_some() {
+        clone_without(primary, &["categories"])
+    } else {
+        primary.clone()
+    };
     if let Some(m) = mirror {
         // Mirror-only result: keep the mirror's playlists/status/time
         // when the (empty) primary side carries none.
@@ -1456,83 +1603,95 @@ pub fn merge_channels_feeds(
         annotate_channel_tokens(&mut out, &sources);
         return out;
     };
-    let primary_cats = primary
-        .get("categories")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mirror_cats = m
-        .get("categories")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut merged_cats: Vec<serde_json::Value> = Vec::new();
-    for mut cat in primary_cats {
-        let cat_name = obj_str(Some(&cat), "name").to_string();
-        if let Some(mcat) = mirror_cats
-            .iter()
-            .find(|c| obj_str(Some(c), "name") == cat_name && !cat_name.is_empty())
-        {
-            let mut channels = cat
-                .get("channels")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            if let Some(mchannels) = mcat.get("channels").and_then(|v| v.as_array()) {
-                for mch in mchannels {
-                    let mch_id = id_str(mch.get("id"));
-                    match channels
-                        .iter_mut()
-                        .find(|c| id_str(c.get("id")) == mch_id && !mch_id.is_empty())
-                    {
-                        Some(ch) => {
-                            let mut streams = ch
-                                .get("streams")
-                                .and_then(|v| v.as_array())
-                                .cloned()
-                                .unwrap_or_default();
-                            if let Some(mstreams) = mch.get("streams").and_then(|v| v.as_array()) {
-                                for ms in mstreams {
-                                    let ms_id = id_str(ms.get("id"));
-                                    match streams.iter_mut().find(|s| id_str(s.get("id")) == ms_id)
-                                    {
-                                        Some(s) => {
-                                            for key in ["stream_url", "stream_url_n"] {
-                                                let empty = s
-                                                    .get(key)
-                                                    .and_then(|v| v.as_str())
-                                                    .map(|t| t.trim().is_empty())
-                                                    .unwrap_or(true);
-                                                if empty {
-                                                    if let Some(tok) = ms.get(key) {
-                                                        s[key] = tok.clone();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        None => streams.push(ms.clone()),
+    let primary_cats = primary.get("categories").and_then(|v| v.as_array());
+    let mirror_cats = m.get("categories").and_then(|v| v.as_array());
+    // Mirror categories by name (first occurrence, non-empty names
+    // only: an empty name never matches, as before).
+    let mut mirror_cat_index: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    if let Some(cats) = mirror_cats {
+        for (i, cat) in cats.iter().enumerate() {
+            let name = obj_str(Some(cat), "name");
+            if !name.is_empty() {
+                mirror_cat_index.entry(name).or_insert(i);
+            }
+        }
+    }
+    let mut merged_cats: Vec<serde_json::Value> =
+        Vec::with_capacity(primary_cats.map_or(0, |c| c.len()));
+    let mut merged_cat_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(cats) = primary_cats {
+        for cat in cats {
+            let cat_name = obj_str(Some(cat), "name");
+            if !cat_name.is_empty() {
+                merged_cat_names.insert(cat_name.to_string());
+            }
+            let mirror_cat = if cat_name.is_empty() {
+                None
+            } else {
+                mirror_cat_index
+                    .get(cat_name)
+                    .and_then(|&i| mirror_cats.and_then(|c| c.get(i)))
+            };
+            match mirror_cat {
+                Some(mcat) => {
+                    let mut channels: Vec<serde_json::Value> = cat
+                        .get("channels")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    // Merged channels by id (first occurrence,
+                    // non-empty ids only), kept current as mirror
+                    // channels merge in or append.
+                    let mut channel_index: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    for (i, ch) in channels.iter().enumerate() {
+                        let id = id_cow(ch.get("id"));
+                        if !id.is_empty() {
+                            channel_index.entry(id.into_owned()).or_insert(i);
+                        }
+                    }
+                    if let Some(mchannels) = mcat.get("channels").and_then(|v| v.as_array()) {
+                        for mch in mchannels {
+                            let mch_id = id_cow(mch.get("id"));
+                            let existing = if mch_id.is_empty() {
+                                None
+                            } else {
+                                channel_index.get(mch_id.as_ref()).copied()
+                            };
+                            match existing {
+                                Some(i) => {
+                                    let merged_streams = merge_stream_lists(
+                                        channels[i].get("streams").and_then(|v| v.as_array()),
+                                        mch.get("streams").and_then(|v| v.as_array()),
+                                    );
+                                    channels[i]["streams"] =
+                                        serde_json::Value::Array(merged_streams);
+                                }
+                                None => {
+                                    if !mch_id.is_empty() {
+                                        channel_index.insert(mch_id.into_owned(), channels.len());
                                     }
+                                    channels.push(mch.clone());
                                 }
                             }
-                            ch["streams"] = serde_json::Value::Array(streams);
                         }
-                        None => channels.push(mch.clone()),
                     }
+                    let mut merged_cat = clone_without(cat, &["channels"]);
+                    merged_cat["channels"] = serde_json::Value::Array(channels);
+                    merged_cats.push(merged_cat);
                 }
+                None => merged_cats.push(cat.clone()),
             }
-            cat["channels"] = serde_json::Value::Array(channels);
         }
-        merged_cats.push(cat);
     }
     // Mirror-only categories.
-    for mcat in mirror_cats {
-        let mname = obj_str(Some(&mcat), "name").to_string();
-        if !mname.is_empty()
-            && !merged_cats
-                .iter()
-                .any(|c| obj_str(Some(c), "name") == mname)
-        {
-            merged_cats.push(mcat);
+    if let Some(cats) = mirror_cats {
+        for mcat in cats {
+            let mname = obj_str(Some(mcat), "name");
+            if !mname.is_empty() && merged_cat_names.insert(mname.to_string()) {
+                merged_cats.push(mcat.clone());
+            }
         }
     }
     out["categories"] = serde_json::Value::Array(merged_cats);
@@ -1540,25 +1699,29 @@ pub fn merge_channels_feeds(
     out
 }
 
-/// Which feed a channel stream's token came from, keyed by
-/// (channel id, stream id). Same construction as `token_source_map`
-/// for live events.
+/// Which feed a channel stream's token came from, keyed by channel
+/// id then stream id. Same construction as `token_source_map` for
+/// live events.
 fn channel_token_source_map(
     primary: &serde_json::Value,
     mirror: &serde_json::Value,
-) -> std::collections::HashMap<(String, String), String> {
-    let mut map = std::collections::HashMap::new();
+) -> std::collections::HashMap<String, std::collections::HashMap<String, &'static str>> {
+    let mut map: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, &'static str>,
+    > = std::collections::HashMap::new();
     for (feed, source) in [(primary, "primary"), (mirror, "mirror")] {
         if let Some(cats) = feed.get("categories").and_then(|v| v.as_array()) {
             for cat in cats {
                 if let Some(channels) = cat.get("channels").and_then(|v| v.as_array()) {
                     for ch in channels {
-                        let ch_id = id_str(ch.get("id"));
                         if let Some(streams) = ch.get("streams").and_then(|v| v.as_array()) {
-                            for s in streams {
-                                if stream_has_token(s) {
-                                    map.entry((ch_id.clone(), id_str(s.get("id"))))
-                                        .or_insert_with(|| source.to_string());
+                            for stream in streams {
+                                if stream_has_token(stream) {
+                                    map.entry(id_cow(ch.get("id")).into_owned())
+                                        .or_default()
+                                        .entry(id_cow(stream.get("id")).into_owned())
+                                        .or_insert(source);
                                 }
                             }
                         }
@@ -1576,26 +1739,29 @@ fn channel_token_source_map(
 /// (primary-only path) is labelled `"primary"`.
 fn annotate_channel_tokens(
     feed: &mut serde_json::Value,
-    sources: &std::collections::HashMap<(String, String), String>,
+    sources: &std::collections::HashMap<String, std::collections::HashMap<String, &'static str>>,
 ) {
     if let Some(cats) = feed.get_mut("categories").and_then(|v| v.as_array_mut()) {
         for cat in cats.iter_mut() {
             if let Some(channels) = cat.get_mut("channels").and_then(|v| v.as_array_mut()) {
                 for ch in channels.iter_mut() {
-                    let ch_id = id_str(ch.get("id"));
+                    let ch_id = id_cow(ch.get("id")).into_owned();
                     if let Some(streams) = ch.get_mut("streams").and_then(|v| v.as_array_mut()) {
-                        for s in streams.iter_mut() {
-                            let has = stream_has_token(s);
+                        for stream in streams.iter_mut() {
+                            let has = stream_has_token(stream);
                             let source = if has {
                                 sources
-                                    .get(&(ch_id.clone(), id_str(s.get("id"))))
-                                    .cloned()
-                                    .unwrap_or_else(|| "primary".to_string())
+                                    .get(ch_id.as_str())
+                                    .and_then(|by_stream| {
+                                        by_stream.get(id_cow(stream.get("id")).as_ref())
+                                    })
+                                    .copied()
+                                    .unwrap_or("primary")
                             } else {
-                                "none".to_string()
+                                "none"
                             };
-                            s["has_token"] = serde_json::Value::Bool(has);
-                            s["token_source"] = serde_json::Value::String(source);
+                            stream["has_token"] = serde_json::Value::Bool(has);
+                            stream["token_source"] = serde_json::Value::String(source.to_string());
                         }
                     }
                 }
@@ -1612,12 +1778,12 @@ pub async fn load_merged_channels_feed(
     client: &reqwest::Client,
     cache_dir: &Path,
     force: bool,
-) -> Result<(serde_json::Value, bool), String> {
+) -> Result<(Arc<serde_json::Value>, bool), String> {
     if !force {
         let cache = merged_channels_mem_cache().lock().unwrap();
         if let Some((feed, expires_at)) = cache.get(cache_dir) {
             if now_secs() < *expires_at {
-                return Ok((feed.clone(), false));
+                return Ok((Arc::clone(feed), false));
             }
         }
     }
@@ -1664,7 +1830,7 @@ pub async fn load_merged_channels_feed(
         (Err(primary_err), Err(mirror_err)) => {
             let stale = {
                 let cache = merged_channels_mem_cache().lock().unwrap();
-                cache.get(cache_dir).map(|(feed, _)| feed.clone())
+                cache.get(cache_dir).map(|(feed, _)| Arc::clone(feed))
             };
             if let Some(stale) = stale {
                 eprintln!(
@@ -1678,10 +1844,11 @@ pub async fn load_merged_channels_feed(
             ));
         }
     };
+    let feed = Arc::new(feed);
     merged_channels_mem_cache()
         .lock()
         .unwrap()
-        .insert(cache_dir.to_path_buf(), (feed.clone(), expiry));
+        .insert(cache_dir.to_path_buf(), (Arc::clone(&feed), expiry));
     Ok((feed, stale))
 }
 
@@ -1707,7 +1874,9 @@ pub async fn get_live_events(
     }
     let (result, _merged) =
         load_merged_live_feeds(&state.api.client(), &state.cache_dir, force).await?;
-    Ok(result)
+    // The one owned copy the Tauri boundary serializes; cache hits
+    // no longer clone the result under the cache lock.
+    Ok((*result).clone())
 }
 
 /// Decrypted `channels.json`, merged primary + mirror (see
@@ -1760,7 +1929,8 @@ pub async fn get_channels(
 pub async fn get_highlights(
     state: State<'_, crate::AppState>,
 ) -> Result<serde_json::Value, String> {
-    load_highlights_feed(&state.api.client(), &state.cache_dir, false).await
+    let feed = load_highlights_feed(&state.api.client(), &state.cache_dir, false).await?;
+    Ok((*feed).clone())
 }
 
 /// Decrypted `001_config.json` as a JSON value, plus the dynamic-key
@@ -1772,8 +1942,11 @@ pub async fn get_highlights(
 /// RE task; this only surfaces the state.
 #[tauri::command]
 pub async fn get_config(state: State<'_, crate::AppState>) -> Result<serde_json::Value, String> {
-    let mut feed = load_config_feed(&state.api.client(), &state.cache_dir, false).await?;
-    let cfg = load_runtime_config(&state.api.client(), &state.cache_dir).await;
+    let feed = load_config_feed(&state.api.client(), &state.cache_dir, false).await?;
+    // Parse the runtime config from the copy already loaded
+    // instead of loading the config feed a second time.
+    let cfg = parse_runtime_config(&feed);
+    let mut feed = (*feed).clone();
     let (required, available) = crate::resolve::dynamic_keys_status(&cfg);
     if let Some(obj) = feed.as_object_mut() {
         obj.insert(
@@ -1826,9 +1999,19 @@ pub async fn get_scores(
                 Ok(resp) => match resp.text().await {
                     Ok(body) => match decrypt_feed(&body) {
                         Ok(json) if feed_has_content(&json) => {
-                            write_cache(&state.cache_dir, SCORES_CACHE_FILE, &json);
-                            feed_mem_put(&state.cache_dir, SCORES_CACHE_FILE, &json, now_secs());
-                            return Ok(json);
+                            let json = Arc::new(json);
+                            write_cache_background(
+                                state.cache_dir.clone(),
+                                SCORES_CACHE_FILE.to_string(),
+                                Arc::clone(&json),
+                            );
+                            feed_mem_put(
+                                &state.cache_dir,
+                                SCORES_CACHE_FILE,
+                                Arc::clone(&json),
+                                now_secs(),
+                            );
+                            return Ok((*json).clone());
                         }
                         Ok(_) => {
                             // Emptied scores: keep the last-good
@@ -1849,27 +2032,26 @@ pub async fn get_scores(
                 false,
             )
             .await
+            .map(|feed| (*feed).clone())
         }
-        "cricket" => {
-            load_feed(
-                &state.api.client(),
-                &state.cache_dir,
-                "scores_cricket_cache.json",
-                "/scores_cricket.json",
-                false,
-            )
-            .await
-        }
-        "other" => {
-            load_feed(
-                &state.api.client(),
-                &state.cache_dir,
-                "scores_other_cache.json",
-                "/scores_other.json",
-                false,
-            )
-            .await
-        }
+        "cricket" => load_feed(
+            &state.api.client(),
+            &state.cache_dir,
+            "scores_cricket_cache.json",
+            "/scores_cricket.json",
+            false,
+        )
+        .await
+        .map(|feed| (*feed).clone()),
+        "other" => load_feed(
+            &state.api.client(),
+            &state.cache_dir,
+            "scores_other_cache.json",
+            "/scores_other.json",
+            false,
+        )
+        .await
+        .map(|feed| (*feed).clone()),
         _ => Err(format!(
             "unknown sport for scores: {sport} (expected football, cricket or other)"
         )),
@@ -2224,6 +2406,57 @@ mod tests {
     }
 
     #[test]
+    fn merge_indexed_paths_keep_duplicate_and_empty_id_rules() {
+        // Duplicate mirror event: first copy merges, second is not
+        // appended again. Empty-id events never match and mirror
+        // empty-id events are not appended.
+        let primary = serde_json::json!({
+            "status": true,
+            "live": [
+                {"id": 1, "streams": [{"id": 5, "stream_url": ""}]},
+                {"id": "", "streams": []}
+            ],
+            "upcoming": [], "ended": []
+        });
+        let mirror = serde_json::json!({
+            "status": true,
+            "live": [
+                {"id": 1, "streams": [{"id": 5, "stream_url": "TOKEN-M"}]},
+                {"id": 1, "streams": [{"id": 6, "stream_url": "TOKEN-DUP"}]},
+                {"id": 2, "streams": []},
+                {"id": 2, "streams": []},
+                {"id": "", "streams": []}
+            ],
+            "upcoming": [], "ended": []
+        });
+        let merged = merge_live_feed_json(&primary, &mirror);
+        let live = merged["live"].as_array().unwrap();
+        assert_eq!(live.len(), 3); // primary 1 + primary "" + mirror-only 2
+        assert_eq!(live[0]["streams"][0]["stream_url"], "TOKEN-M");
+        assert_eq!(live[0]["streams"].as_array().unwrap().len(), 1);
+
+        // Duplicate mirror channel merges into the first appended
+        // copy; empty-id mirror channels always append.
+        let primary = serde_json::json!({
+            "status": true, "playlists": [],
+            "categories": [{"name": "S", "channels": [{"id": 1, "streams": []}]}]
+        });
+        let mirror = serde_json::json!({
+            "status": true, "playlists": [],
+            "categories": [{"name": "S", "channels": [
+                {"id": 2, "streams": [{"id": 9, "stream_url": ""}]},
+                {"id": 2, "streams": [{"id": 9, "stream_url": "TOKEN-M"}]},
+                {"id": "", "streams": []},
+                {"id": "", "streams": []}
+            ]}]
+        });
+        let merged = merge_channels_feeds(&primary, Some(&mirror));
+        let channels = merged["categories"][0]["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), 4); // 1 + merged 2 + two empty-id
+        assert_eq!(channels[1]["streams"][0]["stream_url"], "TOKEN-M");
+    }
+
+    #[test]
     fn merge_channels_feeds_labels_token_source() {
         let primary = serde_json::json!({
             "status": true, "server_time_utc": "2026-12-02 17:54:21",
@@ -2298,7 +2531,7 @@ mod tests {
 
     #[test]
     fn app_version_matches_cargo() {
-        assert_eq!(app_version(), "0.4.20");
+        assert_eq!(app_version(), env!("CARGO_PKG_VERSION"));
     }
 
     #[tokio::test]
@@ -3008,8 +3241,8 @@ mod tests {
         assert!(stale_or_error(Err("boom".to_string()), None).is_err());
         // A fresh fetch always wins over stale.
         let fresh = stale_or_error(
-            Ok((serde_json::json!({"status": false}), now_secs())),
-            Some((serde_json::json!({"status": true}), old_at)),
+            Ok((Arc::new(serde_json::json!({"status": false})), now_secs())),
+            Some((Arc::new(serde_json::json!({"status": true})), old_at)),
         )
         .expect("fresh wins");
         assert_eq!(fresh.0["status"], serde_json::json!(false));
@@ -3049,14 +3282,16 @@ mod tests {
         // Upstream empties the feed: last-good is served and kept.
         let emptied = serde_json::json!({"status": true, "live": [], "upcoming": [], "ended": []});
         let (served, _) = accept_or_stale(&dir, LIVE_CACHE_FILE, Ok(emptied)).unwrap();
-        assert_eq!(served, good);
-        assert_eq!(read_cache(&dir, LIVE_CACHE_FILE).unwrap().0, good);
+        assert_eq!(*served, good);
+        assert_eq!(*read_cache(&dir, LIVE_CACHE_FILE).unwrap().0, good);
         // A content-bearing fetch replaces it (auto-update).
         let newer =
             serde_json::json!({"status": true, "live": [{"id": 2}], "upcoming": [], "ended": []});
         let (served, _) = accept_or_stale(&dir, LIVE_CACHE_FILE, Ok(newer.clone())).unwrap();
-        assert_eq!(served, newer);
-        assert_eq!(read_cache(&dir, LIVE_CACHE_FILE).unwrap().0, newer);
+        assert_eq!(*served, newer);
+        // The disk write lands on the background persist queue.
+        crate::last_good::flush_persist_queue();
+        assert_eq!(*read_cache(&dir, LIVE_CACHE_FILE).unwrap().0, newer);
         clear_feed_mem_caches();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3139,7 +3374,7 @@ mod tests {
         feed_mem_put(
             &dir,
             CHANNELS_CACHE_FILE,
-            &feed,
+            Arc::new(feed),
             now_secs() - CACHE_TTL_SECS - 1,
         );
         assert!(feed_mem_get(&dir, CHANNELS_CACHE_FILE).is_none());

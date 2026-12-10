@@ -1891,6 +1891,13 @@ body.player-mode #multiview { top: 40px; }
    taller/shorter than rendered ones — every row crossing the
    viewport edge resized, relayouting the grid and shifting
    scroll height mid-scroll, which read as scroll lag. --- */
+/* Layout/paint containment on the big list containers: appending a
+   chunk or repainting a badge inside one group/grid never relayouts
+   or repaints its siblings. Paint containment only where padding
+   protects focus outlines (.tournament-group); grids/groups get
+   layout containment so edge-card outlines are never clipped. */
+.tournament-group { contain: layout paint; }
+.grid, .score-group, .hero-row { contain: layout; }
 .card { content-visibility: auto; contain-intrinsic-size: auto 88px; }
 .card-b { contain-intrinsic-size: auto 98px; }
 .card-b.has-epg { contain-intrinsic-size: auto 110px; }

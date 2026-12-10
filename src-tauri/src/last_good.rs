@@ -39,6 +39,7 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -208,14 +209,106 @@ fn decrypt_blob(key: &[u8; 32], aad: &str, blob: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
+// ---------------------------------------------------------------------------
+// Background persistence queue
+// ---------------------------------------------------------------------------
+//
+// Disk persistence (encrypt + fsync + rename of multi-MB payloads)
+// must not sit on the async load path. Jobs run on one dedicated
+// thread in enqueue (FIFO) order, so two saves of the same slot can
+// never land out of order and an older copy can never overwrite a
+// newer one. Callers update their in-memory state synchronously
+// before enqueueing, so in-process semantics are unchanged; only
+// the disk landing is deferred (by milliseconds in practice).
+
+type PersistJob = Box<dyn FnOnce() + Send>;
+
+fn persist_sender() -> &'static Mutex<std::sync::mpsc::Sender<PersistJob>> {
+    static SENDER: OnceLock<Mutex<std::sync::mpsc::Sender<PersistJob>>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PersistJob>();
+        std::thread::Builder::new()
+            .name("vertex-persist".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("persist thread spawns");
+        Mutex::new(tx)
+    })
+}
+
+/// Enqueue one persistence job on the background writer thread.
+/// Never blocks on disk I/O; the job runs after every job enqueued
+/// before it.
+pub(crate) fn spawn_persist(job: impl FnOnce() + Send + 'static) {
+    let _ = persist_sender().lock().unwrap().send(Box::new(job));
+}
+
+/// Wait until every persistence job enqueued so far has landed.
+/// Test-only barrier for the background writer.
+#[cfg(test)]
+pub(crate) fn flush_persist_queue() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
+    spawn_persist(move || {
+        let _ = tx.send(());
+    });
+    let _ = rx.recv();
+}
+
+/// Content hash of the last copy known to be on disk per slot, so
+/// re-persisting an unchanged payload (the common Durbar / IPTV
+/// catalog refresh outcome) skips the encrypt + fsync entirely.
+/// Seeded by `get_json`, updated by a successful `put_json`,
+/// dropped by `delete_blob`. The saved-at time of the on-disk copy
+/// then stays at when that content first landed, which is the age
+/// a stale fallback honestly reports.
+fn persisted_hashes() -> &'static Mutex<HashMap<(PathBuf, String), [u8; 32]>> {
+    static HASHES: OnceLock<Mutex<HashMap<(PathBuf, String), [u8; 32]>>> = OnceLock::new();
+    HASHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Per-slot generation, bumped by `delete_blob`: a background
+/// persist enqueued before a delete (e.g. a playlist removed while
+/// its catalog write was queued) must not resurrect the slot.
+fn slot_generations() -> &'static Mutex<HashMap<(PathBuf, String), u64>> {
+    static GENS: OnceLock<Mutex<HashMap<(PathBuf, String), u64>>> = OnceLock::new();
+    GENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Current generation of a slot (see `slot_generations`). Capture
+/// it when enqueueing background work that will call
+/// `put_json_at_generation`, so a delete in between cancels it.
+pub(crate) fn slot_generation(cache_dir: &Path, name: &str) -> u64 {
+    slot_generations()
+        .lock()
+        .unwrap()
+        .get(&(cache_dir.to_path_buf(), name.to_string()))
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Persist `data` as the last-good copy in slot `name` (a plain
 /// file name inside the app-data dir). Best-effort: returns whether
-/// it landed; failure never breaks the load that produced `data`.
+/// it landed (or was already on disk unchanged); failure never
+/// breaks the load that produced `data`.
 pub(crate) fn put_json(cache_dir: &Path, name: &str, data: &serde_json::Value) -> bool {
-    let envelope = serde_json::json!({"saved_at": now_secs(), "data": data});
-    let Ok(plain) = serde_json::to_vec(&envelope) else {
+    let Ok(data_bytes) = serde_json::to_vec(data) else {
         return false;
     };
+    let hash: [u8; 32] = Sha256::digest(&data_bytes).into();
+    let slot = (cache_dir.to_path_buf(), name.to_string());
+    if persisted_hashes().lock().unwrap().get(&slot) == Some(&hash) && cache_dir.join(name).exists()
+    {
+        return true;
+    }
+    // Same envelope shape as before, built around the already
+    // serialized data so the payload is serialized once.
+    let mut plain = Vec::with_capacity(data_bytes.len() + 32);
+    plain.extend_from_slice(format!("{{\"saved_at\":{},\"data\":", now_secs()).as_bytes());
+    plain.extend_from_slice(&data_bytes);
+    plain.push(b'}');
     if plain.len() > MAX_BLOB_BYTES {
         eprintln!("[vertex] last-good {name} too large to persist, skipped");
         return false;
@@ -228,7 +321,32 @@ pub(crate) fn put_json(cache_dir: &Path, name: &str, data: &serde_json::Value) -
     let Some(blob) = encrypt_blob(&key, name, &nonce, &plain) else {
         return false;
     };
-    atomic_write_restricted(&cache_dir.join(name), &blob).is_ok()
+    let landed = atomic_write_restricted(&cache_dir.join(name), &blob).is_ok();
+    if landed {
+        persisted_hashes().lock().unwrap().insert(slot, hash);
+    }
+    landed
+}
+
+/// `put_json` on the background writer thread (see the queue docs
+/// above). Takes ownership so no payload clone is needed. A delete
+/// of the slot after enqueueing cancels the write.
+pub(crate) fn put_json_background(cache_dir: PathBuf, name: String, data: serde_json::Value) {
+    let generation = slot_generation(&cache_dir, &name);
+    spawn_persist(move || {
+        put_json_at_generation(&cache_dir, &name, &data, generation);
+    });
+}
+
+/// `put_json` that lands only if the slot has not been deleted
+/// since `generation` was captured (see `slot_generation`).
+pub(crate) fn put_json_at_generation(
+    cache_dir: &Path,
+    name: &str,
+    data: &serde_json::Value,
+    generation: u64,
+) -> bool {
+    slot_generation(cache_dir, name) == generation && put_json(cache_dir, name, data)
 }
 
 /// The last-good copy in slot `name` and when it was saved, or
@@ -239,14 +357,37 @@ pub(crate) fn get_json(cache_dir: &Path, name: &str) -> Option<(serde_json::Valu
     let blob = read_capped(&cache_dir.join(name), MAX_BLOB_BYTES)?;
     let key = load_or_create_key(cache_dir)?;
     let plain = decrypt_blob(&key, name, &blob)?;
-    let envelope: serde_json::Value = serde_json::from_slice(&plain).ok()?;
+    let mut envelope: serde_json::Value = serde_json::from_slice(&plain).ok()?;
     let saved_at = envelope.get("saved_at")?.as_u64()?;
-    Some((envelope.get("data")?.clone(), saved_at))
+    // Take the data out of the envelope instead of cloning it.
+    let data = envelope.as_object_mut()?.remove("data")?;
+    // Seed the unchanged-content hash so the next refresh of the
+    // same payload skips re-persisting it.
+    if let Ok(data_bytes) = serde_json::to_vec(&data) {
+        let hash: [u8; 32] = Sha256::digest(&data_bytes).into();
+        persisted_hashes()
+            .lock()
+            .unwrap()
+            .insert((cache_dir.to_path_buf(), name.to_string()), hash);
+    }
+    Some((data, saved_at))
 }
 
 /// Drop the last-good copy in slot `name` (playlist deleted).
+/// Also cancels any background persist of the slot still queued,
+/// and queues a removal behind any persist already in flight so
+/// its rename cannot resurrect the slot after this returns. A
+/// persist enqueued after the delete runs after that removal
+/// (FIFO), so a re-added playlist's copy still lands.
 pub(crate) fn delete_blob(cache_dir: &Path, name: &str) {
+    let slot = (cache_dir.to_path_buf(), name.to_string());
+    persisted_hashes().lock().unwrap().remove(&slot);
+    *slot_generations().lock().unwrap().entry(slot).or_insert(0) += 1;
     let _ = std::fs::remove_file(cache_dir.join(name));
+    let (dir, name) = (cache_dir.to_path_buf(), name.to_string());
+    spawn_persist(move || {
+        let _ = std::fs::remove_file(dir.join(name));
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -354,17 +495,19 @@ fn upsert_stream(
 
 /// In-memory copy of the stream store per app-data dir (the app
 /// uses one; tests use temp dirs). Loaded lazily from disk on
-/// first use, written through on change.
-fn stream_cache() -> &'static Mutex<HashMap<PathBuf, BTreeMap<String, StreamEntry>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, BTreeMap<String, StreamEntry>>>> =
+/// first use, written through on change. `Arc`-shared so a lookup
+/// clones the pointer, not up to 2000 entries.
+fn stream_cache() -> &'static Mutex<HashMap<PathBuf, std::sync::Arc<BTreeMap<String, StreamEntry>>>>
+{
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<BTreeMap<String, StreamEntry>>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_streams(cache_dir: &Path) -> BTreeMap<String, StreamEntry> {
+fn load_streams(cache_dir: &Path) -> std::sync::Arc<BTreeMap<String, StreamEntry>> {
     let mut cache = stream_cache().lock().unwrap();
     if let Some(map) = cache.get(cache_dir) {
-        return map.clone();
+        return std::sync::Arc::clone(map);
     }
     let mut map: BTreeMap<String, StreamEntry> = get_json(cache_dir, STREAMS_FILE)
         .and_then(|(data, _)| serde_json::from_value(data).ok())
@@ -373,7 +516,8 @@ fn load_streams(cache_dir: &Path) -> BTreeMap<String, StreamEntry> {
     // anything the save path would have refused.
     map.retain(|_, e| sanitize_entry(e.clone()).is_some());
     prune_streams(&mut map, now_secs());
-    cache.insert(cache_dir.to_path_buf(), map.clone());
+    let map = std::sync::Arc::new(map);
+    cache.insert(cache_dir.to_path_buf(), std::sync::Arc::clone(&map));
     map
 }
 
@@ -386,9 +530,11 @@ pub(crate) fn save_stream(cache_dir: &Path, key: &str, entry: StreamEntry) {
         return;
     };
     let now = now_secs();
-    // The lock is held across the write-through so two concurrent
-    // saves cannot land out of order and drop each other's entry
-    // from the file (the store is small; the write is milliseconds).
+    // The in-memory store updates synchronously under the lock and
+    // the disk write is enqueued (still under the lock) on the
+    // FIFO persist queue, so two concurrent saves cannot land out
+    // of order or drop each other's entry, and playback never
+    // waits on encrypt + fsync.
     {
         let mut cache = stream_cache().lock().unwrap();
         let map = cache.entry(cache_dir.to_path_buf()).or_insert_with(|| {
@@ -400,13 +546,15 @@ pub(crate) fn save_stream(cache_dir: &Path, key: &str, entry: StreamEntry) {
                 .and_then(|(data, _)| serde_json::from_value(data).ok())
                 .unwrap_or_default();
             map.retain(|_, e| sanitize_entry(e.clone()).is_some());
-            map
+            std::sync::Arc::new(map)
         });
-        if !upsert_stream(map, key, entry, now) {
+        // Copy-on-write: clones the map only if a lookup still
+        // holds the previous Arc.
+        if !upsert_stream(std::sync::Arc::make_mut(map), key, entry, now) {
             return;
         }
-        if let Ok(data) = serde_json::to_value(&*map) {
-            put_json(cache_dir, STREAMS_FILE, &data);
+        if let Ok(data) = serde_json::to_value(&**map) {
+            put_json_background(cache_dir.to_path_buf(), STREAMS_FILE.to_string(), data);
         }
     }
 }
@@ -481,6 +629,42 @@ mod tests {
         assert!(get_json(&dir, "other.lg").is_none());
         delete_blob(&dir, "catalog.lg");
         assert!(get_json(&dir, "catalog.lg").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_payload_skips_rewrite_and_delete_cancels_queued_write() {
+        let dir = temp_dir("hashskip");
+        let data = serde_json::json!({"n": 1});
+        assert!(put_json(&dir, "slot.lg", &data));
+        let first = std::fs::read(dir.join("slot.lg")).unwrap();
+        // Identical content: no rewrite (a fresh nonce would change
+        // the ciphertext bytes), still reported as landed.
+        assert!(put_json(&dir, "slot.lg", &data));
+        assert_eq!(std::fs::read(dir.join("slot.lg")).unwrap(), first);
+        // Changed content rewrites.
+        assert!(put_json(&dir, "slot.lg", &serde_json::json!({"n": 2})));
+        assert_ne!(std::fs::read(dir.join("slot.lg")).unwrap(), first);
+        // A queued background write cancelled by a delete must not
+        // resurrect the slot; a write queued after the delete lands.
+        put_json_background(
+            dir.clone(),
+            "slot.lg".to_string(),
+            serde_json::json!({"n": 3}),
+        );
+        delete_blob(&dir, "slot.lg");
+        flush_persist_queue();
+        assert!(get_json(&dir, "slot.lg").is_none());
+        put_json_background(
+            dir.clone(),
+            "slot.lg".to_string(),
+            serde_json::json!({"n": 4}),
+        );
+        flush_persist_queue();
+        assert_eq!(
+            get_json(&dir, "slot.lg").unwrap().0,
+            serde_json::json!({"n": 4})
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
