@@ -17,6 +17,8 @@ const path = require('node:path');
 const root = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'src/index.html'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'src/styles.css'), 'utf8');
+const appJs = fs.readFileSync(path.join(root, 'src/app.js'), 'utf8');
+const caps = fs.readFileSync(path.join(root, 'src-tauri/capabilities/default.json'), 'utf8');
 
 const barStart = html.indexOf('<header id="topbar">');
 const barEnd = html.indexOf('</header>', barStart);
@@ -108,4 +110,12 @@ test('player mode: 40px slim bar, brand + window controls only', () => {
   }
   assert.ok(!hide[0].includes('.tb-brand'), 'brand stays in player bar');
   assert.ok(!hide[0].includes('win-controls'), 'window controls stay in player bar');
+});
+
+test('F11 toggles native window fullscreen, player fullscreen untouched', () => {
+  assert.match(appJs, /e\.key === 'F11'/);
+  assert.match(appJs, /w\.setFullscreen\(!fs\)/);
+  assert.match(appJs, /document\.fullscreenElement && document\.exitFullscreen/);
+  assert.match(caps, /core:window:allow-set-fullscreen/);
+  assert.match(caps, /core:window:allow-is-fullscreen/);
 });

@@ -8144,7 +8144,30 @@ if (miniBtn) {
 // side buttons 3/4. Transient layers first (navBackAction). The
 // player's own BrowserBack handler preventDefaults, so a full-player
 // BrowserBack closes once, never twice. Ctrl+K focuses search.
-window.addEventListener('keydown', (e) => {
+window.addEventListener('keydown', async (e) => {
+  // F11: native window fullscreen toggle (user order 2026-12-10).
+  // F11 again restores the previous size/position (OS/Tauri
+  // setFullscreen(false) restores the pre-fullscreen geometry,
+  // including maximised state). Player F/fullscreen button are
+  // unchanged; if the player element itself is fullscreen, F11
+  // exits that first instead of stacking native fullscreen on it.
+  if (e.key === 'F11' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    if (e.repeat) return;
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+        return;
+      }
+      const w = tbWindow();
+      if (w && typeof w.setFullscreen === 'function') {
+        const fs = typeof w.isFullscreen === 'function' ? await w.isFullscreen() : false;
+        await w.setFullscreen(!fs);
+        syncTbWinMaxSoon();
+      }
+    } catch { /* no window api */ }
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
     if (isFullOpen()) return; // titlebar search is hidden in the full player
     e.preventDefault();
