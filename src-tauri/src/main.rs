@@ -168,6 +168,157 @@ fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+// --- Window placement (2026-12-10) ----------------------------------
+// The window used to open wherever the OS put it (bottom of the
+// screen on the user's PC). Now: first launch opens centred
+// (tauri.conf.json `center: true`), later launches restore the
+// remembered position/size, clamped fully on-screen; a saved
+// position that is off-screen (monitor unplugged, resolution
+// change) falls back to centred. The window starts hidden
+// (`visible: false`) and is shown only after placement, so it
+// never flashes in the wrong spot first.
+const WINDOW_STATE_FILE: &str = "window_state.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct WindowState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    maximized: bool,
+}
+
+/// Clamp a saved rect into the monitor it overlaps most.
+/// Returns None when the rect is (nearly) off-screen, meaning
+/// the caller should centre the window instead.
+fn clamp_window_rect(
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    monitors: &[(i32, i32, u32, u32)],
+) -> Option<(i32, i32, u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut best: Option<((i32, i32, u32, u32), i64)> = None;
+    for &(mx, my, mw, mh) in monitors {
+        let ox = (x + w as i32).min(mx + mw as i32) - x.max(mx);
+        let oy = (y + h as i32).min(my + mh as i32) - y.max(my);
+        if ox <= 0 || oy <= 0 {
+            continue;
+        }
+        let area = ox as i64 * oy as i64;
+        if best.map(|(_, a)| area > a).unwrap_or(true) {
+            best = Some(((mx, my, mw, mh), area));
+        }
+    }
+    let ((mx, my, mw, mh), _) = best?;
+    // Less than a usable strip on-screen: treat as lost.
+    let vis_w = (x + w as i32).min(mx + mw as i32) - x.max(mx);
+    let vis_h = (y + h as i32).min(my + mh as i32) - y.max(my);
+    if vis_w < 160 || vis_h < 120 {
+        return None;
+    }
+    let w = w.min(mw);
+    let h = h.min(mh);
+    let x = x.clamp(mx, mx + (mw - w) as i32);
+    let y = y.clamp(my, my + (mh - h) as i32);
+    Some((x, y, w, h))
+}
+
+fn load_window_state(dir: &std::path::Path) -> Option<WindowState> {
+    let raw = std::fs::read_to_string(dir.join(WINDOW_STATE_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_window_state(dir: &std::path::Path, st: &WindowState) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if let Ok(raw) = serde_json::to_string(st) {
+        let tmp = dir.join("window_state.json.tmp");
+        if std::fs::write(&tmp, raw).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join(WINDOW_STATE_FILE));
+        }
+    }
+}
+
+/// Place the main window (restore clamped, else centre), then show.
+fn place_main_window(app: &tauri::App, dir: &std::path::Path) {
+    use tauri::Manager;
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let monitors: Vec<(i32, i32, u32, u32)> = win
+        .available_monitors()
+        .map(|ms| {
+            ms.iter()
+                .map(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    (p.x, p.y, s.width, s.height)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let restored = load_window_state(dir).and_then(|st| {
+        clamp_window_rect(st.x, st.y, st.width, st.height, &monitors)
+            .map(|rect| (rect, st.maximized))
+    });
+    match restored {
+        Some(((x, y, w, h), maximized)) => {
+            let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+            if maximized {
+                let _ = win.maximize();
+            }
+        }
+        None => {
+            let _ = win.center();
+        }
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+/// Remember placement on move/resize (throttled) and on close.
+fn remember_window(window: &tauri::Window, dir: &std::path::Path, force: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(0);
+    if window.label() != "main" {
+        return;
+    }
+    if window.is_minimized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if !force && now.saturating_sub(LAST_SAVE_MS.load(Ordering::Relaxed)) < 500 {
+        return;
+    }
+    LAST_SAVE_MS.store(now, Ordering::Relaxed);
+    let maximized = window.is_maximized().unwrap_or(false);
+    let mut st = load_window_state(dir).unwrap_or_default();
+    st.maximized = maximized;
+    if !maximized {
+        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            if size.width > 0 && size.height > 0 {
+                st.x = pos.x;
+                st.y = pos.y;
+                st.width = size.width;
+                st.height = size.height;
+            }
+        }
+    }
+    if st.width > 0 && st.height > 0 {
+        save_window_state(dir, &st);
+    }
+}
+
 fn main() {
     let cache_dir = default_app_data_dir();
     // Did any playlist state exist before this launch? Checked
@@ -196,6 +347,8 @@ fn main() {
     }
     let proxy = Arc::new(ProxyState::new());
     let proxy_for_setup = Arc::clone(&proxy);
+    let window_dir = cache_dir.clone();
+    let window_dir_events = cache_dir.clone();
     let resolver_state = resolve::load_device_state(&cache_dir);
 
     tauri::Builder::default()
@@ -209,7 +362,17 @@ fn main() {
             iptv_catalogs: std::sync::Mutex::new(HashMap::new()),
         })
         .manage(update::UpdateDownloadState::default())
-        .setup(move |_app| {
+        .on_window_event(move |window, event| match event {
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                remember_window(window, &window_dir_events, false);
+            }
+            tauri::WindowEvent::CloseRequested { .. } => {
+                remember_window(window, &window_dir_events, true);
+            }
+            _ => {}
+        })
+        .setup(move |app| {
+            place_main_window(app, &window_dir);
             // Start the loopback proxy before the window is created, so
             // the renderer can play through it from the first paint.
             let proxy = Arc::clone(&proxy_for_setup);
@@ -286,6 +449,30 @@ mod tests {
         let current = root.join(APP_IDENTIFIER);
         std::fs::create_dir_all(&legacy).expect("legacy dir");
         (root, legacy, current)
+    }
+
+    #[test]
+    fn window_rect_clamps_on_screen_and_rejects_lost() {
+        let mons = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
+        // Fully on-screen: unchanged.
+        assert_eq!(
+            clamp_window_rect(100, 80, 1360, 860, &mons),
+            Some((100, 80, 1360, 860))
+        );
+        // Hanging off the bottom-right: pulled back inside.
+        assert_eq!(
+            clamp_window_rect(1500, 700, 1360, 860, &mons),
+            Some((1920, 164, 1280, 860))
+        );
+        // Second monitor position kept.
+        assert_eq!(
+            clamp_window_rect(2000, 50, 1000, 700, &mons),
+            Some((2000, 50, 1000, 700))
+        );
+        // Lost off-screen (monitor unplugged): centre instead.
+        assert_eq!(clamp_window_rect(5000, 3000, 1360, 860, &mons), None);
+        assert_eq!(clamp_window_rect(-4000, 0, 1360, 860, &mons), None);
+        assert_eq!(clamp_window_rect(0, 0, 0, 860, &mons), None);
     }
 
     #[test]

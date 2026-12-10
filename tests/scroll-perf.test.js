@@ -26,10 +26,10 @@ test('Design B card rule is not a dead descendant selector', () => {
 test('contain-intrinsic-size values are content-box sizes', () => {
   // rendered height = intrinsic + padding + border:
   // card-b 128 = 98 + 28 + 2, has-epg 140 = 110 + 28 + 2,
-  // event-row 86 = 60 + 24 + 2, custom-ch-row 68 = 44 + 22 + 2.
+  // event-row 92 = 64 + 28 + 0 (divider, no border box), custom-ch-row 68 = 44 + 22 + 2.
   assert.match(css, /\.card-b \{ contain-intrinsic-size: auto 98px; \}/);
   assert.match(css, /\.card-b\.has-epg \{ contain-intrinsic-size: auto 110px; \}/);
-  assert.match(css, /\.event-row \{ content-visibility: auto; contain-intrinsic-size: auto 60px; \}/);
+  assert.match(css, /\.event-row \{ content-visibility: auto; contain-intrinsic-size: auto 64px; \}/);
   assert.match(css, /\.hl-card \{ contain-intrinsic-size: auto 245px; \}/);
   assert.match(css, /\.custom-ch-row \{ content-visibility: auto; contain-intrinsic-size: auto 44px; \}/);
 });

@@ -223,7 +223,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.22');
+      return Promise.resolve('0.4.24');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -396,7 +396,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.22', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.24', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -595,12 +595,12 @@ const state = {
   scoresData: null, // [{sport, m}] unified Scores list (ESPN football + Vertex cricket/other)
   scoresLoadedAt: 0,
   scoresSource: '', // espn | vertex | espn-cache (football origin, status line)
-  scoreFilter: 'live', // live | all | football | cricket | favourites (Android Scores A)
+  scoreFilter: 'live', // live | all | football | favourites (football-only app)
   scoreDateOffset: 0, // -3..+7 date strip; 0 = today
   scoresCap: 60,
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
-  version: '0.4.22',
+  version: '0.4.24',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -3814,7 +3814,7 @@ function buildSportChips() {
     b.type = 'button';
     b.className = 'chip' + (state.sportFilter === value ? ' active' : '');
     b.textContent = label;
-    b.onclick = () => { state.sportFilter = value; buildSportChips(); renderEvents(); scheduleNavReplace(); };
+    b.onclick = () => { if (state.sportFilter === value) return; state.sportFilter = value; buildSportChips(); renderQuiet(els.eventList, renderEvents); scheduleNavReplace(); };
     return b;
   };
   els.sportChips.appendChild(mk('all', 'All sports'));
@@ -3825,9 +3825,16 @@ function buildSportChips() {
 // v0.2.0 status pills moved here in v0.3.1). Same filter, same
 // render — only the control moved.
 function setStatusFilter(status) {
+  if (status === state.statusFilter) return; // re-click: no rebuild
   state.statusFilter = status;
   document.querySelectorAll('.side-match').forEach((x) => x.classList.toggle('active', x.dataset.status === status));
-  renderEvents();
+  // Quiet render (2026-12-10 flicker fix): the staggered group
+  // animation painted groups visible, then blinked them out when
+  // each animation-delay expired (no fill-mode backwards).
+  // Tab switches now swap instantly, both sources, and start at
+  // the top of the new list instead of carrying scroll over.
+  renderQuiet(els.eventList, renderEvents);
+  if (els.mainScroll) els.mainScroll.scrollTop = 0;
   scheduleNavReplace();
 }
 
@@ -4183,31 +4190,36 @@ function eventCard(ev) {
   const isLive = status === 'live' || state.statusFilter === 'live';
   const isEnded = status === 'ended' || status === 'finished' || status === 'ft';
   const rs = rowScoreFor(ev);
-  // Meta is built from parts and joined, so a missing clock never
-  // leaves a doubled separator ("LIVE • • 1 stream").
-  const sep = '<span class="mc-sep">•</span>';
-  let big = '';
-  let meta = '';
+  // Design B (user pick 2026-12-10): compact row list — time/status
+  // column, stacked crest+team rows, stacked scores, action pill,
+  // kebab at the right edge. Same data/functions as before.
+  const hasScore = rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim());
+  let timeCol = '';
+  let score1 = '–';
+  let score2 = '–';
+  let action = '';
   if (isLive) {
-    big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
-      ? `${esc(rs.s1)} – ${esc(rs.s2)}`
-      : (rs && rs.scoreText ? esc(rs.scoreText)
-        : state.source === 'durbar' ? '' : '– –');
-    const parts = ['<span class="mc-live"><span class="live-dot"></span>LIVE</span>'];
-    if (rs && rs.clock) parts.push(`<span>${esc(rs.clock)}</span>`);
-    parts.push(`<span>${esc(streamsLabel(streams))}</span>`);
-    if (matchOffline) parts.push('<span class="lat-badge inline offline">Offline</span>');
-    meta = parts.join(sep);
+    if (hasScore) { score1 = esc(rs.s1); score2 = esc(rs.s2); }
+    else if (rs && rs.scoreText) { score1 = esc(rs.scoreText); score2 = ''; }
+    timeCol = `${rs && rs.clock ? `<span class="mc-clock">${esc(rs.clock)}</span>` : ''}
+      <span class="mc-live-pill"><span class="live-dot"></span>LIVE</span>
+      <span class="mc-streams">${esc(streamsLabel(streams))}${matchOffline ? ' · Offline' : ''}</span>`;
+    action = `<span class="mc-action is-watch">${PLAY_SVG} Watch</span>`;
   } else if (isEnded) {
-    big = (rs && /^-?\d+$/.test((rs.s1 || '').trim()) && /^-?\d+$/.test((rs.s2 || '').trim()))
-      ? `${esc(rs.s1)} – ${esc(rs.s2)}`
-      : (rs && rs.scoreText ? esc(rs.scoreText) : 'FT');
-    meta = ['<span>FT</span>', `<span>${esc(streamsLabel(streams))}</span>`,
-      ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
+    if (hasScore) { score1 = esc(rs.s1); score2 = esc(rs.s2); }
+    else if (rs && rs.scoreText) { score1 = esc(rs.scoreText); score2 = ''; }
+    timeCol = `<span class="mc-ft">FT</span><span class="mc-when">Ended</span>
+      <span class="mc-streams">${esc(streamsLabel(streams))}${matchOffline ? ' · Offline' : ''}</span>`;
+    action = '<span class="mc-action is-highlights">Highlights</span>';
   } else {
-    big = esc(fmtKickoffTime(ev));
-    meta = [`<span>${esc(fmtTime(ev))}</span>`, `<span>${esc(streamsLabel(streams))}</span>`,
-      ...(matchOffline ? ['<span class="lat-badge inline offline">Offline</span>'] : [])].join(sep);
+    const kickoffMs = eventKickoffMs(ev);
+    const remindable = isFinite(kickoffMs) && kickoffMs > Date.now();
+    timeCol = `<span class="mc-kickoff">${esc(fmtKickoffTime(ev))}</span>
+      <span class="mc-when">${esc(fmtTime(ev))}</span>
+      <span class="mc-streams">${esc(streamsLabel(streams))}${matchOffline ? ' · Offline' : ''}</span>`;
+    action = remindable
+      ? `<span class="mc-action is-remind" role="button" tabindex="0">${reminderOn(ev.id, ev) ? 'Reminder on' : 'Remind'}</span>`
+      : `<span class="mc-action is-watch">${PLAY_SVG} Watch</span>`;
   }
   // Nameless events (snooker, darts) show tournament + sport
   // instead of two blank team names — the feed has nothing else.
@@ -4217,15 +4229,16 @@ function eventCard(ev) {
   const line1 = nameless ? ((ev.tournament && ev.tournament.name) || 'Live event') : t1name;
   const line2 = nameless ? ((ev.sport && ev.sport.name) || '') : t2name;
   row.innerHTML = `
-    <span class="mc-crests">${teamLogo(ev.team1, 'mc-crest')}${teamLogo(ev.team2, 'mc-crest')}</span>
+    <span class="mc-time">${timeCol}</span>
     <span class="mc-teams">
-      <span class="mc-team" data-team-slot="1"></span>
-      ${line2 ? '<span class="mc-team" data-team-slot="2"></span>' : ''}
+      <span class="mc-team">${teamLogo(ev.team1, 'mc-crest')}<span data-team-slot="1"></span></span>
+      ${line2 ? `<span class="mc-team">${teamLogo(ev.team2, 'mc-crest')}<span data-team-slot="2"></span></span>` : ''}
     </span>
-    <span class="mc-right">
-      <span class="mc-score">${big}</span>
-      <span class="mc-meta">${meta}</span>
+    <span class="mc-scores">
+      <span class="mc-score">${score1}</span>
+      ${line2 ? `<span class="mc-score">${score2}</span>` : ''}
     </span>
+    ${action}
     <span class="card-kebab-slot"></span>`;
   // Team names are plain text (design C — no "+ Team" chips);
   // favourite-team actions live in the kebab menu.
@@ -4239,6 +4252,19 @@ function eventCard(ev) {
   if (kebabSlot) {
     kebabSlot.appendChild(kebabButton(
       line2 ? `${line1} vs ${line2}` : line1, () => eventKebabItems(ev)));
+  }
+  const remindBtn = row.querySelector('.mc-action.is-remind');
+  if (remindBtn) {
+    const toggle = (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      toggleReminder(ev);
+      remindBtn.textContent = reminderOn(ev.id, ev) ? 'Reminder on' : 'Remind';
+    };
+    remindBtn.addEventListener('click', toggle);
+    remindBtn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') toggle(e);
+    });
   }
   row.addEventListener('click', () => playEventFastest(ev));
   row.addEventListener('pointerenter', () => prefetchEvent(ev));
@@ -5258,7 +5284,7 @@ function scoreFields(m) {
 
 // Scores A (Android parity, user pick 2026-12-09; ESPN port
 // 2026-12-10): date strip -3..+7 with real dates, filter chips
-// (Live default / All / Football / Cricket / Favourites),
+// (Live default / All / Football / Favourites),
 // league-grouped score rows with crest logos and live minute.
 // Source-independent: identical in VertexTV and Durbar Sportz;
 // the source chip is never consulted. Football comes direct
@@ -5268,7 +5294,8 @@ function scoreFields(m) {
 // ESPN never shadows Vertex); other dates = ESPN fresh -> that
 // date's cache, honest empty (Vertex feed is today-only).
 // FotMob is gated (401 signed token, not forged — fotmob.rs
-// stays dormant). Cricket/other keep the existing Vertex feed.
+// stays dormant). Football only (user 2026-12-10): no
+// cricket/other rows are fetched for Scores any more.
 function scoresDateKey(offset) {
   const d = new Date();
   d.setDate(d.getDate() + offset);
@@ -5456,8 +5483,7 @@ function renderScores() {
     if (!f.t1 || !f.t2) return;
     const cls = scoreClassify(entry.m);
     if (state.scoreFilter === 'live' && cls.kind !== 'live' && cls.kind !== 'ht') return;
-    if ((state.scoreFilter === 'football' || state.scoreFilter === 'cricket')
-        && entry.sport !== state.scoreFilter) return;
+    if (state.scoreFilter === 'football' && entry.sport !== 'football') return;
     if (state.scoreFilter === 'favourites'
         && favNorm.indexOf(normName(f.t1)) < 0
         && favNorm.indexOf(normName(f.t2)) < 0) return;
@@ -5667,10 +5693,7 @@ async function loadScores(force) {
         football = [];
       }
     }
-    const others = offset === 0
-      ? await Promise.all([vertexSport('cricket'), vertexSport('other')])
-      : [[], []];
-    const data = football.concat(others[0], others[1]);
+    const data = football;
     // A date change mid-load owns the page now; discard.
     if (offset !== state.scoreDateOffset) return;
     els.scoreLoading.classList.add('hidden');

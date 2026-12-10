@@ -51,8 +51,9 @@ test('fallback order: today ESPN fresh -> Vertex -> cached ESPN last', () => {
     'today order ESPN fresh -> Vertex -> cached ESPN');
   // Other dates: ESPN with cache allowed, honest empty.
   assert.match(sc, /\{ date: scoresDateKey\(offset\), allowCache: true \}/);
-  // Cricket/other keep the existing Vertex feed, today only.
-  assert.match(sc, /vertexSport\('cricket'\), vertexSport\('other'\)/);
+  // Football-only app (2026-12-10): no cricket/other rows fetched.
+  assert.doesNotMatch(sc, /vertexSport\('cricket'\)/);
+  assert.doesNotMatch(sc, /vertexSport\('other'\)/);
   // Empty today refresh never blanks; empty other date replaces.
   assert.match(sc, /if \(data\.length \|\| !state\.scoresData \|\| offset !== 0\)/);
 });
@@ -60,10 +61,11 @@ test('fallback order: today ESPN fresh -> Vertex -> cached ESPN last', () => {
 test('date strip -3..+7, filter chips, source-independent', () => {
   assert.match(app, /for \(let offset = -3; offset <= 7; offset\+\+\)/);
   assert.match(html, /id="scoreDateStrip"/);
-  for (const f of ['live', 'all', 'football', 'cricket', 'favourites']) {
+  for (const f of ['live', 'all', 'football', 'favourites']) {
     assert.ok(html.includes(`data-score-filter="${f}"`), f);
   }
   assert.match(app, /scoreFilter: 'live'/);
+  assert.ok(!html.includes('data-score-filter="cricket"'), 'no cricket chip');
   // No source guard / no Durbar bounce on Scores.
   const sc = app.slice(app.indexOf('async function loadScores'),
     app.indexOf('// --- IPTV (v0.3.3)'));

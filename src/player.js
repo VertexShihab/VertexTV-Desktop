@@ -247,7 +247,7 @@
 
   const els = {
     root: $('player-root'), shell: null, video: $('video'),
-    title: $('p-title'), sub: $('p-sub'), liveBadge: $('p-live'),
+    title: $('p-title'), liveBadge: $('p-live'),
     spinner: $('p-spinner'), stage: $('p-stage'), toastEl: $('p-toast'),
     miniBar: $('p-mini-bar'), miniTitle: $('p-mini-title'),
     miniPlay: $('p-mini-play'),
@@ -527,7 +527,6 @@
     P._applyAspect();
     P._syncPlayerTitlebar(); // trimmed app bar above the player (P-01)
     els.title.textContent = ctx.title || '';
-    els.sub.textContent = ctx.sub || '';
     els.liveBadge.textContent = 'LIVE';
     els.liveBadge.hidden = !ctx.isLive;
     P._hideQualityBadge(); // until the new stream reports its size

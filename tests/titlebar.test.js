@@ -95,8 +95,8 @@ test('match kebab at card right edge (hero + league rows)', () => {
   // User order 2026-12-09: kebab further right. Hero slot eats
   // card padding; event-row grid has no spare column after it.
   assert.match(css, /\.hero-top \.card-kebab-slot \{ margin-left: auto; margin-right: -14px;/);
-  assert.match(css, /\.event-row \{[^}]*grid-template-columns: 34px minmax\(0, 1fr\) auto 30px;/s);
-  assert.match(css, /\.event-row \{[^}]*padding: 12px 6px 12px 16px;/s);
+  assert.match(css, /\.event-row \{[^}]*grid-template-columns: 118px minmax\(0, 1fr\) auto 150px 30px;/s);
+  assert.match(css, /\.event-row \{[^}]*padding: 14px 0 14px 2px;/s);
 });
 
 test('player mode: 40px slim bar, brand + window controls only', () => {

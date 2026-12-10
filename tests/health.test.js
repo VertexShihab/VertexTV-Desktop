@@ -484,11 +484,13 @@ test('raceStreams: quality-scored winner in grace window; 451 offline', async ()
     resolve: () => new Promise((r) => setTimeout(
       () => r({ proxy_url: url || 'http://fixture.invalid/ok.m3u8' }), ms)),
   });
-  // SD lands first (~150 ms); FHD (~160 ms) is inside the grace
-  // window and wins on quality-adjusted score (160*0.88 < 150).
-  const sd = mk('Server SD 480p', 150);
-  const hd = mk('Server HD 720p', 155);
-  const fhd = mk('Server FHD 1080p', 160);
+  // SD lands first (~300 ms); FHD (~320 ms) is inside the grace
+  // window and wins on quality-adjusted score (320*0.88 < 300).
+  // Scaled up from 150/155/160: the ~9 ms score margin there was
+  // inside VM timer jitter and flaked under load.
+  const sd = mk('Server SD 480p', 300);
+  const hd = mk('Server HD 720p', 310);
+  const fhd = mk('Server FHD 1080p', 320);
   const race = await F.raceStreams([sd, hd, fhd]);
   assert.equal(race.winner, fhd, 'near-as-fast higher quality wins');
   assert.equal(sd.health, 'online');

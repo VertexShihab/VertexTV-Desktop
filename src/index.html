@@ -181,7 +181,7 @@ window.__loadVendor = (function () {
         <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.06-.4.1-.8.1-1.2Z"/></svg></span>
         <span class="nav-lbl">Settings</span>
       </button>
-      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.22</span></span>
+      <span class="side-ver">VertexTV v<span id="sideVersion">0.4.24</span></span>
     </div>
   </aside>
   <div class="app-main">
@@ -248,7 +248,6 @@ window.__loadVendor = (function () {
         <button class="score-chip live on" data-score-filter="live" type="button"><span class="score-chip-dot"></span>Live</button>
         <button class="score-chip" data-score-filter="all" type="button">All</button>
         <button class="score-chip" data-score-filter="football" type="button">Football</button>
-        <button class="score-chip" data-score-filter="cricket" type="button">Cricket</button>
         <button class="score-chip" data-score-filter="favourites" type="button">Favourites</button>
       </div>
       <p id="scoreStatus" class="status">Loading scores…</p>
@@ -620,7 +619,7 @@ window.__loadVendor = (function () {
         </div>
         <div class="settings-card">
           <h2>About</h2>
-          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.22</span></p>
+          <p class="about-line"><strong>VertexTV</strong> <span class="muted" id="aboutVersion">0.4.24</span></p>
           <p class="muted">Live events, channels, highlights and scores, plus your own IPTV playlists, with HLS playback.</p>
           <h3>Data sources</h3>
           <p class="muted">Match lists, channels, highlights and scores come from the app's own backend feed.</p>
@@ -660,8 +659,9 @@ window.__loadVendor = (function () {
   <div class="player-shell">
     <video id="video" playsinline></video>
 
-    <!-- In-player top bar (AniStation .p-top): back chevron, stacked
-         title + sub, Multi-view, settings gear. NO brand here — the
+    <!-- In-player top bar (AniStation .p-top): back chevron, title only
+         (Team A vs Team B, no league/date sub line — user
+         2026-12-10), Multi-view, settings gear. NO brand here — the
          logo + VertexTV name live only in the app title bar above
          (user order 2026-12-04; in fullscreen that bar hides, so no
          brand shows in the fullscreen player either). NO window
@@ -672,7 +672,6 @@ window.__loadVendor = (function () {
       <button id="p-back" class="p-btn" type="button" aria-label="Back"></button>
       <div class="p-title-block">
         <div class="p-title-row"><div class="p-title" id="p-title"></div><span id="p-live" class="live-badge" hidden>LIVE</span></div>
-        <div class="p-sub" id="p-sub"></div>
       </div>
       <!-- Multi-view entry: top row beside settings, visible in the
            windowed AND fullscreen player (user order 2026-12-10;
