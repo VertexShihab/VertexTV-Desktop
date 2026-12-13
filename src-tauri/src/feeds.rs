@@ -20,7 +20,12 @@
 //! last-good copy: a failed refetch, or a refetch that comes back
 //! successfully decoded but emptied of content, serves the stale
 //! copy (marked `stale`) instead of an error or a blank list, and
-//! never overwrites it.
+//! never overwrites it. On top of that, the merged live/channels
+//! feeds union over their encrypted last-good stores
+//! (`last_good.rs`, never-delete, ported from Android): matches,
+//! channels, servers and stream tokens removed or shrunk upstream
+//! stay loaded behind the fresh entries, ended matches included,
+//! and a total feed failure serves the full last-good merged feed.
 //!
 //! Live facts worth knowing (2026-12-03, Step 0): the primary repo's
 //! `live.json` currently lists live events whose stream tokens are all
@@ -373,13 +378,26 @@ impl RuntimeConfig {
 // ---------------------------------------------------------------------------
 
 fn read_cache(cache_dir: &Path, file: &str) -> Option<(Arc<serde_json::Value>, u64)> {
-    let text = std::fs::read_to_string(cache_dir.join(file)).ok()?;
-    let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let fetched_at = value.get("fetched_at")?.as_u64()?;
-    // Take the feed out of the envelope instead of cloning it; the
-    // Arc is what the memory cache and every reader share.
-    let data = value.as_object_mut()?.remove("data")?;
-    Some((Arc::new(data), fetched_at))
+    // Main file first, then the `.bak` mirror (main corrupt or
+    // truncated after a crash).
+    for name in [file.to_string(), format!("{file}.bak")] {
+        let Some(text) = std::fs::read_to_string(cache_dir.join(&name)).ok() else {
+            continue;
+        };
+        let Some(mut value) = serde_json::from_str::<serde_json::Value>(&text).ok() else {
+            continue;
+        };
+        let Some(fetched_at) = value.get("fetched_at").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        // Take the feed out of the envelope instead of cloning it; the
+        // Arc is what the memory cache and every reader share.
+        let Some(data) = value.as_object_mut().and_then(|obj| obj.remove("data")) else {
+            continue;
+        };
+        return Some((Arc::new(data), fetched_at));
+    }
+    None
 }
 
 fn write_cache(cache_dir: &Path, file: &str, data: &serde_json::Value) {
@@ -393,8 +411,15 @@ fn write_cache(cache_dir: &Path, file: &str, data: &serde_json::Value) {
     // Atomic + owner-only: this file is the last-good copy, so a
     // crash mid-write must leave the previous feed intact, and the
     // decrypted JSON (stream tokens included) stays owner-readable.
-    let _ =
-        crate::last_good::atomic_write_restricted(cache_dir.join(file).as_path(), text.as_bytes());
+    if crate::last_good::atomic_write_restricted(cache_dir.join(file).as_path(), text.as_bytes())
+        .is_ok()
+    {
+        // `.bak` mirror of the just-saved good state.
+        let _ = crate::last_good::atomic_write_restricted(
+            cache_dir.join(format!("{file}.bak")).as_path(),
+            text.as_bytes(),
+        );
+    }
 }
 
 /// `write_cache` on the background persist queue: serializing +
@@ -601,6 +626,16 @@ fn merged_expiry(primary_fetched_at: u64, mirror_fetched_at: Option<u64>) -> u64
         Some(m) => primary_fetched_at.min(m) + CACHE_TTL_SECS,
         None => now_secs() + MERGED_NO_MIRROR_TTL_SECS,
     }
+}
+
+/// Drop the in-memory merged live/channels results for one cache
+/// dir (backup import landed new last-good data behind them).
+pub(crate) fn clear_merged_caches(cache_dir: &Path) {
+    merged_live_mem_cache().lock().unwrap().remove(cache_dir);
+    merged_channels_mem_cache()
+        .lock()
+        .unwrap()
+        .remove(cache_dir);
 }
 
 #[cfg(test)]
@@ -1519,13 +1554,18 @@ pub async fn load_merged_live_feeds(
             (result, feed, merged_expiry(mirror_at, None))
         }
         (Err(primary_err), Err(mirror_err)) => {
-            // Stale merged copy beats an error screen.
+            // Stale merged copy beats an error screen; after a
+            // restart the encrypted last-good store is that copy.
             let stale = {
                 let cache = merged_live_mem_cache().lock().unwrap();
                 cache
                     .get(cache_dir)
                     .map(|(result, feed, _)| (Arc::clone(result), Arc::clone(feed)))
-            };
+            }
+            .or_else(|| {
+                crate::last_good::load_vertex_live(cache_dir)
+                    .map(|feed| (Arc::new(parse_live_events(&feed)), feed))
+            });
             if let Some((result, feed)) = stale {
                 eprintln!(
                     "[vertex] live feeds failed, serving stale merged cache: primary: {primary_err}; mirror: {mirror_err}"
@@ -1542,8 +1582,17 @@ pub async fn load_merged_live_feeds(
             ));
         }
     };
+    let result_stale = result.stale;
+    let mirror_time = result.mirror_server_time_utc.clone();
+    // Never-delete union over the last-good store: events/servers
+    // removed or shrunk upstream keep their loaded tokens behind
+    // the fresh entries (see `last_good.rs`). List and resolver
+    // both read this merged feed.
+    let feed = crate::last_good::apply_vertex_live(cache_dir, &feed);
+    let mut result = parse_live_events(&feed);
+    result.stale = result_stale;
+    result.mirror_server_time_utc = mirror_time;
     let result = Arc::new(result);
-    let feed = Arc::new(feed);
     merged_live_mem_cache().lock().unwrap().insert(
         cache_dir.to_path_buf(),
         (Arc::clone(&result), Arc::clone(&feed), expiry),
@@ -1831,7 +1880,8 @@ pub async fn load_merged_channels_feed(
             let stale = {
                 let cache = merged_channels_mem_cache().lock().unwrap();
                 cache.get(cache_dir).map(|(feed, _)| Arc::clone(feed))
-            };
+            }
+            .or_else(|| crate::last_good::load_vertex_channels(cache_dir));
             if let Some(stale) = stale {
                 eprintln!(
                     "[vertex] channels feeds failed, serving stale merged cache: primary: {primary_err}; mirror: {mirror_err}"
@@ -1844,6 +1894,12 @@ pub async fn load_merged_channels_feed(
             ));
         }
     };
+    // Never-delete union over the last-good store: removed
+    // channels/playlists keep their loaded tokens behind the
+    // fresh entries (see `last_good.rs`), then token availability
+    // is re-annotated over the unioned feed.
+    let mut feed = (*crate::last_good::apply_vertex_channels(cache_dir, &feed)).clone();
+    annotate_channel_tokens(&mut feed, &std::collections::HashMap::new());
     let feed = Arc::new(feed);
     merged_channels_mem_cache()
         .lock()

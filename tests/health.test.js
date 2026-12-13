@@ -185,7 +185,7 @@ test('aggregateHealth: offline only when every stream offline', () => {
     { health: 'online', online: 1, offline: 0, unknown: 0, total: 1, ms: null });
 });
 
-test('healthChipState: Offline / mixed count / latency / unknown', () => {
+test('healthChipState: Offline / mixed / latency / last-known, never Unknown', () => {
   const { F } = loadApp();
   const entry = (streams, extra) => ({ streams, ...(extra || {}) });
   // All offline: clear badge + muted card.
@@ -217,13 +217,14 @@ test('healthChipState: Offline / mixed count / latency / unknown', () => {
   chip = F.healthChipState(entry([st('offline'), st('unknown')]));
   assert.equal(chip.text, '1 offline');
   assert.equal(chip.cardOffline, false);
-  // Checked but inconclusive: explicit "Unknown" verdict, never
-  // the probing dash (the eternal-dash bug: resolve failures
-  // looked unprobed forever). Card does not mute.
+  // Checked but inconclusive with nothing known before: the dash,
+  // never an "Unknown" chip. Card does not mute.
   chip = F.healthChipState(entry([st('unknown')]));
-  assert.equal(chip.text, 'Unknown');
-  assert.equal(chip.cls, 'unknown');
+  assert.equal(chip.text, '—');
   assert.equal(chip.cardOffline, false);
+  // Inconclusive over a last-known ms: the last ms stays.
+  chip = F.healthChipState(entry([st('unknown')], { ms: 123, health: 'online' }));
+  assert.equal(chip.text, '123ms');
   // Still unchecked (probe not landed): dash only while probing.
   chip = F.healthChipState(entry([
     { health: 'unknown', ms: null, checked: false },
@@ -240,11 +241,15 @@ test('healthChipState: Offline / mixed count / latency / unknown', () => {
   assert.equal(chip.cardOffline, true);
   chip = F.healthChipState({ health: 'online', ms: 64, streams: [] });
   assert.equal(chip.text, '64ms');
-  // Host-level checked-unknown is an explicit verdict too.
+  // Host-level inconclusive: dash when nothing known, last-known
+  // ms when carried — never "Unknown".
   chip = F.healthChipState(
     { health: 'unknown', ms: null, streams: [], complete: true });
-  assert.equal(chip.text, 'Unknown');
+  assert.equal(chip.text, '—');
   assert.equal(chip.cardOffline, false);
+  chip = F.healthChipState(
+    { health: 'unknown', ms: 64, streams: [], complete: true });
+  assert.equal(chip.text, '64ms');
   // Feed seed: tokenless streams are offline before any probe.
   chip = F.healthChipState(null, [{ has_token: false }, { has_token: false }]);
   assert.equal(chip.text, 'Offline');
@@ -679,4 +684,44 @@ test('player failover + resort: offline deprioritised, never removed', () => {
   P.resortStreams();
   eq(P.ctx.streams.map((s) => s.label), ['A', 'C', 'B', 'D']);
   assert.equal(P.ctx.streams[P.ctx.streamIndex].label, 'C');
+});
+
+test('last-known latency: failed probe never overwrites known state, persists', async () => {
+  const { F, sandbox } = loadApp();
+  F.ingestLatResult('krira', '', {
+    id: 'cL', ms: 82, health: 'online',
+    streams: [{ index: 0, ms: 82, health: 'online', checked: true }],
+  });
+  assert.equal(F.healthChipState(F.healthEntryFor('krira', '', 'cL')).text, '82ms');
+  // A later inconclusive probe keeps the last-known verdict + ms.
+  F.ingestLatResult('krira', '', {
+    id: 'cL', ms: null, health: 'unknown',
+    streams: [{ index: 0, ms: null, health: 'unknown', checked: true }],
+  });
+  let entry = F.healthEntryFor('krira', '', 'cL');
+  assert.equal(entry.health, 'online');
+  assert.equal(entry.ms, 82);
+  assert.equal(F.healthChipState(entry).text, '82ms');
+  // Offline over a last-known online stream also keeps it.
+  F.ingestLatResult('krira', '', {
+    id: 'cL', ms: null, health: 'offline',
+    streams: [{ index: 0, ms: null, health: 'offline', checked: true }],
+  });
+  entry = F.healthEntryFor('krira', '', 'cL');
+  assert.equal(entry.health, 'online');
+  assert.equal(F.cardOfflineFor('krira', '', 'cL'), false);
+  // Host-level (IPTV) failure over a known state keeps it too.
+  F.ingestLatResult('iptv', 'pl1', { id: 'ch-L', ms: 64, health: 'online', streams: [] });
+  F.ingestLatResult('iptv', 'pl1', { id: 'ch-L', ms: null, health: 'unknown', streams: [] });
+  entry = F.healthEntryFor('iptv', 'pl1', 'ch-L');
+  assert.equal(entry.health, 'online');
+  assert.equal(entry.ms, 64);
+  // Known verdicts persist to localStorage for a cold start.
+  await sleep(500);
+  const raw = sandbox.localStorage.getItem('vertex.latencyLastKnown.v1');
+  assert.ok(raw, 'last-known latency persisted');
+  const stored = JSON.parse(raw);
+  assert.equal(stored['krira::cL'].health, 'online');
+  assert.equal(stored['krira::cL'].ms, 82);
+  assert.equal(stored['iptv:pl1:ch-L'].ms, 64);
 });

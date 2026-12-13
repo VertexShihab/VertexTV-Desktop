@@ -223,7 +223,7 @@ function mockInvoke(cmd, args) {
     case 'get_config':
       return Promise.resolve({ app_name: 'VertexTV', dynamic_keys_required: false, dynamic_keys_available: true });
     case 'app_version':
-      return Promise.resolve('0.4.26');
+      return Promise.resolve('0.4.27');
     case 'resolve_stream':
     case 'resolve_channel': {
       // Fixture: c1's SD server is the known-dead one (403), so
@@ -239,6 +239,60 @@ function mockInvoke(cmd, args) {
     }
     case 'refresh_feeds':
       return Promise.resolve({ status: 'ok' });
+    case 'export_loaded_data':
+      // Harness fallback for the Rust backup command: same bundle
+      // shape the real command returns, no real stream links.
+      return Promise.resolve(JSON.stringify({
+        format: 'vertextv-loaded-data', version: 1, exported_at: now,
+        lastgood: {
+          durbar: { success: true, matches: [{ id: 'durbar:m1' }], channels: [{ id: 'durbar:c1' }] },
+          vertex_live: { live: [{ id: 'm1' }, { id: 'm2' }], upcoming: [{ id: 'm3' }], ended: [{ id: 'm5' }] },
+          vertex_channels: { categories: [{ name: 'Sports', channels: [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }] }], playlists: [] },
+        },
+        iptv_playlists: [{ id: 'mock-pl', kind: 'm3u', title: 'Sample IPTV', url: 'https://example.invalid/sample.m3u' }],
+        catalogs: { 'mock-pl': { fetched_at: now, catalog: { channels: [{ id: 'ch-0' }], movies: [], series: [] } } },
+        stream_links: {},
+      }));
+    case 'import_loaded_data': {
+      // Merge, never replace: validate the bundle shape and
+      // report what it carried, like the Rust command's counts.
+      let parsed = null;
+      try { parsed = JSON.parse((args && args.content) || ''); } catch { /* below */ }
+      if (!parsed || parsed.format !== 'vertextv-loaded-data') {
+        return Promise.reject(new Error('the import file is not a VertexTV data bundle'));
+      }
+      const lg = parsed.lastgood || {};
+      const items = (v) => {
+        if (!v || typeof v !== 'object') return 0;
+        let n = 0;
+        ['matches', 'channels', 'live', 'upcoming', 'ended'].forEach((k) => {
+          if (Array.isArray(v[k])) n += v[k].length;
+        });
+        if (Array.isArray(v.categories)) {
+          v.categories.forEach((c) => { if (Array.isArray(c.channels)) n += c.channels.length; });
+        }
+        return n;
+      };
+      const catalogs = parsed.catalogs && typeof parsed.catalogs === 'object'
+        ? Object.values(parsed.catalogs) : [];
+      return Promise.resolve({
+        lastgood: {
+          durbar: { items: items(lg.durbar) },
+          vertex_live: { items: items(lg.vertex_live) },
+          vertex_channels: { items: items(lg.vertex_channels) },
+        },
+        iptv_playlists: {
+          added: 0, merged: Array.isArray(parsed.iptv_playlists) ? parsed.iptv_playlists.length : 0,
+          total: Array.isArray(parsed.iptv_playlists) ? parsed.iptv_playlists.length : 0,
+        },
+        catalogs: {
+          catalogs: catalogs.length, items_added: 0,
+          items_total: catalogs.reduce((n, c) => n + items(c && c.catalog), 0),
+          skipped_empty: 0,
+        },
+        stream_links: { added: 0, total: 0 },
+      });
+    }
     case 'iptv_list_playlists':
       return Promise.resolve([{
         id: 'mock-pl', kind: 'm3u', title: 'Sample IPTV', url: 'https://example.invalid/sample.m3u',
@@ -396,7 +450,7 @@ function mockInvoke(cmd, args) {
       return Promise.reject(new Error('mock: no ?mockStream= given'));
     }
     case 'check_update':
-      return Promise.resolve({ current: '0.4.26', latest: null, available: false, url: null, asset: null, os: 'windows' });
+      return Promise.resolve({ current: '0.4.27', latest: null, available: false, url: null, asset: null, os: 'windows' });
     case 'download_update':
       return Promise.resolve({ version: (args && args.version) || '', name: (args && args.asset && args.asset.name) || '', size: (args && args.asset && args.asset.size) || 0 });
     case 'cancel_update_download':
@@ -492,6 +546,10 @@ const els = {
   proxyPassword: $('proxyPassword'),
   proxySave: $('proxySave'),
   proxyStatus: $('proxyStatus'),
+  backupExport: $('backupExport'),
+  backupImport: $('backupImport'),
+  backupFile: $('backupFile'),
+  backupStatus: $('backupStatus'),
   highlightCacheInfo: $('highlightCacheInfo'),
   highlightCacheClear: $('highlightCacheClear'),
   updateCheckBtn: $('updateCheckBtn'),
@@ -600,7 +658,7 @@ const state = {
   scoresCap: 60,
   heroScores: {}, // sport -> get_scores list, feeding the row scores
   rowScoreIndex: {}, // sport -> Map("normA|normB" -> score record), for row scores
-  version: '0.4.26',
+  version: '0.4.27',
   expandedGroups: new Set(), // league names expanded past the 5-row cap
   loaded: { home: false, channels: false, highlights: false, scores: false, iptv: false },
   // Bumped on every successful feed load / favourite toggle; the
@@ -4020,6 +4078,7 @@ window.VertexFeatures = {
   normalizeHealth, aggregateHealth, healthChipState, cardOfflineFor,
   healthEntryFor, latEntryStale, noteStreamHealth, ingestLatResult,
   measureLatency, latencyProbeOrder, latBadgeHtml, sortOptionsByLatency, pickPlayableIndex,
+  backupFileName, backupImportMessage, latEntryKnown,
   channelOptions, buildEventOptions, raceStreams, optionScore, optionQualityHeight,
   eventMultiViewItem, channelMultiViewItem, customMultiViewItem,
   switchSource, syncSourceUi, openSourceMenu, closeSourceMenu,
@@ -7024,13 +7083,16 @@ function renderIptvBrowse(force) {
 // that morphs by health: "123ms" when online (fast <150 ms, slow
 // >600 ms), "2/3 online" when a multi-stream channel is mixed,
 // "Offline" when every stream (Krira) or the host (IPTV) is known
-// offline — with the whole card muted grey — "Unknown" when a
-// probe completed inconclusively (resolve/transport failure), and
-// "—" only while no verdict has landed yet. The dash must never
-// be the final state: an inconclusive probe is a verdict, and a
-// watchdog paints "Unknown" if a batch hangs past its bound.
-// Online/unknown stay unobtrusive; only offline shouts, and only
-// in monochrome (no red/orange).
+// offline — with the whole card muted grey — and "—" only while
+// no verdict has ever landed. Last-known wins (ported from
+// Android): a probe that fails (unknown, or offline over a
+// last-known online stream) never overwrites the last
+// online/offline state, the watchdog repaints the last-known chip
+// (or the dash when there is none) instead of "Unknown", and
+// known verdicts persist in localStorage so a cold start paints
+// the last ms / Online / Offline instantly while a fresh probe
+// runs behind it. Only offline shouts, and only in monochrome
+// (no red/orange).
 //
 // Measurement discipline: probing starts the instant a badge page
 // or playlist renders (no debounce/idle wait), visible chips first
@@ -7050,12 +7112,73 @@ function renderIptvBrowse(force) {
 const LAT_TTL_MS = 5 * 60 * 1000;
 const LAT_RETRY_MS = 15 * 1000;
 const LAT_UNKNOWN_RETRY_MS = 60 * 1000;
-// A visible chip still showing the probing dash this long after a
-// measure pass starts is painted "Unknown" locally: the backend
-// bounds queue + probe time well inside this, so reaching the
-// watchdog means the batch itself hung or errored.
+// A measure pass still running this long after it starts has
+// hung or errored (the backend bounds queue + probe time well
+// inside this): the watchdog repaints each visible chip from its
+// last-known verdict, or the dash when there is none — never
+// "Unknown".
 const LAT_WATCHDOG_MS = 20 * 1000;
 const latCache = new Map(); // kind:playlistId:id -> { ms, health, streams, at, complete }
+// Last-known persistence: known (online/offline) verdicts survive
+// restarts. `at` keeps its original time, so a restored entry is
+// stale on arrival and re-probes behind the instant paint.
+const LAT_STORE_KEY = 'vertex.latencyLastKnown.v1';
+const LAT_STORE_MAX = 800;
+function latEntryKnown(entry) {
+  return !!entry && (entry.health === 'online' || entry.health === 'offline');
+}
+function loadLatLastKnown() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAT_STORE_KEY) || 'null');
+    if (!raw || typeof raw !== 'object') return;
+    Object.entries(raw).forEach(([key, e]) => {
+      if (!e || typeof e !== 'object') return;
+      const streams = Array.isArray(e.streams) ? e.streams.map((st, i) => ({
+        index: st && st.index != null ? st.index : i,
+        ms: st && st.ms != null && isFinite(st.ms) ? st.ms : null,
+        health: normalizeHealth(st && st.health),
+        checked: !st || st.checked !== false,
+      })) : [];
+      const agg = streams.length ? aggregateHealth(streams) : null;
+      const entry = {
+        ms: agg ? agg.ms : (e.ms != null && isFinite(e.ms) ? e.ms : null),
+        health: agg ? agg.health : normalizeHealth(e.health),
+        streams,
+        at: Number(e.at) || 0,
+        complete: true,
+      };
+      if (latEntryKnown(entry)) latCache.set(key, entry);
+    });
+  } catch { /* private mode / corrupt store: dash path stands */ }
+}
+let latStoreTimer = null;
+function persistLatLastKnown() {
+  if (latStoreTimer) return;
+  latStoreTimer = setTimeout(() => {
+    latStoreTimer = null;
+    try {
+      const known = [...latCache.entries()]
+        .filter(([, e]) => latEntryKnown(e))
+        .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+        .slice(0, LAT_STORE_MAX);
+      const out = {};
+      known.forEach(([key, e]) => {
+        out[key] = {
+          ms: e.ms != null && isFinite(e.ms) ? Math.round(e.ms) : null,
+          health: e.health,
+          at: e.at || Date.now(),
+          streams: (Array.isArray(e.streams) ? e.streams : []).map((st, i) => ({
+            index: st && st.index != null ? st.index : i,
+            ms: st && st.ms != null && isFinite(st.ms) ? Math.round(st.ms) : null,
+            health: normalizeHealth(st && st.health),
+            checked: !st || st.checked !== false,
+          })),
+        };
+      });
+      localStorage.setItem(LAT_STORE_KEY, JSON.stringify(out));
+    } catch { /* quota/private mode: in-memory cache stands */ }
+  }, 400);
+}
 const latInFlight = { krira: false, iptv: false };
 // Durbar Sportz lists ~234 channels: the first probe pass after a
 // switch caps smaller so visible chips land fast; later passes
@@ -7090,6 +7213,8 @@ function aggregateHealth(streams) {
     : online > 0 ? 'online' : 'unknown';
   return { health, online, offline, unknown, total: list.length, ms };
 }
+
+loadLatLastKnown();
 
 // The chip for one card/row. `entry` is the cached probe result
 // (or null); `feedStreams` is the channel's raw feed streams when
@@ -7143,14 +7268,14 @@ function healthChipState(entry, feedStreams) {
           + agg.unknown + ' unknown',
       };
     }
-    // Every stream probed, none proven online or offline: an
-    // explicit "Unknown" verdict (resolve/transport failure),
-    // never the probing dash. Still-unchecked streams keep the
-    // dash — their verdict has not landed yet.
-    if (streams.every((st) => st.checked !== false)) {
+    // No stream proven either way: keep the last-known ms when
+    // the entry carries one, else the dash. A failed/inconclusive
+    // probe is never painted as "Unknown" over a known state.
+    if (entry && entry.ms != null && isFinite(entry.ms)) {
       return {
-        text: 'Unknown', cls: 'unknown', cardOffline: false,
-        title: 'Channel health unknown — stream could not be checked',
+        text: Math.round(entry.ms) + 'ms',
+        cls: entry.ms < 150 ? 'fast' : entry.ms > 600 ? 'slow' : '',
+        cardOffline: false, title: 'Stream online — channel latency',
       };
     }
     return { text: '—', cls: '', cardOffline: false, title: 'Checking channel health' };
@@ -7170,10 +7295,13 @@ function healthChipState(entry, feedStreams) {
     }
     return { text: 'Online', cls: 'online', cardOffline: false, title: 'Host online' };
   }
-  if (entry && entry.complete) {
+  // Inconclusive host probe: last-known ms/Online when carried,
+  // else the dash — never "Unknown".
+  if (entry && entry.ms != null && isFinite(entry.ms)) {
     return {
-      text: 'Unknown', cls: 'unknown', cardOffline: false,
-      title: 'Channel health unknown — stream could not be checked',
+      text: Math.round(entry.ms) + 'ms',
+      cls: entry.ms < 150 ? 'fast' : entry.ms > 600 ? 'slow' : '',
+      cardOffline: false, title: 'Host online — channel latency',
     };
   }
   return { text: '—', cls: '', cardOffline: false, title: 'Checking channel health' };
@@ -7198,8 +7326,11 @@ function cardOfflineFor(kind, playlistId, id, feedStreams) {
 // failure, and recovery should not wait out the full TTL.
 function latEntryStale(entry, now, force) {
   if (!entry || force) return true;
+  // Offline/unknown verdicts retry after 60 s so a recovered
+  // server flips back online promptly; online stays cached 5 min.
   const ttl = !entry.complete ? LAT_RETRY_MS
-    : entry.health === 'unknown' ? LAT_UNKNOWN_RETRY_MS : LAT_TTL_MS;
+    : (entry.health === 'unknown' || entry.health === 'offline')
+      ? LAT_UNKNOWN_RETRY_MS : LAT_TTL_MS;
   return now - entry.at >= ttl;
 }
 function latBadgeHtml(kind, playlistId, id, opts) {
@@ -7307,21 +7438,52 @@ function ingestLatResult(kind, playlistId, r) {
   const partial = r.partial === true;
   if (partial && prev && prev.complete && Date.now() - prev.at < LAT_RETRY_MS) return;
   let streams = Array.isArray(r.streams) ? r.streams : [];
-  if (partial && prev && Array.isArray(prev.streams) && prev.streams.length) {
+  if (prev && Array.isArray(prev.streams) && prev.streams.length) {
+    // Last-known wins per stream: a probe failure (unknown, or
+    // offline over a stream last known online, or unchecked)
+    // never overwrites a known online/offline stream state. A
+    // fresh online verdict, or offline over unknown/offline,
+    // still lands — recovery and first-known-offline show.
     streams = streams.map((st, i) => {
       const old = prev.streams[i];
-      return st && st.checked === false && old && old.checked !== false ? old : st;
+      if (!old) return st;
+      const oldHealth = normalizeHealth(old.health);
+      const newHealth = normalizeHealth(st && st.health);
+      if (oldHealth !== 'unknown'
+          && (!st || st.checked === false || newHealth === 'unknown'
+            || (oldHealth === 'online' && newHealth === 'offline'))) {
+        return old;
+      }
+      return st;
     });
     if (prev.streams.length > streams.length) {
       streams = streams.concat(prev.streams.slice(streams.length));
     }
   }
   const agg = streams.length ? aggregateHealth(streams) : null;
+  let health = agg ? agg.health : normalizeHealth(r.health);
+  let ms = agg ? agg.ms : (r.ms != null && isFinite(r.ms) ? r.ms : null);
+  if (!streams.length && latEntryKnown(prev)
+      && (health === 'unknown'
+        || (prev.health === 'online' && health === 'offline'))) {
+    // Host-level (IPTV) failure over a known state: keep it.
+    health = prev.health;
+    ms = prev.ms != null ? prev.ms : ms;
+  }
+  if (health === 'online' && ms == null && prev && prev.ms != null) {
+    ms = prev.ms; // chip keeps showing the last ms, never a blank
+  }
+  const keptKnown = latEntryKnown(prev) && health === prev.health
+    && normalizeHealth(r.health) !== health;
   const entry = {
-    ms: agg ? agg.ms : (r.ms != null && isFinite(r.ms) ? r.ms : null),
-    health: agg ? agg.health : normalizeHealth(r.health),
+    ms,
+    health,
     streams,
-    at: Date.now(),
+    // A kept last-known verdict retries after the short window
+    // instead of waiting out the online TTL.
+    at: keptKnown && health === 'online'
+      ? Date.now() - Math.max(0, LAT_TTL_MS - LAT_UNKNOWN_RETRY_MS)
+      : Date.now(),
     partial,
     // IPTV host results are always complete; a Krira result is
     // complete only when every stream was actually checked and
@@ -7330,6 +7492,7 @@ function ingestLatResult(kind, playlistId, r) {
       || (streams.length > 0 && streams.every((st) => st.checked !== false))),
   };
   latCache.set(key, entry);
+  if (latEntryKnown(entry)) persistLatLastKnown();
   updateLatBadges(kind, playlistId, r.id);
 }
 // A race/player verdict for one Krira stream updates the card
@@ -7361,16 +7524,25 @@ function noteStreamHealth(channelId, index, total, health, ms) {
     });
   }
   const prev = entry.streams[index] || {};
-  entry.streams[index] = {
-    index,
-    ms: ms != null ? ms : (prev.ms != null ? prev.ms : null),
-    health: normalizeHealth(health),
-    checked: true,
-  };
+  const nextHealth = normalizeHealth(health);
+  // An inconclusive race verdict never overwrites a known
+  // online/offline stream state (a real offline/online attempt
+  // still lands).
+  if (!(nextHealth === 'unknown'
+      && normalizeHealth(prev.health) !== 'unknown')) {
+    entry.streams[index] = {
+      index,
+      ms: ms != null ? ms : (prev.ms != null ? prev.ms : null),
+      health: nextHealth,
+      checked: true,
+    };
+  }
   const agg = aggregateHealth(entry.streams);
   entry.health = agg.health;
-  entry.ms = agg.ms;
+  entry.ms = agg.ms != null ? agg.ms : entry.ms;
+  entry.at = Date.now();
   entry.complete = entry.streams.every((st) => st.checked !== false);
+  if (latEntryKnown(entry)) persistLatLastKnown();
   updateLatBadges('krira', '', channelId);
 }
 function chunks(list, n) {
@@ -7396,28 +7568,26 @@ function latencyProbeOrder(visibleIds, prefetchIds, cap) {
   return out;
 }
 
-// Paint "Unknown" on badges still showing the probing dash.
-// Local paint only — no cache entry is written, so the next
-// measure pass still probes for a real verdict.
-function paintLatUnknown(kind, ids) {
+// Watchdog / batch-failure paint: repaint each badge from its
+// last-known verdict (last ms / Online / Offline), or the dash
+// when nothing is known yet — never "Unknown". Local paint only,
+// no cache entry is written, so the next measure pass still
+// probes for a fresh verdict.
+function paintLatLastKnown(kind, ids, playlistId) {
+  const pid = playlistId || '';
   const paint = (el) => {
-    if (el.textContent === '—') {
-      el.textContent = 'Unknown';
-      el.title = 'Channel health unknown — stream could not be checked';
-      if (el.classList) el.classList.add('unknown');
-    }
+    paintLatBadge(el, healthEntryFor(kind, pid, el.dataset.latId));
   };
   let indexed = false;
   ids.forEach((id) => {
-    // Krira badges key on playlist ''; IPTV watchdog does not use
-    // this path, so the index lookup is exact where it matters.
-    const els = latBadgeIndex.get(latKey(kind, '', id));
+    const els = latBadgeIndex.get(latKey(kind, pid, id));
     if (els && els.length) { indexed = true; els.forEach(paint); }
   });
   if (indexed) return;
   const wanted = new Set(ids.map(String));
   latBadgesInRoots().forEach((el) => {
-    if (el.dataset.latKind === kind && wanted.has(el.dataset.latId)) paint(el);
+    if (el.dataset.latKind === kind && wanted.has(el.dataset.latId)
+        && (el.dataset.latPlaylist || '') === String(pid)) paint(el);
   });
 }
 
@@ -7482,6 +7652,12 @@ async function measureLatency(force) {
   });
   scanned.forEach(({ el, visible, kind, pid, id, feedSource }) => {
     const hit = healthEntryFor(kind, pid, id);
+    // Stale last-known still paints (last ms / Online / Offline)
+    // while its re-probe queues below — never a dash/Unknown
+    // flash over a known state.
+    if (hit && visible && latEntryStale(hit, now, force)) {
+      paintLatBadge(el, hit);
+    }
     if (hit && !latEntryStale(hit, now, force)) {
       // Fresh cache paints instantly (page revisit) — no probe.
       // Visible only: offscreen chips rendered with the cached
@@ -7524,7 +7700,7 @@ async function measureLatency(force) {
     else {
       latInFlight.krira = true;
       const visibleIds = [...new Set(kriraWork.flatMap(([, , v]) => v))];
-      setTimeout(() => paintLatUnknown('krira', visibleIds), LAT_WATCHDOG_MS);
+      setTimeout(() => paintLatLastKnown('krira', visibleIds), LAT_WATCHDOG_MS);
       jobs.push((async () => {
         try {
           for (const [feedSource, kriraIds] of kriraWork) {
@@ -7533,10 +7709,11 @@ async function measureLatency(force) {
                 const res = await invoke('channel_latency', { channelIds: chunk, source: feedSource });
                 (Array.isArray(res) ? res : []).forEach((r) => ingestLatResult('krira', '', r));
               } catch {
-                // Batch failed (feed load): verdict is "Unknown",
-                // not an eternal dash; later chunks would fail the
-                // same way, so stop and let the retry pass re-probe.
-                paintLatUnknown('krira', chunk);
+                // Batch failed (feed load): chips keep their
+                // last-known verdict (or dash); later chunks would
+                // fail the same way, so stop and let the retry
+                // pass re-probe.
+                paintLatLastKnown('krira', chunk);
                 break;
               }
             }
@@ -8033,6 +8210,105 @@ async function loadHighlightCacheInfo() {
   }
 }
 
+// --- backup export / import (Settings > Backup) ------------------------------
+// Export/import of everything already loaded (matches, channels,
+// servers, IPTV playlists + catalogs) via the Rust
+// export_loaded_data / import_loaded_data commands. Export
+// downloads the backup file; import merges into the loaded lists
+// (never replaces them) and the lists reload behind the toast.
+// The backup contains private stream links, so the card warns to
+// keep the file private and the file content is never logged or
+// shown here.
+function backupFileName() {
+  const d = new Date();
+  const pad = (n) => (n < 10 ? '0' : '') + n;
+  return 'vertextv-backup-' + d.getFullYear() + pad(d.getMonth() + 1)
+    + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes())
+    + '.json';
+}
+function setBackupStatus(msg) {
+  if (els.backupStatus) els.backupStatus.textContent = msg;
+}
+function setBackupBusy(busy) {
+  if (els.backupExport) els.backupExport.disabled = busy;
+  if (els.backupImport) els.backupImport.disabled = busy;
+}
+async function exportBackup() {
+  setBackupBusy(true);
+  setBackupStatus('Preparing backup…');
+  try {
+    const result = await invoke('export_loaded_data', {});
+    const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+    if (!text || text === 'null' || text === '{}') {
+      throw new Error('nothing loaded to back up yet');
+    }
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = backupFileName();
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      if (a.parentNode) a.parentNode.removeChild(a);
+      URL.revokeObjectURL(url);
+    }, 4000);
+    setBackupStatus('Backup downloaded — keep the file private.');
+    toast('Backup exported — keep the file private.');
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e || 'failed');
+    setBackupStatus('Export failed: ' + msg);
+    toast('Export failed: ' + msg);
+  } finally {
+    setBackupBusy(false);
+  }
+}
+function backupImportMessage(result) {
+  const parts = [];
+  const lg = (result && result.lastgood) || {};
+  const lgItems = ['durbar', 'vertex_live', 'vertex_channels']
+    .reduce((n, k) => n + ((lg[k] && lg[k].items) || 0), 0);
+  if (lgItems) parts.push(lgItems + ' matches/channels');
+  const pl = (result && result.iptv_playlists) || {};
+  if (pl.total) parts.push(pl.total + ' playlists');
+  const cat = (result && result.catalogs) || {};
+  if (cat.items_total) parts.push(cat.items_total + ' IPTV items');
+  const links = (result && result.stream_links) || {};
+  if (links.total) parts.push(links.total + ' stream links');
+  return parts.length
+    ? 'Backup merged — ' + parts.join(', ') + '. Nothing was removed.'
+    : 'Backup imported — lists merged. Nothing was removed.';
+}
+async function importBackupText(text) {
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch { parsed = null; }
+  if (!parsed || typeof parsed !== 'object'
+      || parsed.format !== 'vertextv-loaded-data') {
+    setBackupStatus('Not a VertexTV backup file.');
+    toast('That file is not a VertexTV backup.');
+    return;
+  }
+  setBackupBusy(true);
+  setBackupStatus('Importing backup…');
+  try {
+    const result = await invoke('import_loaded_data', { content: text });
+    const msg = backupImportMessage(result);
+    setBackupStatus(msg);
+    toast(msg);
+    // Lists reload behind the toast; imported data unions in.
+    state.loaded = { ...state.loaded, home: false, channels: false };
+    loadEvents(true, true);
+    loadChannels(true, true);
+    loadIptvPlaylists();
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e || 'failed');
+    setBackupStatus('Import failed: ' + msg);
+    toast('Import failed: ' + msg);
+  } finally {
+    setBackupBusy(false);
+  }
+}
+
 // --- refresh / settings --------------------------------------------------------
 
 async function refreshAll() {
@@ -8237,6 +8513,32 @@ if (els.favTeamNotify) {
     if (el) el.addEventListener('change', () => { proxyDirty = true; });
   });
 if (els.proxySave) els.proxySave.addEventListener('click', saveProxySettings);
+if (els.backupExport) els.backupExport.addEventListener('click', exportBackup);
+if (els.backupImport && els.backupFile) {
+  els.backupImport.addEventListener('click', () => els.backupFile.click());
+  els.backupFile.addEventListener('change', async () => {
+    const file = els.backupFile.files && els.backupFile.files[0];
+    els.backupFile.value = '';
+    if (!file) return;
+    if (file.size > 128 * 1024 * 1024) {
+      setBackupStatus('Backup file is too large.');
+      toast('That backup file is too large.');
+      return;
+    }
+    try {
+      const text = file.text ? await file.text() : await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(file);
+      });
+      await importBackupText(text);
+    } catch {
+      setBackupStatus('Could not read that file.');
+      toast('Could not read that file.');
+    }
+  });
+}
 if (els.highlightCacheClear) {
   els.highlightCacheClear.addEventListener('click', async () => {
     els.highlightCacheClear.disabled = true;

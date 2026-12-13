@@ -1566,7 +1566,8 @@ async fn register_resolved(
 // `durbar:event:<event>:<stream>`, `durbar:channel:<id>:<index>`.
 
 /// Persist a just-resolved link (cleaned URL + headers + DRM) as
-/// the last-good copy for `key`, replacing any older link.
+/// the last-good copy for `key`. The new link leads; an older
+/// different link is kept behind it (never-delete).
 fn save_last_good(
     state: &crate::AppState,
     key: &str,
@@ -1616,8 +1617,18 @@ async fn last_good_result(
     keys: &[String],
     err: String,
 ) -> Result<ResolveResult, String> {
+    // Newest saved link first, then each superseded `#lastgood`
+    // link behind it (never-delete chain).
+    let mut candidates: Vec<crate::last_good::StreamEntry> = Vec::new();
     for key in keys {
-        if let Some(entry) = crate::last_good::load_stream(&state.cache_dir, key) {
+        candidates.extend(crate::last_good::load_stream_variants(
+            &state.cache_dir,
+            key,
+        ));
+    }
+    for entry in candidates {
+        {
+            let entry = entry;
             eprintln!("[vertex] resolve failed, playing last-good stream link");
             let drm = entry
                 .drm

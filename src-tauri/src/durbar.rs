@@ -8,12 +8,14 @@
 //!
 //! * Payloads are cached in memory for at most 60 seconds.
 //!   `force` / `refresh_feeds` bypass the cache and refetch. The
-//!   last successfully fetched payload is also persisted
-//!   **encrypted at rest** (`last_good.rs`): a failed refetch, or
-//!   one that comes back emptied, serves that last-good copy
-//!   (marked `stale`, `server_time_utc` = when it was saved)
-//!   instead of an error or a blank list, and a newer successful
-//!   fetch replaces it. Plaintext payloads are never written.
+//!   loaded payload is also persisted **encrypted at rest**
+//!   (`last_good.rs`, `.bak` mirror included) and every refresh
+//!   UNIONS over it (never-delete, ported from Android): fresh
+//!   matches/channels/servers lead, anything removed or shrunk
+//!   upstream stays loaded behind them, ended matches included.
+//!   A failed or emptied refetch serves the full last-good copy
+//!   (marked `stale`) instead of an error or a blank list.
+//!   Plaintext payloads are never written.
 //! * Stream URLs and kid/key material never leave Rust memory except
 //!   through the existing resolve path (loopback proxy session +
 //!   `DrmInfo` in the resolve result, exactly like Vertex streams).
@@ -727,8 +729,14 @@ struct Cache {
 }
 
 /// Encrypted last-good slots (see `last_good.rs`).
-const MATCHES_LAST_GOOD: &str = "durbar_matches_last_good.lg";
-const CHANNELS_LAST_GOOD: &str = "durbar_channels_last_good.lg";
+const MATCHES_LAST_GOOD: &str = crate::last_good::DURBAR_MATCHES_SLOT;
+const CHANNELS_LAST_GOOD: &str = crate::last_good::DURBAR_CHANNELS_SLOT;
+
+/// Drop the in-memory payload caches (backup import landed new
+/// last-good data behind them).
+pub(crate) fn clear_cache() {
+    *cache().lock().unwrap() = Cache::default();
+}
 /// How long a stale last-good entry is served from memory before
 /// the network is retried (a dead API must not add its full
 /// timeout to every list open, but recovery should be quick).
@@ -847,12 +855,11 @@ async fn load_matches(
         .and_then(|payload| parse_matches_payload(&payload).map(|parsed| (payload, parsed)));
     match fetched {
         Ok((payload, (matches, channels))) if !matches.is_empty() || !channels.is_empty() => {
-            // Newest good payload replaces the saved copy.
-            crate::last_good::put_json_background(
-                cache_dir.to_path_buf(),
-                MATCHES_LAST_GOOD.to_string(),
-                payload,
-            );
+            // Never-delete union over the last-good store, then
+            // parse the merged payload the list/resolve will read.
+            let merged =
+                crate::last_good::apply_durbar_payload(cache_dir, MATCHES_LAST_GOOD, &payload);
+            let (matches, channels) = parse_matches_payload(&merged).unwrap_or((matches, channels));
             let saved_at = crate::last_good::now_secs();
             let matches = Arc::new(matches);
             let mut cache = cache().lock().unwrap();
@@ -909,7 +916,10 @@ async fn load_matches(
 /// in the memory cache as a stale entry. `None` when nothing
 /// usable is saved.
 fn stale_matches(cache_dir: &Path) -> Option<(Arc<Vec<DurbarMatch>>, bool, u64)> {
-    let (payload, saved_at) = crate::last_good::get_json(cache_dir, MATCHES_LAST_GOOD)?;
+    let payload = crate::last_good::load_durbar_payload(cache_dir, MATCHES_LAST_GOOD)?;
+    let saved_at = crate::last_good::get_json(cache_dir, MATCHES_LAST_GOOD)
+        .map(|(_, at)| at)
+        .unwrap_or(0);
     let (matches, channels) = parse_matches_payload(&payload).ok()?;
     if matches.is_empty() && channels.is_empty() {
         return None;
@@ -954,11 +964,10 @@ async fn load_channels(
         .and_then(|payload| parse_channels_payload(&payload).map(|parsed| (payload, parsed)));
     match fetched {
         Ok((payload, channels)) if !channels.is_empty() => {
-            crate::last_good::put_json_background(
-                cache_dir.to_path_buf(),
-                CHANNELS_LAST_GOOD.to_string(),
-                payload,
-            );
+            // Never-delete union over the last-good store.
+            let merged =
+                crate::last_good::apply_durbar_payload(cache_dir, CHANNELS_LAST_GOOD, &payload);
+            let channels = parse_channels_payload(&merged).unwrap_or(channels);
             let saved_at = crate::last_good::now_secs();
             let channels = Arc::new(channels);
             cache().lock().unwrap().channels = Some(CacheEntry {
@@ -996,7 +1005,10 @@ async fn load_channels(
 
 /// The last-good channels payload from disk, as a stale entry.
 fn stale_channels(cache_dir: &Path) -> Option<(Arc<Vec<DurbarChannel>>, bool, u64)> {
-    let (payload, saved_at) = crate::last_good::get_json(cache_dir, CHANNELS_LAST_GOOD)?;
+    let payload = crate::last_good::load_durbar_payload(cache_dir, CHANNELS_LAST_GOOD)?;
+    let saved_at = crate::last_good::get_json(cache_dir, CHANNELS_LAST_GOOD)
+        .map(|(_, at)| at)
+        .unwrap_or(0);
     let channels = parse_channels_payload(&payload).ok()?;
     if channels.is_empty() {
         return None;

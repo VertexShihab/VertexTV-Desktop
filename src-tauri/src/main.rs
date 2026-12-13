@@ -10,11 +10,15 @@
 //! tokens so the frontend only ever sees `http://127.0.0.1:<port>/hls?token=…`.
 //!
 //! Resolved stream URLs never reach the frontend, logs or errors.
-//! The last successfully resolved link per channel/match (both
-//! sources), the last-good Durbar payloads and IPTV catalogs are
-//! persisted encrypted at rest (`last_good.rs`) so an upstream
-//! removal or outage still plays/shows what worked before; the
-//! disk cache additionally holds decrypted feed JSON.
+//! Loaded matches/channels/servers/stream links (both sources)
+//! and IPTV catalogs are never deleted by a refresh: they union
+//! over encrypted-at-rest last-good stores (`last_good.rs`, with
+//! `.bak` recovery) so an upstream removal, partial/empty refresh
+//! or outage still plays/shows what loaded before. The only
+//! exception is the user-initiated backup export, whose file
+//! contains stream links and must be kept private; import merges
+//! and never deletes. The disk cache additionally holds decrypted
+//! feed JSON.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -431,6 +435,8 @@ fn main() {
             iptv::iptv_resolve_catchup,
             iptv::iptv_ping,
             iptv::search_iptv,
+            last_good::export_loaded_data,
+            last_good::import_loaded_data,
             send_notification,
             open_external,
         ])

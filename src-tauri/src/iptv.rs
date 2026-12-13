@@ -33,15 +33,17 @@
 //! password never reaches the frontend in the first place.
 //!
 //! Channel lists are fetched fresh on open/refresh and kept in the
-//! in-memory catalog cache in `AppState`; the last successfully
-//! fetched catalog per playlist is also persisted **encrypted at
-//! rest** (`last_good.rs`, one file per playlist, deleted with the
+//! in-memory catalog cache in `AppState`; the loaded catalog per
+//! playlist is also persisted **encrypted at rest** (`last_good.rs`,
+//! one file per playlist with a `.bak` mirror, deleted with the
 //! playlist), so a refresh failure — or a restart, including for
 //! pasted-text M3U playlists whose catalog is the only copy —
 //! still shows and plays the last-good channels, marked stale.
-//! A newer successful fetch replaces the saved catalog; an emptied
-//! fetch never overwrites a non-empty one. Plaintext channel lists
-//! are never written. Passwords are never logged and
+//! Never-delete (ported from Android): a refresh UNIONS over the
+//! loaded catalog (fresh first, old items whose link vanished
+//! appended), so a partial/empty/error refresh never shrinks it;
+//! only the user's manual playlist delete removes a catalog.
+//! Plaintext channel lists are never written. Passwords are never logged and
 //! never appear in an error message: network errors are sanitised
 //! (`net_err`) because a reqwest error Display can embed the request
 //! URL, which for Xtream carries the password in its query string.
@@ -321,14 +323,31 @@ pub fn iptv_file(cache_dir: &Path) -> std::path::PathBuf {
 }
 
 pub fn load_playlists(cache_dir: &Path) -> Vec<IptvPlaylist> {
-    // Current name first; the pre-rename name is a read-only fallback
+    // Current name first, then its `.bak` mirror (main corrupt or
+    // truncated), then the pre-rename name as a read-only fallback
     // (main.rs normally copies it across on first launch, but a legacy
     // file dropped into the new app-data dir by hand still loads).
-    let text = std::fs::read_to_string(iptv_file(cache_dir))
-        .or_else(|_| std::fs::read_to_string(cache_dir.join(LEGACY_IPTV_FILE)));
-    text.ok()
-        .and_then(|t| serde_json::from_str::<Vec<IptvPlaylist>>(&t).ok())
-        .unwrap_or_default()
+    for name in [IPTV_FILE, "vertex_iptv.json.bak", LEGACY_IPTV_FILE] {
+        if let Ok(text) = std::fs::read_to_string(cache_dir.join(name)) {
+            if let Ok(list) = serde_json::from_str::<Vec<IptvPlaylist>>(&text) {
+                return list;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Strict load for writers that must never overwrite a corrupt
+/// stored file (backup import): missing is an empty list, corrupt
+/// (main and `.bak` both unreadable) refuses.
+pub(crate) fn load_playlists_for_write(cache_dir: &Path) -> Result<Vec<IptvPlaylist>, String> {
+    match load_playlists_strict(cache_dir) {
+        PlaylistLoad::Ok(list) => Ok(list),
+        PlaylistLoad::Missing => Ok(Vec::new()),
+        PlaylistLoad::Corrupt => {
+            Err("your saved playlists could not be read, so nothing was changed".to_string())
+        }
+    }
 }
 
 pub fn save_playlists(cache_dir: &Path, playlists: &[IptvPlaylist]) {
@@ -346,8 +365,17 @@ pub(crate) fn save_playlists_checked(cache_dir: &Path, playlists: &[IptvPlaylist
     // a crash mid-write must not truncate the playlist definitions.
     match serde_json::to_string(playlists) {
         Ok(text) => {
-            crate::last_good::atomic_write_restricted(&iptv_file(cache_dir), text.as_bytes())
-                .is_ok()
+            let landed =
+                crate::last_good::atomic_write_restricted(&iptv_file(cache_dir), text.as_bytes())
+                    .is_ok();
+            if landed {
+                // `.bak` mirror of the just-saved good state.
+                let _ = crate::last_good::atomic_write_restricted(
+                    &cache_dir.join("vertex_iptv.json.bak"),
+                    text.as_bytes(),
+                );
+            }
+            landed
         }
         Err(_) => false,
     }
@@ -365,21 +393,28 @@ pub(crate) enum PlaylistLoad {
 }
 
 pub(crate) fn load_playlists_strict(cache_dir: &Path) -> PlaylistLoad {
-    for name in [IPTV_FILE, LEGACY_IPTV_FILE] {
+    let mut saw_corrupt = false;
+    for name in [IPTV_FILE, "vertex_iptv.json.bak", LEGACY_IPTV_FILE] {
         match std::fs::read_to_string(cache_dir.join(name)) {
             Ok(text) => {
-                return match serde_json::from_str::<Vec<IptvPlaylist>>(&text) {
-                    Ok(list) => PlaylistLoad::Ok(list),
-                    Err(_) => PlaylistLoad::Corrupt,
-                };
+                if let Ok(list) = serde_json::from_str::<Vec<IptvPlaylist>>(&text) {
+                    return PlaylistLoad::Ok(list);
+                }
+                // Corrupt main file: fall through to the `.bak`
+                // mirror before declaring the state corrupt.
+                saw_corrupt = true;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             // Exists but unreadable (permissions, IO): treat like
             // corrupt — never overwrite what we could not read.
-            Err(_) => return PlaylistLoad::Corrupt,
+            Err(_) => saw_corrupt = true,
         }
     }
-    PlaylistLoad::Missing
+    if saw_corrupt {
+        PlaylistLoad::Corrupt
+    } else {
+        PlaylistLoad::Missing
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,16 +1791,135 @@ async fn fetch_xtream_catalog(
     })
 }
 
-fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) {
+/// Per-type ceiling for a unioned catalog. Raised well past any real
+/// playlist; when it is ever hit, appended last-good items (the tail)
+/// trim first — fresh items are at the front and survive longest.
+const MAX_CATALOG_ITEMS_PER_TYPE: usize = 100_000;
+
+fn catalog_is_empty(catalog: &IptvCatalog) -> bool {
+    catalog.channels.is_empty() && catalog.movies.is_empty() && catalog.series.is_empty()
+}
+
+/// Union one catalog list: fresh items first (fresh metadata/links
+/// win), then every old item whose link is missing from the fresh
+/// list, appended in old order. An old item is "missing" when its
+/// stream URL / direct source is not among the fresh URLs, or — for
+/// Xtream items, which carry no URL — when its id is not among the
+/// fresh ids. A fresh item that lost its URL inherits the old URL
+/// for the same id instead of duplicating the row. Appended items
+/// whose id collides with a fresh id (M3U positional `ch-N` ids, a
+/// reused Xtream id with a new URL) get a `#lastgood` id suffix so
+/// resolve-by-id can still reach the old link. The list therefore
+/// never shrinks on refresh; only the per-type cap trims, tail
+/// (appended old items) first. Ported from Android `iptv.rs`.
+fn union_catalog_list(old: Vec<IptvChannel>, mut new: Vec<IptvChannel>) -> Vec<IptvChannel> {
+    let mut consumed: Vec<bool> = vec![false; old.len()];
+    for item in new.iter_mut() {
+        if !item.url.trim().is_empty() || item.id.is_empty() {
+            continue;
+        }
+        if let Some((idx, prev)) = old.iter().enumerate().find(|(idx, prev)| {
+            !consumed[*idx] && prev.id == item.id && !prev.url.trim().is_empty()
+        }) {
+            item.url = prev.url.clone();
+            if item.user_agent.is_empty() {
+                item.user_agent = prev.user_agent.clone();
+            }
+            if item.referrer.is_empty() {
+                item.referrer = prev.referrer.clone();
+            }
+            if item.direct_source.is_empty() {
+                item.direct_source = prev.direct_source.clone();
+            }
+            consumed[idx] = true;
+        }
+    }
+    let mut seen_ids: HashSet<String> = new.iter().map(|c| c.id.clone()).collect();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    for item in &new {
+        for url in [&item.url, &item.direct_source] {
+            let url = url.trim();
+            if !url.is_empty() {
+                seen_urls.insert(url.to_string());
+            }
+        }
+    }
+    for (idx, prev) in old.into_iter().enumerate() {
+        if consumed[idx] {
+            continue;
+        }
+        let urls: Vec<String> = [&prev.url, &prev.direct_source]
+            .iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let missing = if !urls.is_empty() {
+            urls.iter().all(|u| !seen_urls.contains(u))
+        } else if !prev.id.is_empty() {
+            !seen_ids.contains(&prev.id)
+        } else {
+            true
+        };
+        if !missing {
+            continue;
+        }
+        let mut prev = prev;
+        if !prev.id.is_empty() && seen_ids.contains(&prev.id) {
+            let base = format!("{}#lastgood", prev.id);
+            let mut candidate = base.clone();
+            let mut n = 2;
+            while seen_ids.contains(&candidate) {
+                candidate = format!("{base}-{n}");
+                n += 1;
+            }
+            prev.id = candidate;
+        }
+        seen_ids.insert(prev.id.clone());
+        for url in urls {
+            seen_urls.insert(url);
+        }
+        new.push(prev);
+    }
+    new.truncate(MAX_CATALOG_ITEMS_PER_TYPE);
+    new
+}
+
+/// Merge a refreshed catalog over the last good one by UNION, per
+/// type: fresh items first, old items whose id/URL vanished from
+/// the refresh appended — a refresh can grow the catalog but never
+/// shrink it, and an empty fresh type keeps its whole old list.
+fn merge_catalog_keep_last_good(old: Option<IptvCatalog>, new: IptvCatalog) -> IptvCatalog {
+    let Some(old) = old else {
+        return new;
+    };
+    IptvCatalog {
+        channels: union_catalog_list(old.channels, new.channels),
+        movies: union_catalog_list(old.movies, new.movies),
+        series: union_catalog_list(old.series, new.series),
+    }
+}
+
+/// The currently loaded catalog for a playlist (memory, else the
+/// encrypted last-good disk copy), cloned for a union merge.
+fn cached_catalog_clone(state: &crate::AppState, id: &str) -> Option<IptvCatalog> {
+    warm_catalog_from_disk(state, id);
+    with_catalog(state, id, false, |c| c.clone())
+}
+
+fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) -> Arc<IptvCatalog> {
     // Every successful catalog load lands here (add / edit /
     // refresh / background auto-refresh), so this is the one place
-    // the encrypted last-good copy is written. An empty catalog
-    // never overwrites a saved non-empty one. The catalog is shared
-    // as an `Arc` between the memory cache and the background
-    // persist job, so neither path clones it and the load that
-    // fetched it never waits on serialize + encrypt + fsync (an
-    // unchanged catalog is hash-skipped inside `put_json`).
-    let catalog = Arc::new(catalog);
+    // the encrypted last-good copy is written. The incoming catalog
+    // is UNIONED over whatever is already loaded (memory or disk):
+    // no caller can shrink a playlist's catalog, and an empty
+    // catalog never overwrites a saved non-empty one. Returns the
+    // merged catalog so callers report unioned counts. The merged
+    // catalog is shared as an `Arc` between the memory cache and
+    // the background persist job, so the load that fetched it
+    // never waits on serialize + encrypt + fsync (an unchanged
+    // catalog is hash-skipped inside `put_json`).
+    let old = cached_catalog_clone(state, id);
+    let catalog = Arc::new(merge_catalog_keep_last_good(old, catalog));
     if catalog_total(&catalog) > 0 {
         let (dir, id, catalog) = (
             state.cache_dir.clone(),
@@ -1781,8 +1935,9 @@ fn cache_catalog(state: &crate::AppState, id: &str, catalog: IptvCatalog) {
         });
     }
     if let Ok(mut cache) = state.iptv_catalogs.lock() {
-        cache.insert(id.to_string(), (catalog, now_secs()));
+        cache.insert(id.to_string(), (Arc::clone(&catalog), now_secs()));
     }
+    catalog
 }
 
 // ---------------------------------------------------------------------------
@@ -1888,6 +2043,14 @@ fn persist_catalog(cache_dir: &Path, playlist_id: &str, catalog: &IptvCatalog) {
 /// `persist_catalog` landing only if the slot was not deleted
 /// since `generation` was captured (background-write path).
 fn persist_catalog_at(cache_dir: &Path, playlist_id: &str, catalog: &IptvCatalog, generation: u64) {
+    if catalog_is_empty(catalog) {
+        return; // never persist a blank over the last good list
+    }
+    // Union over the stored copy too (a background persist racing
+    // an import/refresh must not shrink what is on disk).
+    let old = load_last_good_catalog(cache_dir, playlist_id).map(|(c, _)| c);
+    let merged = merge_catalog_keep_last_good(old, catalog.clone());
+    let catalog = &merged;
     if catalog_total(catalog) > MAX_PERSISTED_CATALOG_ITEMS {
         eprintln!("[vertex] IPTV catalog too large to persist as last-good, skipped");
         return;
@@ -1922,6 +2085,269 @@ fn load_last_good_catalog(cache_dir: &Path, playlist_id: &str) -> Option<(IptvCa
         return None;
     }
     Some((catalog, saved_at))
+}
+
+// ---------------------------------------------------------------------------
+// Backup export / import of loaded data (used by `last_good.rs` commands).
+// SECRET-BEARING: playlists carry Xtream passwords and catalogs carry
+// stream URLs. These helpers only move the values between app-private
+// storage and the caller-owned bundle; nothing here logs them.
+// ---------------------------------------------------------------------------
+
+/// All stored playlists as a JSON array (passwords included — the
+/// export bundle is secret-bearing, see `last_good.rs`).
+pub(crate) fn export_playlists_value(cache_dir: &Path) -> serde_json::Value {
+    serde_json::to_value(load_playlists(cache_dir))
+        .unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
+}
+
+/// One catalog in bundle shape: `{ fetched_at, catalog: {...} }`
+/// (same envelope as Android, so bundles move between apps).
+#[derive(Serialize, Deserialize)]
+struct ExportStoredCatalog {
+    #[serde(default)]
+    fetched_at: u64,
+    catalog: StoredCatalog,
+}
+
+fn catalog_export_value(catalog: &IptvCatalog, fetched_at: u64) -> Option<serde_json::Value> {
+    serde_json::to_value(ExportStoredCatalog {
+        fetched_at,
+        catalog: StoredCatalog {
+            channels: catalog.channels.iter().map(StoredChannel::from).collect(),
+            movies: catalog.movies.iter().map(StoredChannel::from).collect(),
+            series: catalog.series.iter().map(StoredChannel::from).collect(),
+        },
+    })
+    .ok()
+}
+
+fn parse_export_catalog(value: &serde_json::Value) -> Option<(IptvCatalog, u64)> {
+    // Envelope form first; a bare catalog object is accepted too.
+    if let Ok(stored) = serde_json::from_value::<ExportStoredCatalog>(value.clone()) {
+        let catalog = IptvCatalog {
+            channels: stored
+                .catalog
+                .channels
+                .into_iter()
+                .map(IptvChannel::from)
+                .collect(),
+            movies: stored
+                .catalog
+                .movies
+                .into_iter()
+                .map(IptvChannel::from)
+                .collect(),
+            series: stored
+                .catalog
+                .series
+                .into_iter()
+                .map(IptvChannel::from)
+                .collect(),
+        };
+        return Some((catalog, stored.fetched_at));
+    }
+    let stored: StoredCatalog = serde_json::from_value(value.clone()).ok()?;
+    Some((
+        IptvCatalog {
+            channels: stored.channels.into_iter().map(IptvChannel::from).collect(),
+            movies: stored.movies.into_iter().map(IptvChannel::from).collect(),
+            series: stored.series.into_iter().map(IptvChannel::from).collect(),
+        },
+        0,
+    ))
+}
+
+/// Every loaded catalog as `{ playlist_id: { fetched_at, catalog } }`:
+/// each playlist's stored catalog unioned with its in-memory copy
+/// (memory leads), plus any in-memory catalog whose playlist row is
+/// gone. (Orphan encrypted catalog files cannot be enumerated —
+/// their file names are hashed — so a deleted playlist's catalog
+/// is not exported; manual delete is the one removal.)
+pub(crate) fn export_catalogs_value(
+    cache_dir: &Path,
+    memory_catalogs: &[(String, Arc<IptvCatalog>, u64)],
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    let mut ids: Vec<String> = load_playlists(cache_dir)
+        .iter()
+        .map(|pl| pl.id.clone())
+        .collect();
+    for (id, _, _) in memory_catalogs {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    for id in ids {
+        let disk = load_last_good_catalog(cache_dir, &id);
+        let memory = memory_catalogs.iter().find(|(mid, _, _)| *mid == id);
+        let (catalog, fetched_at) = match (disk, memory) {
+            (Some((disk_cat, disk_at)), Some((_, mem_cat, mem_at))) => (
+                merge_catalog_keep_last_good(Some(disk_cat), (**mem_cat).clone()),
+                disk_at.max(*mem_at),
+            ),
+            (Some((disk_cat, disk_at)), None) => (disk_cat, disk_at),
+            (None, Some((_, mem_cat, mem_at))) => ((**mem_cat).clone(), *mem_at),
+            (None, None) => continue,
+        };
+        if catalog_is_empty(&catalog) {
+            continue;
+        }
+        if let Some(value) = catalog_export_value(&catalog, fetched_at) {
+            map.insert(id, value);
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+pub(crate) struct PlaylistImportCounts {
+    pub added: usize,
+    pub merged: usize,
+    pub total: usize,
+}
+
+/// Merge imported playlists into the stored list, never deleting or
+/// overwriting an existing entry: match by id, else by normalized
+/// URL + username; a match only fills fields the stored entry is
+/// missing (password, user-agent, EPG URLs, counts); unmatched
+/// entries append. A corrupt stored file refuses the import rather
+/// than being overwritten.
+pub(crate) fn import_playlists_merge(
+    cache_dir: &Path,
+    imported: Vec<IptvPlaylist>,
+) -> Result<PlaylistImportCounts, String> {
+    let mut playlists = load_playlists_for_write(cache_dir)?;
+    let mut counts = PlaylistImportCounts {
+        added: 0,
+        merged: 0,
+        total: 0,
+    };
+    for incoming in imported {
+        let existing = playlists.iter_mut().find(|p| {
+            (!incoming.id.is_empty() && p.id == incoming.id)
+                || (!incoming.url.trim().is_empty()
+                    && normalize_playlist_url(&p.url) == normalize_playlist_url(&incoming.url)
+                    && p.username.trim() == incoming.username.trim())
+        });
+        match existing {
+            Some(slot) => {
+                if slot.password.is_empty() {
+                    slot.password = incoming.password.clone();
+                }
+                if slot.username.is_empty() {
+                    slot.username = incoming.username.clone();
+                }
+                if slot.user_agent.is_empty() {
+                    slot.user_agent = incoming.user_agent.clone();
+                }
+                for epg in &incoming.epg_urls {
+                    if !slot.epg_urls.contains(epg) {
+                        slot.epg_urls.push(epg.clone());
+                    }
+                }
+                for fmt in &incoming.allowed_formats {
+                    if !slot.allowed_formats.contains(fmt) {
+                        slot.allowed_formats.push(fmt.clone());
+                    }
+                }
+                slot.count = slot.count.max(incoming.count);
+                slot.movie_count = slot.movie_count.max(incoming.movie_count);
+                slot.series_count = slot.series_count.max(incoming.series_count);
+                slot.updated_at = slot.updated_at.max(incoming.updated_at);
+                if slot.expires_at.is_none() {
+                    slot.expires_at = incoming.expires_at;
+                }
+                if slot.status.is_none() {
+                    slot.status = incoming.status.clone();
+                }
+                if slot.server_timezone.is_none() {
+                    slot.server_timezone = incoming.server_timezone.clone();
+                }
+                counts.merged += 1;
+            }
+            None => {
+                playlists.push(incoming);
+                counts.added += 1;
+            }
+        }
+    }
+    counts.total = playlists.len();
+    if !save_playlists_checked(cache_dir, &playlists) {
+        return Err("could not save the imported playlists".to_string());
+    }
+    Ok(counts)
+}
+
+pub(crate) struct CatalogImportCounts {
+    pub catalogs: usize,
+    pub items_added: usize,
+    pub items_total: usize,
+    pub skipped_empty: usize,
+}
+
+/// Shape-check every imported catalog before anything is written.
+pub(crate) fn validate_catalogs_value(
+    imported: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    for value in imported.values() {
+        if parse_export_catalog(value).is_none() {
+            return Err("the import file contains an invalid catalog".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Merge imported catalogs over the stored ones by the same union
+/// as a refresh — import can only grow a catalog. Returns the
+/// counts plus the merged catalogs so the caller can refresh the
+/// in-memory cache. Empty imported catalogs are skipped, never
+/// written over a stored list.
+pub(crate) fn import_catalogs_merge(
+    cache_dir: &Path,
+    imported: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(CatalogImportCounts, Vec<(String, Arc<IptvCatalog>, u64)>), String> {
+    let mut parsed: Vec<(String, IptvCatalog, u64)> = Vec::new();
+    for (id, value) in imported {
+        let (catalog, fetched_at) = parse_export_catalog(value)
+            .ok_or_else(|| "the import file contains an invalid catalog".to_string())?;
+        parsed.push((id.clone(), catalog, fetched_at));
+    }
+    let mut counts = CatalogImportCounts {
+        catalogs: 0,
+        items_added: 0,
+        items_total: 0,
+        skipped_empty: 0,
+    };
+    let mut merged_out: Vec<(String, Arc<IptvCatalog>, u64)> = Vec::new();
+    for (id, catalog, fetched_at) in parsed {
+        if catalog_is_empty(&catalog) {
+            counts.skipped_empty += 1;
+            continue;
+        }
+        let old = load_last_good_catalog(cache_dir, &id);
+        let old_count = old.as_ref().map(|(c, _)| catalog_total(c)).unwrap_or(0);
+        let fetched_at = old
+            .as_ref()
+            .map(|(_, at)| (*at).max(fetched_at))
+            .unwrap_or(fetched_at);
+        let fetched_at = if fetched_at == 0 {
+            now_secs()
+        } else {
+            fetched_at
+        };
+        // Current data leads, imported unions in behind it.
+        let merged = match old {
+            Some((old_cat, _)) => merge_catalog_keep_last_good(Some(catalog), old_cat),
+            None => catalog,
+        };
+        counts.items_added += catalog_total(&merged).saturating_sub(old_count);
+        counts.items_total += catalog_total(&merged);
+        counts.catalogs += 1;
+        let generation = crate::last_good::slot_generation(cache_dir, &catalog_last_good_name(&id));
+        persist_catalog_at(cache_dir, &id, &merged, generation);
+        merged_out.push((id, Arc::new(merged), fetched_at));
+    }
+    Ok((counts, merged_out))
 }
 
 /// Warm the in-memory catalog from the encrypted last-good copy
@@ -2063,7 +2489,10 @@ async fn refresh_playlist_catalog(
     {
         return Err("the playlist came back empty, keeping the last loaded channels".to_string());
     }
-    cache_catalog(state, &pl.id.clone(), catalog);
+    let merged = cache_catalog(state, &pl.id.clone(), catalog);
+    pl.count = merged.channels.len();
+    pl.movie_count = merged.movies.len();
+    pl.series_count = merged.series.len();
     Ok(())
 }
 
@@ -2190,9 +2619,14 @@ fn spawn_background_refresh(
                     _ => false,
                 };
                 if landed {
-                    save_playlists(&cache_dir, &all);
                     let state = app.state::<crate::AppState>();
-                    cache_catalog(&state, &id, catalog);
+                    let merged = cache_catalog(&state, &id, catalog);
+                    if let Some(slot) = all.iter_mut().find(|p| p.id == id) {
+                        slot.count = merged.channels.len();
+                        slot.movie_count = merged.movies.len();
+                        slot.series_count = merged.series.len();
+                    }
+                    save_playlists(&cache_dir, &all);
                     let _ = app.emit("iptv:playlists-updated", id.clone());
                 }
             }
@@ -2755,20 +3189,11 @@ pub async fn iptv_update_m3u(
             }
         ));
     }
-    pl.count = channels.len();
     pl.epg_urls = epg_urls;
     pl.updated_at = now_secs();
-    // Reload before saving: the fetch awaited, so replace the slot in
-    // the current list rather than saving a stale copy of it. The
-    // catalog cache swaps only now that validation has passed.
-    let mut playlists = load_playlists(&state.cache_dir);
-    let slot = playlists
-        .iter_mut()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "no playlist with that id".to_string())?;
-    *slot = pl.clone();
-    save_playlists(&state.cache_dir, &playlists);
-    cache_catalog(
+    // Validation passed: union the fetched catalog over the loaded
+    // one (never-delete) and report the merged counts.
+    let merged = cache_catalog(
         &state,
         &pl.id.clone(),
         IptvCatalog {
@@ -2777,6 +3202,18 @@ pub async fn iptv_update_m3u(
             series: Vec::new(),
         },
     );
+    pl.count = merged.channels.len();
+    pl.movie_count = merged.movies.len();
+    pl.series_count = merged.series.len();
+    // Reload before saving: the fetch awaited, so replace the slot in
+    // the current list rather than saving a stale copy of it.
+    let mut playlists = load_playlists(&state.cache_dir);
+    let slot = playlists
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "no playlist with that id".to_string())?;
+    *slot = pl.clone();
+    save_playlists(&state.cache_dir, &playlists);
     Ok(pl.to_public())
 }
 
@@ -2803,12 +3240,15 @@ pub async fn iptv_update_xtream(
     let now = now_secs();
     validate_xtream_account(&state.api.client(), &mut pl, now).await?;
     let catalog = fetch_xtream_catalog(&state.api.client(), &pl).await?;
-    pl.count = catalog.channels.len();
-    pl.movie_count = catalog.movies.len();
-    pl.series_count = catalog.series.len();
     pl.updated_at = now;
-    // Reload before saving (validation awaited), then swap the
-    // catalog cache — a failed edit reaches neither.
+    // Validation passed: union over the loaded catalog
+    // (never-delete) and report the merged counts. A failed edit
+    // reaches neither the stored entry nor the catalog.
+    let merged = cache_catalog(&state, &pl.id.clone(), catalog);
+    pl.count = merged.channels.len();
+    pl.movie_count = merged.movies.len();
+    pl.series_count = merged.series.len();
+    // Reload before saving (validation awaited).
     let mut playlists = load_playlists(&state.cache_dir);
     let slot = playlists
         .iter_mut()
@@ -2816,7 +3256,6 @@ pub async fn iptv_update_xtream(
         .ok_or_else(|| "no playlist with that id".to_string())?;
     *slot = pl.clone();
     save_playlists(&state.cache_dir, &playlists);
-    cache_catalog(&state, &pl.id.clone(), catalog);
     Ok(pl.to_public())
 }
 
@@ -5924,5 +6363,187 @@ mod catchup_ping_search_tests {
         let hits = search_in_catalogs(&[("pl", "Panel", &cat)], "show");
         assert_eq!(hits.len(), SEARCH_MAX_HITS);
         assert_eq!(hits[0].name, "Show 0");
+    }
+
+    fn catalog_item(id: &str, url: &str) -> IptvChannel {
+        IptvChannel {
+            id: id.to_string(),
+            name: format!("Chan {id}"),
+            logo: String::new(),
+            group: "Sports".to_string(),
+            url: url.to_string(),
+            user_agent: String::new(),
+            referrer: String::new(),
+            stream_id: None,
+            epg_id: String::new(),
+            container_ext: String::new(),
+            direct_source: String::new(),
+            kind: "live".to_string(),
+            has_archive: false,
+            archive_days: 0,
+        }
+    }
+
+    #[test]
+    fn catalog_union_never_shrinks() {
+        let old = IptvCatalog {
+            channels: vec![
+                catalog_item("ch-0", "https://example.invalid/a.m3u8"),
+                catalog_item("ch-1", "https://example.invalid/b.m3u8"),
+            ],
+            movies: vec![catalog_item("mv-0", "https://example.invalid/m.m3u8")],
+            series: Vec::new(),
+        };
+        // Partial refresh: one channel with a new link, movies empty.
+        let fresh = IptvCatalog {
+            channels: vec![catalog_item("ch-0", "https://example.invalid/a2.m3u8")],
+            movies: Vec::new(),
+            series: Vec::new(),
+        };
+        let merged = merge_catalog_keep_last_good(Some(old.clone()), fresh);
+        // Fresh first, old a.m3u8 appended under suffixed id, b kept.
+        assert_eq!(merged.channels.len(), 3);
+        assert_eq!(merged.channels[0].url, "https://example.invalid/a2.m3u8");
+        assert!(merged
+            .channels
+            .iter()
+            .any(|c| c.id == "ch-0#lastgood" && c.url == "https://example.invalid/a.m3u8"));
+        assert!(merged.channels.iter().any(|c| c.id == "ch-1"));
+        // Empty fresh type keeps its whole old list.
+        assert_eq!(merged.movies.len(), 1);
+        // Empty refresh overall keeps everything.
+        let merged = merge_catalog_keep_last_good(Some(old), IptvCatalog::default());
+        assert_eq!(merged.channels.len(), 2);
+        assert_eq!(merged.movies.len(), 1);
+    }
+
+    #[test]
+    fn catalog_persist_union_and_bak_recovery() {
+        let dir = std::env::temp_dir().join("vertex-iptv-catalog-union-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v1 = IptvCatalog {
+            channels: vec![catalog_item("ch-0", "https://example.invalid/a.m3u8")],
+            movies: Vec::new(),
+            series: Vec::new(),
+        };
+        persist_catalog(&dir, "pl-u", &v1);
+        // Partial persist unions over stored, never shrinks.
+        let v2 = IptvCatalog {
+            channels: vec![catalog_item("ch-1", "https://example.invalid/b.m3u8")],
+            movies: Vec::new(),
+            series: Vec::new(),
+        };
+        persist_catalog(&dir, "pl-u", &v2);
+        let (loaded, _) = load_last_good_catalog(&dir, "pl-u").unwrap();
+        assert_eq!(loaded.channels.len(), 2);
+        // Empty persist writes nothing over it.
+        persist_catalog(&dir, "pl-u", &IptvCatalog::default());
+        let (loaded, _) = load_last_good_catalog(&dir, "pl-u").unwrap();
+        assert_eq!(loaded.channels.len(), 2);
+        // Corrupt main recovers from .bak.
+        let name = catalog_last_good_name("pl-u");
+        assert!(dir.join(format!("{name}.bak")).exists());
+        std::fs::write(dir.join(&name), b"{corrupt").unwrap();
+        let (loaded, _) = load_last_good_catalog(&dir, "pl-u").expect("bak recovery");
+        assert_eq!(loaded.channels.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_playlist_and_catalog_import_merge() {
+        let dir = std::env::temp_dir().join("vertex-iptv-backup-import-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Existing playlist + catalog.
+        let existing = IptvPlaylist {
+            id: "pl-1".to_string(),
+            kind: "xtream".to_string(),
+            title: "Panel".to_string(),
+            url: "https://panel.example.invalid".to_string(),
+            username: "user1".to_string(),
+            password: String::new(),
+            enabled: true,
+            use_default_ua: true,
+            user_agent: String::new(),
+            update_interval: "daily".to_string(),
+            enable_channels: true,
+            enable_movies: true,
+            enable_series: true,
+            stream_type: "ts".to_string(),
+            archive_duration: "auto".to_string(),
+            load_epg: true,
+            use_all_guides: true,
+            count: 1,
+            movie_count: 0,
+            series_count: 0,
+            updated_at: 10,
+            created_at: 10,
+            expires_at: None,
+            status: None,
+            epg_urls: Vec::new(),
+            server_timezone: None,
+            allowed_formats: Vec::new(),
+        };
+        save_playlists(&dir, std::slice::from_ref(&existing));
+        // Corrupt main playlists file recovers from .bak.
+        std::fs::write(dir.join("vertex_iptv.json"), "{corrupt").unwrap();
+        assert_eq!(load_playlists(&dir).len(), 1);
+        assert!(matches!(load_playlists_strict(&dir), PlaylistLoad::Ok(_)));
+        save_playlists(&dir, std::slice::from_ref(&existing));
+
+        persist_catalog(
+            &dir,
+            "pl-1",
+            &IptvCatalog {
+                channels: vec![catalog_item("ch-0", "https://example.invalid/a.m3u8")],
+                movies: Vec::new(),
+                series: Vec::new(),
+            },
+        );
+        // Import: same playlist (fills password) + a new one, and a
+        // catalog with an extra channel. Nothing is deleted.
+        let mut incoming = existing.clone();
+        incoming.password = "secret-a".to_string();
+        let mut added = existing.clone();
+        added.id = "pl-2".to_string();
+        added.title = "Other".to_string();
+        added.url = "https://other.example.invalid".to_string();
+        let counts = import_playlists_merge(&dir, vec![incoming, added]).unwrap();
+        assert_eq!(counts.added, 1);
+        assert_eq!(counts.merged, 1);
+        assert_eq!(counts.total, 2);
+        let playlists = load_playlists(&dir);
+        assert_eq!(playlists[0].password, "secret-a");
+
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "pl-1".to_string(),
+            catalog_export_value(
+                &IptvCatalog {
+                    channels: vec![catalog_item("ch-9", "https://example.invalid/z.m3u8")],
+                    movies: Vec::new(),
+                    series: Vec::new(),
+                },
+                20,
+            )
+            .unwrap(),
+        );
+        let (counts, merged) = import_catalogs_merge(&dir, &map).unwrap();
+        assert_eq!(counts.catalogs, 1);
+        assert_eq!(counts.items_total, 2);
+        assert_eq!(merged[0].1.channels.len(), 2);
+        let (loaded, _) = load_last_good_catalog(&dir, "pl-1").unwrap();
+        assert_eq!(loaded.channels.len(), 2);
+        // Export carries both playlists and the unioned catalog.
+        let exported = export_catalogs_value(&dir, &[]);
+        assert_eq!(
+            exported["pl-1"]["catalog"]["channels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

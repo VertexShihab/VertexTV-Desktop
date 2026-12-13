@@ -1591,6 +1591,18 @@ body.player-mode.player-top-hidden #player-root { top: 0; }
   padding-top: 14px; margin-top: 4px; border-top: 1px solid var(--line);
 }
 .set-status { color: var(--muted); font-size: 13px; }
+/* Backup card: private-stream-links warning + icon buttons.
+   Theme vars only, so light theme stays readable; the card sits
+   in the centred settings column like every other card. */
+.backup-warn {
+  display: flex; align-items: flex-start; gap: 10px;
+  background: var(--accent-dim); border: 1px solid var(--line);
+  border-radius: 12px; padding: 12px 14px; margin: 12px 0 4px;
+  color: var(--text); font-size: 13px; line-height: 1.45;
+}
+.backup-warn svg { width: 19px; height: 19px; flex: none; margin-top: 1px; color: var(--text); }
+#backupCard .btn { display: inline-flex; align-items: center; gap: 8px; }
+#backupCard .btn:disabled { opacity: .45; }
 /* Wider than the IPTV form default so the proxy password
    placeholder fits whole. */
 .settings-card .iptv-input { width: min(320px, 45vw); }
